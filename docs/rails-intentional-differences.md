@@ -130,3 +130,15 @@ The following endpoints from legacy `ckb-explorer` are intentionally **not serve
 - **No implicit Rails `(.:format)` suffix stripping on integer `:id` routes** (`cell_{input,output}_{data,lock_scripts,type_scripts}/:id`):
   - **Legacy Rails**: `resources ..., only: :show` implicitly generates `/:id(.:format)`, so a non-integer decimal path such as `/api/v1/cell_output_data/132446500.5` is split into `id = "132446500"` and `format = "5"`, returning `200 OK` for id `132446500` despite the validator requiring an integer.
   - **Rust**: Parses the full `:id` path segment strictly as an integer and returns `422` (`1013` / `1015`, `"URI parameters should be a integer"`) for values like `132446500.5`.
+
+---
+
+## 10. Framework-Level & Low-Impact Audit Non-Goals (Issue #41)
+
+The following Rails/Rack framework quirks and unused edges from the full source audit (`#41`) are intentionally left as standard Axum/Rust behavior rather than emulated:
+
+- **Unsupported HTTP methods**: Axum returns standard HTTP `405 Method Not Allowed` (rather than Rails' catch-all `404 {"message":"Not Found"}`).
+- **Framework-specific headers**: Rails/Rack headers (`X-Request-Id`, `X-Runtime`, Rails 7 default HTML security headers, `Content-Transfer-Encoding: binary` on CSVs, `Last-Modified`/`If-Modified-Since` alongside weak SHA-256 `ETag`) are omitted; edge security headers and rate limiting (`Rack::Attack`) are handled at the Nginx/Ingress layer.
+- **Unused `GET /api/v1/block_statistics/:id`**: Not used by `ckb-explorer-frontend` or active API clients.
+- **Rails `NullAddress` & `AddressHashInvalidError` edge cases on non-UDT address lookups**: Unindexed/invalid addresses on general V1 address endpoints return `404` (`1010`), while `address_udt_transactions` enforces `422` (`1009`/`1025`).
+- **V2 `numeric(N,0)` JSON string vs integer & repeated `foo[]=a&foo[]=b` array query params**: Comma-separated parameters (`tags=a,b`, `notes=a,b`, `indicators=a,b`) are supported everywhere; `BigDecimal` columns follow the canonical string encoding in §3.

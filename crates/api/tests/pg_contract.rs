@@ -1413,4 +1413,142 @@ async fn pg_github_issues_regressions() {
     ] {
         let _ = sqlx::query(q).execute(&pool).await;
     }
+
+    // Issue #41 batch 2: SYS-06 (reject_reasons), SYS-07 (lock_info), V1-UDT-P0-2/3 (suggest_queries aggregate), SYS-20 (snapshot.json)
+    for q in [
+        "DELETE FROM reject_reasons WHERE id = 920001",
+        "DELETE FROM ckb_transactions WHERE id = 920001",
+        "DELETE FROM addresses WHERE id = 920001",
+        "DELETE FROM lock_scripts WHERE id = 920001",
+        "DELETE FROM token_collections WHERE id = 920001",
+        "DELETE FROM fiber_graph_nodes WHERE id = 920001",
+        "DELETE FROM udts WHERE id = 920001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+
+    // SYS-06: rejected tx detailed_message from reject_reasons
+    let rej_txh = format!("0x{:064x}", 920001u64);
+    sqlx::query(
+        "INSERT INTO ckb_transactions (id, tx_hash, tx_status, is_cellbase, created_at, updated_at) \
+         VALUES (920001, decode(lpad(to_hex(920001), 64, '0'), 'hex'), 3, false, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reject_reasons (id, ckb_transaction_id, message) VALUES (920001, 920001, 'PoolRejectedRBF')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1(&format!("/api/v1/transactions/{rej_txh}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["attributes"]["detailed_message"], "PoolRejectedRBF");
+
+    // SYS-07: multisig timelock Address#lock_info
+    // Epoch metric since: flag 0x2000_0000_0000_0000 | (len=1800 << 40) | (idx=900 << 24) | number=50000
+    let since_val: u64 = 0x2000_0000_0000_0000 | (1800u64 << 40) | (900u64 << 24) | 50_000u64;
+    let mut ms_args = vec![0xaa_u8; 20];
+    ms_args.extend_from_slice(&since_val.to_le_bytes());
+    let ms_args_hex = format!("0x{}", hex::encode(&ms_args));
+    let ms_ch_hex = "5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8";
+    let ms_lh_hex = format!("{:064x}", 920001u64);
+    sqlx::query(
+        "INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES (920001, $1, decode($2, 'hex'), 'type', $3, now(), now())",
+    )
+    .bind(&ms_args_hex)
+    .bind(ms_ch_hex)
+    .bind(format!("0x{ms_lh_hex}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO addresses (id, address_hash, lock_hash, lock_script_id, balance, created_at, updated_at) \
+         VALUES (920001, 'ckb1multisig920001'::bytea, decode($1, 'hex'), 920001, 0, now(), now())",
+    )
+    .bind(&ms_lh_hex)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1(&format!("/api/v1/addresses/0x{ms_lh_hex}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let li = &j(r).await["data"]["attributes"]["lock_info"];
+    assert_eq!(li["epoch_number"], "50000", "lock_info={li}");
+    assert_eq!(li["epoch_index"], "900", "lock_info={li}");
+    assert!(
+        li["status"] == "locked" || li["status"] == "unlocked",
+        "lock_info={li}"
+    );
+
+    // V1-UDT-P0-2/3: suggest_queries aggregate search (`filter_by=0`) finds UDT, NFT collection & Fiber node
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, udt_type, published, full_name, symbol, total_amount, created_at, updated_at) \
+         VALUES (920001, $1, 5, true, 'ZetaAggToken', 'ZAGG', 100, now(), now())",
+    )
+    .bind(format!("0x{:064x}", 920001u64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_collections (id, sn, name, standard, created_at, updated_at) \
+         VALUES (920001, 'sn-zeta-920', 'ZetaAggCollection', 'spore', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiber_graph_nodes (id, node_name, node_id, peer_id, created_at, updated_at) \
+         VALUES (920001, 'zetaagg', 'node-zeta-920', 'peer-zeta-920', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/suggest_queries?q=ZetaAgg&filter_by=0"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let types: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["type"].as_str())
+        .collect();
+    assert!(types.contains(&"udt"), "types={types:?}");
+    assert!(types.contains(&"token_collection"), "types={types:?}");
+    assert!(types.contains(&"fiber_graph_node"), "types={types:?}");
+
+    // SYS-20: /api/v1/xudts/snapshot.json route is wired (returns 404 UDT error JSON instead of Axum route miss)
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/xudts/snapshot.json?id=0x00&number=1"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(j(r).await[0]["code"], 1026);
+
+    for q in [
+        "DELETE FROM reject_reasons WHERE id = 920001",
+        "DELETE FROM ckb_transactions WHERE id = 920001",
+        "DELETE FROM addresses WHERE id = 920001",
+        "DELETE FROM lock_scripts WHERE id = 920001",
+        "DELETE FROM token_collections WHERE id = 920001",
+        "DELETE FROM fiber_graph_nodes WHERE id = 920001",
+        "DELETE FROM udts WHERE id = 920001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
 }

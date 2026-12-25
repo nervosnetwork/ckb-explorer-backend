@@ -3203,7 +3203,34 @@ async fn cota_token_sender(
     }
 }
 async fn cota_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    generic_list(&s, &q, "ckb_transactions", "id", "").await
+    // Mirror Api::V2::Cota::TransactionsController#index -> CotaAggregator#get_history_transactions
+    let cota_id = q.get("class_id").cloned().unwrap_or_default();
+    let token_idx_num: u64 = q
+        .get("token_id")
+        .and_then(|v| {
+            v.strip_prefix("0x")
+                .and_then(|h| u64::from_str_radix(h, 16).ok())
+                .or_else(|| v.parse::<u64>().ok())
+        })
+        .unwrap_or(0);
+    let token_index = format!("0x{token_idx_num:08x}");
+    let page_val = q.get("page").cloned();
+    let page_size_val = q.get("page_size").cloned();
+    let params = serde_json::json!({
+        "cota_id": cota_id,
+        "token_index": token_index,
+        "page": page_val.as_deref().and_then(|v| v.parse::<i64>().ok()),
+        "page_size": page_size_val.as_deref().and_then(|v| v.parse::<i64>().ok()),
+    });
+    match s.cota.call("get_history_transactions", params).await {
+        Ok(res) => json(serde_json::json!({
+            "data": res,
+            "pagination": {
+                "page": page_val.map(Value::String).unwrap_or(Value::Null),
+            }
+        })),
+        Err(e) => e2(500, "Internal Server Error", &e, 500),
+    }
 }
 async fn cota_issuer_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let lock_hash = ckb_explorer_core::external::address_to_lock_hash(&id);
@@ -3380,14 +3407,11 @@ async fn btc_ckb_address_ids(s: &AppState, btc_addr: &str) -> Option<Vec<String>
 
 async fn btc_addr_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(aids) = btc_ckb_address_ids(&s, &id).await else {
-        return with_cache_control(
-            e2(
-                2009,
-                "address not found",
-                "No address found by given address hash or lock hash",
-                404,
-            ),
-            "max-age=60, public, must-revalidate, stale-while-revalidate=10",
+        return e2(
+            2009,
+            "address not found",
+            "No address found by given address hash or lock hash",
+            404,
         );
     };
     let (unbound_cnt, bound_cnt) = if aids.is_empty() {
@@ -3421,14 +3445,11 @@ async fn btc_addr_rgb_cells(
 ) -> Response {
     const CC: &str = "max-age=60, public, must-revalidate, stale-while-revalidate=10";
     let Some(aids) = btc_ckb_address_ids(&s, &id).await else {
-        return with_cache_control(
-            e2(
-                2009,
-                "address not found",
-                "No address found by given address hash or lock hash",
-                404,
-            ),
-            CC,
+        return e2(
+            2009,
+            "address not found",
+            "No address found by given address hash or lock hash",
+            404,
         );
     };
     let (page, per) = match pagination(&q) {
@@ -3498,14 +3519,11 @@ async fn btc_addr_rgb_cells(
 }
 async fn btc_addr_udt_accounts(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     let Some(aids) = btc_ckb_address_ids(&s, &id).await else {
-        return with_cache_control(
-            e2(
-                2009,
-                "address not found",
-                "No address found by given address hash or lock hash",
-                404,
-            ),
-            "max-age=60, public, must-revalidate, stale-while-revalidate=10",
+        return e2(
+            2009,
+            "address not found",
+            "No address found by given address hash or lock hash",
+            404,
         );
     };
     let mut accounts: Vec<Value> = Vec::new();
@@ -3730,7 +3748,7 @@ async fn rgb_top_holders(State(s): State<AppState>, Path(id): Path<String>) -> R
     )
     .await
     else {
-        return with_cache_control(notfound(), CC);
+        return notfound();
     };
     let uid: i64 = get_str(&udt, "id").parse().unwrap_or(-1);
     let total_amount_dec = get_str(&udt, "total_amount")
@@ -3826,20 +3844,28 @@ async fn udt_hourly_index(State(s): State<AppState>, Query(_q): Query<Q>) -> Res
 }
 async fn udt_hourly_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     const CC: &str = "max-age=900, public, stale-while-revalidate=300, stale-if-error=300";
-    let uid: i64 = if id.starts_with("0x") {
-        let Some(u) = one_bound(
+    // Mirror UdtHourlyStatisticsController#show: must exist and be published=true (else 404).
+    let udt = if id.starts_with("0x") {
+        one_bound(
             &s,
             "SELECT id FROM udts WHERE type_hash = $1 AND published = true LIMIT 1",
             &[txt(&id)],
         )
         .await
-        else {
-            return with_cache_control(notfound(), CC);
-        };
-        get_str(&u, "id").parse().unwrap_or(-1)
+    } else if let Ok(num_id) = id.parse::<i64>() {
+        one_bound(
+            &s,
+            "SELECT id FROM udts WHERE id = $1 AND published = true LIMIT 1",
+            &[int(num_id)],
+        )
+        .await
     } else {
-        id.parse().unwrap_or(-1)
+        None
     };
+    let Some(u) = udt else {
+        return notfound();
+    };
+    let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
     let rows = all_bound(
         &s,
         "SELECT ckb_transactions_count, amount, holders_count, created_at_unixtimestamp FROM udt_hourly_statistics WHERE udt_id = $1 ORDER BY created_at_unixtimestamp ASC",

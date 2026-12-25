@@ -440,6 +440,8 @@ struct CellEnrichment {
     nrc_721_tokens: std::collections::HashMap<String, Value>,
     /// For `nrc_721_factory`: maps `(code_hash, hash_type, args)` -> factory `symbol`.
     nrc_721_factories: std::collections::HashMap<(String, String, String), Value>,
+    /// For Fiber funding cells: maps `cell_output_id` -> `(node1, node2)` from `fiber_graph_channels` (with_deleted).
+    fiber_channels: std::collections::HashMap<String, (String, String)>,
 }
 
 fn script_to_node(r: &Map<String, Value>) -> Value {
@@ -861,6 +863,38 @@ async fn fetch_cell_enrichment(
         }
     }
 
+    let mut fiber_channels = std::collections::HashMap::new();
+    if let Some(fch) = s.cfg.fiber_funding_code_hash.as_deref() {
+        let fiber_cell_ids: Vec<String> = cells
+            .iter()
+            .filter_map(|co| {
+                let lsid = get_str(co, "lock_script_id");
+                let ls = lock_scripts.get(&lsid)?;
+                if get_str(ls, "code_hash").eq_ignore_ascii_case(fch) {
+                    let cid = get_str(co, "id");
+                    if !cid.is_empty() {
+                        return Some(cid);
+                    }
+                }
+                None
+            })
+            .collect();
+        if !fiber_cell_ids.is_empty() {
+            let frows = all_bound(
+                s,
+                "SELECT cell_output_id, node1, node2 FROM fiber_graph_channels WHERE cell_output_id = ANY($1)",
+                &[int_list(&fiber_cell_ids)],
+            )
+            .await;
+            for fr in frows {
+                let cid = get_str(&fr, "cell_output_id");
+                if !cid.is_empty() {
+                    fiber_channels.insert(cid, (get_str(&fr, "node1"), get_str(&fr, "node2")));
+                }
+            }
+        }
+    }
+
     CellEnrichment {
         lock_scripts,
         type_scripts,
@@ -874,6 +908,7 @@ async fn fetch_cell_enrichment(
         m_nft_classes,
         nrc_721_tokens,
         nrc_721_factories,
+        fiber_channels,
     }
 }
 
@@ -1171,6 +1206,21 @@ fn merge_display_cell_extras(
                 "consumed_txid": bv.get("consumed_txid").cloned().unwrap_or(Value::Null),
             })),
         );
+    }
+    if let Some(fch) = cfg.fiber_funding_code_hash.as_deref() {
+        let lsid = get_str(co, "lock_script_id");
+        if enr
+            .lock_scripts
+            .get(&lsid)
+            .is_some_and(|ls| get_str(ls, "code_hash").eq_ignore_ascii_case(fch))
+        {
+            let info = enr
+                .fiber_channels
+                .get(&cid)
+                .map(|(n1, n2)| serde_json::json!({ "node1": n1, "node2": n2 }))
+                .unwrap_or(Value::Null);
+            obj.insert("fiber_graph_channel_info".into(), info);
+        }
     }
 }
 
@@ -2426,13 +2476,141 @@ pub(crate) async fn address_extras(
     )
 }
 
+/// Mirror `LockScript#lock_info` + `SinceParser` + `CkbUtils.parse_epoch`:
+/// computes multisig timelock status, epoch_number, epoch_index, and estimated_unlock_time
+/// when `code_hash == secp_multisig_cell_type_hash` and `args` is 28 bytes (20-byte hash + 8-byte LE since).
+async fn compute_lock_info(s: &AppState, lock_script: &Value) -> Value {
+    let Some(expected_ch) = s.cfg.secp_multisig_cell_type_hash.as_deref() else {
+        return Value::Null;
+    };
+    let Some(code_hash) = lock_script.get("code_hash").and_then(|v| v.as_str()) else {
+        return Value::Null;
+    };
+    if !code_hash.eq_ignore_ascii_case(expected_ch) {
+        return Value::Null;
+    }
+    let Some(args) = lock_script.get("args").and_then(|v| v.as_str()) else {
+        return Value::Null;
+    };
+    let Some(bin_args) = hex_bytes(args).filter(|b| b.len() == 28) else {
+        return Value::Null;
+    };
+    let since_bytes: [u8; 8] = match bin_args[20..28].try_into() {
+        Ok(b) => b,
+        Err(_) => return Value::Null,
+    };
+    let since_int = u64::from_le_bytes(since_bytes);
+    const METRIC_TYPE_FLAG_MASK: u64 = 0x6000_0000_0000_0000;
+    const VALUE_MASK: u64 = 0x00ff_ffff_ffff_ffff;
+    const REMAIN_FLAGS_BITS: u64 = 0x1f00_0000_0000_0000;
+    if (since_int & REMAIN_FLAGS_BITS) != 0
+        || (since_int & METRIC_TYPE_FLAG_MASK) == METRIC_TYPE_FLAG_MASK
+    {
+        return Value::Null;
+    }
+    if (since_int & METRIC_TYPE_FLAG_MASK) != 0x2000_0000_0000_0000 {
+        return Value::Null;
+    }
+    let raw_epoch = since_int & VALUE_MASK;
+    let sv_length = ((raw_epoch >> 40) & 0xFFFF) as i64;
+    let sv_index = ((raw_epoch >> 24) & 0xFFFF) as i64;
+    let sv_number = (raw_epoch & 0xFFFFFF) as i64;
+    if sv_length <= 0 {
+        return Value::Null;
+    }
+    let Some(tip) = one_sql(
+        s,
+        "SELECT number, epoch, start_number, length, timestamp FROM blocks ORDER BY number DESC LIMIT 1",
+    )
+    .await
+    else {
+        return Value::Null;
+    };
+    let tip_num = get_i64(&tip, "number");
+    let tip_epoch_num = get_i64(&tip, "epoch");
+    let tip_start = get_i64(&tip, "start_number");
+    let tip_len = get_i64(&tip, "length").max(1);
+    let tip_ts = get_i64(&tip, "timestamp");
+    let tip_epoch_idx = (tip_num - tip_start).max(0);
+
+    let (epoch_number, since_value_index) = if sv_index > sv_length {
+        (sv_number + 1, 0)
+    } else {
+        (sv_number, sv_index)
+    };
+    let block_interval = ((epoch_number * 1800) + (since_value_index * 1800 / sv_length))
+        - ((tip_epoch_num * 1800) + (tip_epoch_idx * 1800 / tip_len));
+
+    let estimated_unlock_ms: i64 = if block_interval < 0 {
+        if let Some(ep_blk) = one_bound(
+            s,
+            "SELECT start_number, length FROM blocks WHERE epoch = $1 ORDER BY number DESC LIMIT 1",
+            &[int(sv_number)],
+        )
+        .await
+        {
+            let b_start = get_i64(&ep_blk, "start_number");
+            let b_len = get_i64(&ep_blk, "length").max(1);
+            let new_idx = if since_value_index < b_len {
+                since_value_index
+            } else {
+                since_value_index * b_len / sv_length
+            };
+            one_bound(
+                s,
+                "SELECT timestamp FROM blocks WHERE number = $1 LIMIT 1",
+                &[int(b_start + new_idx)],
+            )
+            .await
+            .map(|r| get_i64(&r, "timestamp"))
+            .unwrap_or(tip_ts)
+        } else {
+            tip_ts
+        }
+    } else {
+        tip_ts + block_interval * 8_000
+    };
+
+    let unlocked = tip_epoch_num > sv_number
+        || (tip_epoch_num == sv_number && tip_epoch_idx * sv_length > sv_index * tip_len);
+    serde_json::json!({
+        "status": if unlocked { "unlocked" } else { "locked" },
+        "epoch_number": epoch_number.to_string(),
+        "epoch_index": since_value_index.to_string(),
+        "estimated_unlock_time": estimated_unlock_ms.to_string(),
+    })
+}
+
+async fn attach_reject_reason(s: &AppState, tx: &mut Map<String, Value>) {
+    let is_rejected = matches!(tx.get("tx_status"), Some(Value::Number(n)) if n.as_i64() == Some(3))
+        || matches!(tx.get("tx_status"), Some(Value::String(st)) if st == "rejected" || st == "3");
+    if !is_rejected {
+        return;
+    }
+    let txid: i64 = get_str(tx, "id").parse().unwrap_or(-1);
+    if txid < 0 {
+        return;
+    }
+    if let Some(rr) = one_bound(
+        s,
+        "SELECT message FROM reject_reasons WHERE ckb_transaction_id = $1 LIMIT 1",
+        &[int(txid)],
+    )
+    .await
+    {
+        if let Some(msg) = rr.get("message").cloned() {
+            tx.insert("detailed_message".into(), msg);
+        }
+    }
+}
+
 async fn tx_show(
     State(s): State<AppState>,
     Path(id): Path<String>,
     Query(q): Query<Q>,
 ) -> Response {
     match find_tx(&s, &id).await {
-        Ok(r) => {
+        Ok(mut r) => {
             let want = q.get("display_cells").map(|x| x != "false").unwrap_or(true);
             let (ins, outs) = if want {
                 (
@@ -2447,6 +2625,7 @@ async fn tx_show(
                 tx_rgb_flags(&s, &r),
                 tx_epoch_extras(&s, &r),
             );
+            attach_reject_reason(&s, &mut r).await;
             let attrs = tx_attrs(
                 &r, true, ins, outs, wits, deps, hdeps, is_rgb, is_btc, rgb_txid, rgb_step, lt_ep,
                 lt_gl, mt_ep, mt_gl,
@@ -2637,6 +2816,7 @@ async fn address_show(
             if is_lock_hash {
                 let r = &rows[0];
                 let (_, is_special, special_address, _, lock_script) = address_extras(&s, r).await;
+                let lock_info = compute_lock_info(&s, &lock_script).await;
                 let node_lock_script = lock_script
                     .as_object()
                     .map(|o| {
@@ -2648,7 +2828,7 @@ async fn address_show(
                     })
                     .unwrap_or(Value::Null);
                 let mut attrs = serde_json::json!({
-                    "lock_info": r.get("lock_info").cloned().unwrap_or(Value::Null),
+                    "lock_info": lock_info,
                     "address_hash": r.get("address_hash").cloned().unwrap_or(Value::Null),
                     "lock_hash": r.get("lock_hash").cloned().unwrap_or(Value::Null),
                     "balance": get_str(r, "balance"),
@@ -2673,8 +2853,10 @@ async fn address_show(
             }
             let mut items = Vec::with_capacity(rows.len());
             for r in &rows {
-                let (enriched, (udt_accounts, is_special, special_address, btc_hash, lock_script)) =
+                let (mut enriched, (udt_accounts, is_special, special_address, btc_hash, lock_script)) =
                     tokio::join!(enrich_address_live_stats(&s, r), address_extras(&s, r));
+                let lock_info = compute_lock_info(&s, &lock_script).await;
+                enriched.insert("lock_info".into(), lock_info);
                 let query_addr = if is_ckb_addr { Some(id.as_str()) } else { None };
                 let attrs = address_attrs(
                     &enriched,
@@ -3469,89 +3651,414 @@ async fn cell_data_show(s: &AppState, id: &str, is_input: bool) -> Response {
     ))
 }
 
-async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let key = q.get("q").cloned().unwrap_or_default();
-    let aggregate = q.get("filter_by").map(String::as_str) == Some("0");
-    let respond = |id: Value, typ: &str, attrs: Value| {
-        if aggregate {
-            json(v1_list_no_meta(vec![(id, attrs)], typ))
-        } else {
-            json(v1_data(&id, typ, attrs))
-        }
+const TYPE_ID_CODE_HASH: &str =
+    "0x00000000000000000000000000000000000000000000000000545950455f4944";
+
+fn script_attrs(r: &Map<String, Value>) -> Value {
+    serde_json::json!({
+        "args": r.get("args").cloned().unwrap_or(Value::Null),
+        "code_hash": r.get("code_hash").cloned().unwrap_or(Value::Null),
+        "hash_type": r.get("hash_type").cloned().unwrap_or(Value::Null),
+        "script_hash": r.get("script_hash").cloned().unwrap_or(Value::Null),
+    })
+}
+
+async fn suggest_hex_matches(s: &AppState, key: &str, stop_at_first: bool) -> Vec<Value> {
+    let mut out: Vec<Value> = Vec::new();
+    let push_obj = |out: &mut Vec<Value>, id: Value, typ: &str, attrs: Value| {
+        out.push(serde_json::json!({ "id": id, "type": typ, "attributes": attrs }));
     };
-    // numeric -> block; 0x66 hex -> block/tx/address-by-lockhash/udt; else address
-    if let Ok(n) = key.parse::<i64>() {
-        if let Some(b) = one(&s, "blocks", "number", &n.to_string()).await {
-            let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
-            return respond(
-                row_id(&b),
-                "block",
-                block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
-            );
+
+    // 1. Block by hash
+    if let Ok(b) = find_block(s, key).await {
+        let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(s, &b).await;
+        push_obj(
+            &mut out,
+            row_id(&b),
+            "block",
+            block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
+        );
+        if stop_at_first {
+            return out;
         }
     }
-    if key.starts_with("0x") && key.len() == 66 {
-        if let Ok(b) = find_block(&s, &key).await {
-            let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
-            return respond(
-                row_id(&b),
-                "block",
-                block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
-            );
+    // 2. CKB transaction by tx_hash
+    if let Ok(mut t) = find_tx(s, key).await {
+        let ((wits, deps, hdeps), (is_rgb, is_btc, rgb_txid, rgb_step), (lt_ep, lt_gl, mt_ep, mt_gl)) = tokio::join!(
+            tx_detail_parts(s, &t),
+            tx_rgb_flags(s, &t),
+            tx_epoch_extras(s, &t),
+        );
+        attach_reject_reason(s, &mut t).await;
+        push_obj(
+            &mut out,
+            row_id(&t),
+            "ckb_transaction",
+            tx_attrs(
+                &t,
+                true,
+                Value::Array(vec![]),
+                Value::Array(vec![]),
+                wits,
+                deps,
+                hdeps,
+                is_rgb,
+                is_btc,
+                rgb_txid,
+                rgb_step,
+                lt_ep,
+                lt_gl,
+                mt_ep,
+                mt_gl,
+            ),
+        );
+        if stop_at_first {
+            return out;
         }
-        if let Ok(t) = find_tx(&s, &key).await {
-            let ((wits, deps, hdeps), (is_rgb, is_btc, rgb_txid, rgb_step), (lt_ep, lt_gl, mt_ep, mt_gl)) = tokio::join!(
-                tx_detail_parts(&s, &t),
-                tx_rgb_flags(&s, &t),
-                tx_epoch_extras(&s, &t),
-            );
-            return respond(
-                row_id(&t),
-                "ckb_transaction",
-                tx_attrs(
-                    &t,
-                    true,
-                    Value::Array(vec![]),
-                    Value::Array(vec![]),
-                    wits,
-                    deps,
-                    hdeps,
-                    is_rgb,
-                    is_btc,
-                    rgb_txid,
-                    rgb_step,
-                    lt_ep,
-                    lt_gl,
-                    mt_ep,
-                    mt_gl,
-                ),
-            );
-        }
-        if let Ok(a) = find_address(&s, &key).await {
-            let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
-            return respond(
-                row_id(&a),
-                "address",
-                address_attrs(&a, None, ua, sp, special_addr, btc, lock_script),
-            );
-        }
-        if let Some(u) = find_udt(&s, &key).await {
-            return respond(row_id(&u), "udt", udt_attrs(&u));
-        }
-    } else if let Ok(a) = find_address(&s, &key).await {
-        let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
-        return respond(
+    }
+    // 3. Address by lock_hash
+    if let Ok(mut a) = find_address(s, key).await {
+        let (ua, sp, special_addr, btc, lock_script) = address_extras(s, &a).await;
+        let lock_info = compute_lock_info(s, &lock_script).await;
+        a.insert("lock_info".into(), lock_info);
+        push_obj(
+            &mut out,
             row_id(&a),
             "address",
-            address_attrs(&a, Some(&key), ua, sp, special_addr, btc, lock_script),
+            address_attrs(&a, None, ua, sp, special_addr, btc, lock_script),
+        );
+        if stop_at_first {
+            return out;
+        }
+    }
+    // 4. UDT by type_hash (spore_cell/did_cell -> TokenItemSerializer, else UdtSerializer)
+    if let Some(u) = find_udt(s, key).await {
+        let ut = get_i64(&u, "udt_type");
+        if matches!(ut, 3 | 7) {
+            if let Some(ts) = one_bound(
+                s,
+                "SELECT id FROM type_scripts WHERE script_hash = $1 LIMIT 1",
+                &[txt(key)],
+            )
+            .await
+            {
+                let tsid: i64 = get_str(&ts, "id").parse().unwrap_or(-1);
+                if let Some(ti) = one_bound(
+                    s,
+                    "SELECT ti.id, ti.name, ti.icon_url, ti.metadata_url, ti.status, ti.token_id::text AS token_id, \
+                     tc.standard AS tc_standard, tc.name AS tc_name, tc.description AS tc_description, \
+                     tc.icon_url AS tc_icon_url, tc.symbol AS tc_symbol, tc.sn AS tc_sn \
+                     FROM token_items ti LEFT JOIN token_collections tc ON tc.id = ti.collection_id \
+                     WHERE ti.type_script_id = $1 LIMIT 1",
+                    &[int(tsid)],
+                )
+                .await
+                {
+                    let status_v = ti
+                        .get("status")
+                        .and_then(|v| enum_name("token_item_status", v).or_else(|| Some(v.clone())))
+                        .unwrap_or(Value::Null);
+                    push_obj(
+                        &mut out,
+                        row_id(&ti),
+                        "token_item",
+                        serde_json::json!({
+                            "name": ti.get("name").cloned().unwrap_or(Value::Null),
+                            "icon_url": ti.get("icon_url").cloned().unwrap_or(Value::Null),
+                            "metadata_url": ti.get("metadata_url").cloned().unwrap_or(Value::Null),
+                            "status": status_v,
+                            "token_id": get_str(&ti, "token_id"),
+                            "token_collection": {
+                                "standard": ti.get("tc_standard").cloned().unwrap_or(Value::Null),
+                                "name": ti.get("tc_name").cloned().unwrap_or(Value::Null),
+                                "description": ti.get("tc_description").cloned().unwrap_or(Value::Null),
+                                "icon_url": ti.get("tc_icon_url").cloned().unwrap_or(Value::Null),
+                                "symbol": ti.get("tc_symbol").cloned().unwrap_or(Value::Null),
+                                "sn": ti.get("tc_sn").cloned().unwrap_or(Value::Null),
+                            },
+                        }),
+                    );
+                    if stop_at_first {
+                        return out;
+                    }
+                }
+            }
+        } else {
+            let attrs = enrich_udt_attrs(s, &u).await;
+            push_obj(&mut out, row_id(&u), "udt", attrs);
+            if stop_at_first {
+                return out;
+            }
+        }
+    }
+    // 5. TypeScript by type_id (args == key AND code_hash == TYPE_ID_CODE_HASH)
+    if let Some(tid_ch) = hex_bytes(TYPE_ID_CODE_HASH) {
+        if let Some(ts) = one_bound(
+            s,
+            "SELECT * FROM type_scripts WHERE args = $1 AND code_hash = $2 LIMIT 1",
+            &[txt(key), bytes(tid_ch)],
+        )
+        .await
+        {
+            push_obj(&mut out, row_id(&ts), "type_script", script_attrs(&ts));
+            if stop_at_first {
+                return out;
+            }
+        }
+    }
+    // 6. TypeScript by code_hash
+    if let Some(raw_ch) = hex_bytes(key) {
+        if let Some(ts) = one_bound(
+            s,
+            "SELECT * FROM type_scripts WHERE code_hash = $1 LIMIT 1",
+            &[bytes(raw_ch.clone())],
+        )
+        .await
+        {
+            push_obj(&mut out, row_id(&ts), "type_script", script_attrs(&ts));
+            if stop_at_first {
+                return out;
+            }
+        }
+        // 7. LockScript by code_hash
+        if let Some(ls) = one_bound(
+            s,
+            "SELECT * FROM lock_scripts WHERE code_hash = $1 LIMIT 1",
+            &[bytes(raw_ch)],
+        )
+        .await
+        {
+            push_obj(&mut out, row_id(&ls), "lock_script", script_attrs(&ls));
+            if stop_at_first {
+                return out;
+            }
+        }
+    }
+    // 8. BitcoinTransaction by txid (without 0x prefix)
+    let raw_txid = key.strip_prefix("0x").unwrap_or(key);
+    if let Some(bt) = one_bound(
+        s,
+        "SELECT id, convert_from(txid, 'UTF8') AS txid FROM bitcoin_transactions WHERE txid = $1 LIMIT 1",
+        &[bytes(raw_txid.as_bytes().to_vec())],
+    )
+    .await
+    {
+        let btid = get_i64(&bt, "id");
+        let ckb_tx_hash = one_bound(
+            s,
+            "SELECT t.tx_hash FROM bitcoin_transfers btr JOIN ckb_transactions t ON t.id = btr.ckb_transaction_id WHERE btr.bitcoin_transaction_id = $1 LIMIT 1",
+            &[int(btid)],
+        )
+        .await
+        .and_then(|r| r.get("tx_hash").cloned())
+        .unwrap_or(Value::Null);
+        push_obj(
+            &mut out,
+            row_id(&bt),
+            "bitcoin_transaction",
+            serde_json::json!({
+                "txid": bt.get("txid").cloned().unwrap_or(Value::Null),
+                "transaction_hash": ckb_tx_hash.clone(),
+                "ckb_transaction_hash": ckb_tx_hash,
+            }),
+        );
+        if stop_at_first {
+            return out;
+        }
+    }
+    // 9. TokenCollection by sn
+    let colls = all_bound(
+        s,
+        "SELECT id, standard, name, description, icon_url, symbol, sn, tags FROM token_collections WHERE sn = $1",
+        &[txt(key)],
+    )
+    .await;
+    if !colls.is_empty() {
+        for c in &colls {
+            push_obj(
+                &mut out,
+                row_id(c),
+                "token_collection",
+                serde_json::json!({
+                    "standard": c.get("standard").cloned().unwrap_or(Value::Null),
+                    "name": c.get("name").cloned().unwrap_or(Value::Null),
+                    "description": c.get("description").cloned().unwrap_or(Value::Null),
+                    "icon_url": c.get("icon_url").cloned().unwrap_or(Value::Null),
+                    "symbol": c.get("symbol").cloned().unwrap_or(Value::Null),
+                    "sn": c.get("sn").cloned().unwrap_or(Value::Null),
+                    "tags": c.get("tags").cloned().unwrap_or(Value::Null),
+                }),
+            );
+        }
+    }
+    out
+}
+
+async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
+    let raw_key = q.get("q").cloned().unwrap_or_default();
+    let key = if raw_key.bytes().any(|b| b.is_ascii_uppercase()) {
+        raw_key.to_ascii_lowercase()
+    } else {
+        raw_key
+    };
+    let aggregate = q
+        .get("filter_by")
+        .is_some_and(|v| !v.is_empty() && v.parse::<i64>().unwrap_or(0) == 0);
+    let is_digits = !key.is_empty() && key.bytes().all(|b| b.is_ascii_digit());
+    let is_valid_hex =
+        key.starts_with("0x") && key.len() == 66 && key[2..].bytes().all(|b| b.is_ascii_hexdigit());
+
+    if !aggregate {
+        if is_digits {
+            if let Ok(n) = key.parse::<i64>() {
+                if let Some(b) = one(&s, "blocks", "number", &n.to_string()).await {
+                    let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
+                    return json(v1_data(
+                        &row_id(&b),
+                        "block",
+                        block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
+                    ));
+                }
+            }
+        } else if is_valid_hex {
+            let matches = suggest_hex_matches(&s, &key, true).await;
+            if let Some(first) = matches.into_iter().next() {
+                return json(serde_json::json!({ "data": first }));
+            }
+        } else if let Ok(mut a) = find_address(&s, &key).await {
+            let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
+            let lock_info = compute_lock_info(&s, &lock_script).await;
+            a.insert("lock_info".into(), lock_info);
+            return json(v1_data(
+                &row_id(&a),
+                "address",
+                address_attrs(&a, Some(&key), ua, sp, special_addr, btc, lock_script),
+            ));
+        }
+        return e(
+            1018,
+            "No matching records found",
+            "No records found by given query key",
+            404,
         );
     }
-    e(
-        1018,
-        "No matching records found",
-        "No records found by given query key",
-        404,
+
+    // Aggregate query mode (`filter_by=0`, mirrors `SuggestQuery#aggregate_query!`)
+    let mut data: Vec<Value> = Vec::new();
+    if is_digits {
+        if let Ok(n) = key.parse::<i64>() {
+            if let Some(b) = one(&s, "blocks", "number", &n.to_string()).await {
+                let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
+                data.push(serde_json::json!({
+                    "id": row_id(&b),
+                    "type": "block",
+                    "attributes": block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
+                }));
+                return json(serde_json::json!({ "data": data }));
+            }
+        }
+    }
+    if key.len() < 2 {
+        return e(
+            1018,
+            "No matching records found",
+            "No records found by given query key",
+            404,
+        );
+    }
+    if is_valid_hex {
+        data.extend(suggest_hex_matches(&s, &key, false).await);
+    }
+    if ckb_explorer_core::external::is_valid_ckb_address(&key) {
+        if let Ok(mut a) = find_address(&s, &key).await {
+            let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
+            let lock_info = compute_lock_info(&s, &lock_script).await;
+            a.insert("lock_info".into(), lock_info);
+            data.push(serde_json::json!({
+                "id": row_id(&a),
+                "type": "address",
+                "attributes": address_attrs(&a, Some(&key), ua, sp, special_addr, btc, lock_script),
+            }));
+        }
+    }
+    if let Some(ba) = one_bound(
+        &s,
+        "SELECT id, convert_from(address_hash, 'UTF8') AS address_hash FROM bitcoin_addresses WHERE address_hash = $1 LIMIT 1",
+        &[bytes(key.as_bytes().to_vec())],
     )
+    .await
+    {
+        data.push(serde_json::json!({
+            "id": row_id(&ba),
+            "type": "bitcoin_address",
+            "attributes": { "address_hash": ba.get("address_hash").cloned().unwrap_or(Value::Null) },
+        }));
+    }
+    let pat = format!("%{}%", escape_like(&key));
+    let udts = all_bound(
+        &s,
+        "SELECT * FROM udts WHERE udt_type IN (0, 4, 5, 6) AND published = true AND (LOWER(full_name) LIKE $1 ESCAPE '\\' OR LOWER(symbol) LIKE $1 ESCAPE '\\') LIMIT 50",
+        &[txt(&pat)],
+    )
+    .await;
+    for u in &udts {
+        let attrs = enrich_udt_attrs(&s, u).await;
+        data.push(serde_json::json!({ "id": row_id(u), "type": "udt", "attributes": attrs }));
+    }
+    let colls = all_bound(
+        &s,
+        "SELECT id, standard, name, description, icon_url, symbol, sn, tags FROM token_collections WHERE LOWER(name) LIKE $1 ESCAPE '\\' LIMIT 50",
+        &[txt(&pat)],
+    )
+    .await;
+    for c in &colls {
+        data.push(serde_json::json!({
+            "id": row_id(c),
+            "type": "token_collection",
+            "attributes": {
+                "standard": c.get("standard").cloned().unwrap_or(Value::Null),
+                "name": c.get("name").cloned().unwrap_or(Value::Null),
+                "description": c.get("description").cloned().unwrap_or(Value::Null),
+                "icon_url": c.get("icon_url").cloned().unwrap_or(Value::Null),
+                "symbol": c.get("symbol").cloned().unwrap_or(Value::Null),
+                "sn": c.get("sn").cloned().unwrap_or(Value::Null),
+                "tags": c.get("tags").cloned().unwrap_or(Value::Null),
+            },
+        }));
+    }
+    let norm_node_key = key.strip_prefix("0x").unwrap_or(&key);
+    let nodes = all_bound(
+        &s,
+        "SELECT id, node_name, node_id, peer_id, addresses, timestamp, chain_hash, auto_accept_min_ckb_funding_amount \
+         FROM fiber_graph_nodes WHERE deleted_at IS NULL AND (LOWER(node_name) = $1 OR LOWER(peer_id) = $1 OR LOWER(node_id) = $1) LIMIT 50",
+        &[txt(norm_node_key)],
+    )
+    .await;
+    for n in &nodes {
+        data.push(serde_json::json!({
+            "id": row_id(n),
+            "type": "fiber_graph_node",
+            "attributes": {
+                "id": get_i64(n, "id"),
+                "node_name": n.get("node_name").cloned().unwrap_or(Value::Null),
+                "node_id": n.get("node_id").cloned().unwrap_or(Value::Null),
+                "peer_id": n.get("peer_id").cloned().unwrap_or(Value::Null),
+                "addresses": n.get("addresses").cloned().unwrap_or(Value::Null),
+                "timestamp": n.get("timestamp").cloned().unwrap_or(Value::Null),
+                "chain_hash": n.get("chain_hash").cloned().unwrap_or(Value::Null),
+                "auto_accept_min_ckb_funding_amount": n.get("auto_accept_min_ckb_funding_amount").cloned().unwrap_or(Value::Null),
+            },
+        }));
+    }
+    if data.is_empty() {
+        return e(
+            1018,
+            "No matching records found",
+            "No records found by given query key",
+            404,
+        );
+    }
+    json(serde_json::json!({ "data": data }))
 }
 async fn find_udt(s: &AppState, type_hash: &str) -> Option<Map<String, Value>> {
     let hex = type_hash.strip_prefix("0x").unwrap_or(type_hash);
@@ -5039,7 +5546,7 @@ async fn compute_market_data(s: &AppState, need_total_supply: bool) -> Option<(S
     let unmade: i128 = if !need_total_supply {
         0
     } else {
-        let cache_key = "rust:market_data:unmade_dao_interests";
+        let cache_key = "rust:market_data:unmade_dao_interests:v2";
         if let Some(cached) = s.cache_get(cache_key).await {
             cached.parse::<i128>().unwrap_or(0)
         } else {
@@ -5117,8 +5624,12 @@ async fn compute_market_data(s: &AppState, need_total_supply: bool) -> Option<(S
                 };
                 if let Some((_, dep_ar_i, _, _)) = parse_dao_fields(&dep_dao) {
                     if dep_ar_i > 0 {
-                        let cap = get_str(r, "capacity").parse::<i128>().unwrap_or(0);
-                        let occ = get_str(r, "occupied_capacity").parse::<i128>().unwrap_or(0);
+                        let cap = trim_decimal_str(&get_str(r, "capacity"))
+                            .parse::<i128>()
+                            .unwrap_or(0);
+                        let occ = trim_decimal_str(&get_str(r, "occupied_capacity"))
+                            .parse::<i128>()
+                            .unwrap_or(0);
                         let gen_cap = (cap - occ).max(0);
                         let interest = gen_cap * (tip_ar_i as i128) / (dep_ar_i as i128) - gen_cap;
                         total_interest += interest;
@@ -6027,6 +6538,10 @@ async fn omiga_csv_impl(s: AppState, q: Q) -> Response {
         out_rows,
     )
 }
+async fn xudt_snapshot_json(State(s): State<AppState>, Query(mut q): Query<Q>) -> Response {
+    q.insert("format".into(), "json".into());
+    xudt_snapshot(State(s), Query(q)).await
+}
 async fn xudt_snapshot(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let type_hash = q.get("id").cloned().unwrap_or_default();
     let number: i64 = q.get("number").and_then(|v| v.parse().ok()).unwrap_or(-1);
@@ -6164,18 +6679,20 @@ async fn udt_txs_show(
     const CC: &str = "max-age=10, public, must-revalidate, stale-while-revalidate=5";
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
-        Err(e) => return with_cache_control(err(e), CC),
+        Err(e) => return err(e),
     };
     let valid_hex =
         id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
     if !valid_hex {
-        return with_cache_control(
-            e(1025, "URI parameters is invalid", "URI parameters should be a type hash", 422),
-            CC,
+        return e(
+            1025,
+            "URI parameters is invalid",
+            "URI parameters should be a type hash",
+            422,
         );
     }
     let Some(u) = find_udt(&s, &id).await else {
-        return with_cache_control(udt_err(), CC);
+        return udt_err();
     };
     let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
     let mut conds = vec!["ut.udt_id = $1".to_string(), "t.tx_status = 2".to_string()];
@@ -6580,6 +7097,8 @@ pub fn v1_router() -> Router<AppState> {
         .route("/xudts", get(xudt_list))
         .route("/xudts/download_csv", get(xudt_csv))
         .route("/xudts/snapshot", get(xudt_snapshot))
+        .route("/xudts/snapshot.json", get(xudt_snapshot_json))
+        .route("/xudts/snapshot.csv", get(xudt_snapshot))
         .route("/xudts/{id}", get(xudt_show))
         .route("/fungible_tokens", get(all_list))
         .route("/fungible_tokens/download_csv", get(sudt_csv))
