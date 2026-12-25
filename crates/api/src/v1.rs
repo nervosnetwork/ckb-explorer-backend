@@ -4568,6 +4568,101 @@ async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Res
     });
     json(v1_data(&cid, "nervos_dao", a))
 }
+/// Compute exact count of committed DAO transactions without repeated 11s full GIN scans.
+/// Stores an immutable `(anchor_id, anchor_count)` 5,000 tx IDs behind the tip in Redis (24h TTL)
+/// and advances the anchor incrementally over small PK ranges (`id > old_anchor AND id <= new_anchor`),
+/// adding the live tail `id > anchor_id` (< 5ms via primary key index).
+async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
+    const SHORT_KEY: &str = "dao_contract_txs_count_short:v1";
+    const ANCHOR_KEY: &str = "dao_contract_txs_count_anchor:v1";
+    const SAFE_LAG: i64 = 5_000;
+    const ADVANCE_THRESHOLD: i64 = 50_000;
+
+    if let Some(cached) = s.cache_get(SHORT_KEY).await {
+        if let Ok(c) = cached.parse::<i64>() {
+            return c;
+        }
+    }
+
+    let latest_id: i64 = one_sql(
+        s,
+        "SELECT COALESCE(MAX(id), 0) AS m FROM ckb_transactions_committed",
+    )
+    .await
+    .map(|r| get_i64(&r, "m"))
+    .unwrap_or(0);
+
+    if latest_id <= SAFE_LAG {
+        let total = count_bound_opt(
+            s,
+            "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.tags @> ARRAY['dao']::varchar[]",
+            &[],
+        )
+        .await
+        .unwrap_or(0);
+        s.cache_put(SHORT_KEY, &total.to_string(), 10).await;
+        return total;
+    }
+
+    let parsed_anchor: Option<(i64, i64)> = s.cache_get(ANCHOR_KEY).await.and_then(|raw| {
+        let v: Value = serde_json::from_str(&raw).ok()?;
+        let aid = v.get("anchor_id")?.as_i64()?;
+        let acnt = v.get("anchor_count")?.as_i64()?;
+        if aid > 0 && aid <= latest_id && acnt >= 0 {
+            Some((aid, acnt))
+        } else {
+            None
+        }
+    });
+
+    let (anchor_id, anchor_count) = match parsed_anchor {
+        Some((old_aid, old_acnt)) if latest_id - old_aid > ADVANCE_THRESHOLD => {
+            let new_aid = latest_id - SAFE_LAG;
+            if let Some(delta) = count_bound_opt(
+                s,
+                "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.id > $1 AND t.id <= $2 AND t.tags @> ARRAY['dao']::varchar[]",
+                &[int(old_aid), int(new_aid)],
+            )
+            .await
+            {
+                let new_acnt = old_acnt + delta;
+                let payload = serde_json::json!({ "anchor_id": new_aid, "anchor_count": new_acnt });
+                s.cache_put(ANCHOR_KEY, &payload.to_string(), 86_400).await;
+                (new_aid, new_acnt)
+            } else {
+                (old_aid, old_acnt)
+            }
+        }
+        Some(pair) => pair,
+        None => {
+            let new_aid = latest_id - SAFE_LAG;
+            let Some(acnt) = count_bound_opt(
+                s,
+                "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.id <= $1 AND t.tags @> ARRAY['dao']::varchar[]",
+                &[int(new_aid)],
+            )
+            .await
+            else {
+                return 0;
+            };
+            let payload = serde_json::json!({ "anchor_id": new_aid, "anchor_count": acnt });
+            s.cache_put(ANCHOR_KEY, &payload.to_string(), 86_400).await;
+            (new_aid, acnt)
+        }
+    };
+
+    let tail = count_bound_opt(
+        s,
+        "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.id > $1 AND t.tags @> ARRAY['dao']::varchar[]",
+        &[int(anchor_id)],
+    )
+    .await
+    .unwrap_or(0);
+    let total = anchor_count + tail;
+    s.cache_put(SHORT_KEY, &total.to_string(), 10).await;
+    total
+}
+
 async fn contract_txs(
     State(s): State<AppState>,
     Path(id): Path<String>,
@@ -4616,6 +4711,12 @@ async fn contract_txs(
         conds.push(format!("ab.address_id = ${idx}"));
         params.push(int(aid));
     }
+    if !has_filter && page <= 5 && per <= 25 {
+        let resp_key = format!("rust:v1:dao_contract_txs:{page}:{per}");
+        if let Some(cached) = s.cache_get(&resp_key).await {
+            return with_cache_control(raw_json_response(cached), CC);
+        }
+    }
     let where_sql = conds.join(" AND ");
     let offset = (page - 1).max(0) * per;
     let list_sql = format!(
@@ -4626,21 +4727,31 @@ async fn contract_txs(
     );
     let (rows, total) = tokio::join!(all_bound(&s, &list_sql, &params), async {
         if !has_filter {
-            const CACHE_KEY: &str = "dao_contract_txs_count";
-            if let Some(cached) = s.cache_get(CACHE_KEY).await {
-                if let Ok(c) = cached.parse::<i64>() {
-                    return c;
-                }
-            }
-            if let Some(c) = count_bound_opt(&s, &cnt_sql, &params).await {
-                s.cache_put(CACHE_KEY, &c.to_string(), 60).await;
-                return c;
-            }
-            return 0;
+            return count_dao_contract_txs_incremental(&s).await;
         }
         count_bound(&s, &cnt_sql, &params).await
     });
-    with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
+    let resp = txs_json(&s, rows, page, per, total).await;
+    if !has_filter && page <= 5 && per <= 25 && resp.status() == axum::http::StatusCode::OK {
+        let (parts, body) = resp.into_parts();
+        if let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await {
+            if bytes.len() <= 2 * 1024 * 1024 {
+                if let Ok(text) = std::str::from_utf8(&bytes) {
+                    let resp_key = format!("rust:v1:dao_contract_txs:{page}:{per}");
+                    s.cache_put(&resp_key, text, 10).await;
+                }
+            }
+            return with_cache_control(
+                axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
+                CC,
+            );
+        }
+        return with_cache_control(
+            axum::response::Response::from_parts(parts, axum::body::Body::empty()),
+            CC,
+        );
+    }
+    with_cache_control(resp, CC)
 }
 async fn dao_contract_txs(
     State(s): State<AppState>,
@@ -4715,11 +4826,23 @@ async fn dao_contract_txs(
     json(v1_data(&row_id(&r), "ckb_transaction", attrs))
 }
 async fn dao_depositors(State(s): State<AppState>, Query(_q): Query<Q>) -> Response {
-    let rows = all(
+    const CACHE_KEY: &str = "rust:v1:dao_depositors:v1";
+    if let Some(cached) = s.cache_get(CACHE_KEY).await {
+        return raw_json_response(cached);
+    }
+    let rows_res = try_all_bound(
         &s,
         "SELECT id, address_hash, dao_deposit, average_deposit_time FROM addresses WHERE is_depositor = true AND dao_deposit > 0 ORDER BY dao_deposit DESC LIMIT 100",
+        &[],
     )
     .await;
+    let rows = match rows_res {
+        Ok(r) => r,
+        Err(err) => {
+            tracing::warn!(error = %err, "dao_depositors query failed (not caching)");
+            return json(v1_list_no_meta(vec![], "dao_depositor"));
+        }
+    };
     let items = rows
         .iter()
         .map(|r| {
@@ -4733,7 +4856,11 @@ async fn dao_depositors(State(s): State<AppState>, Query(_q): Query<Q>) -> Respo
             )
         })
         .collect();
-    json(v1_list_no_meta(items, "dao_depositor"))
+    let payload = v1_list_no_meta(items, "dao_depositor");
+    if !rows.is_empty() {
+        s.cache_put(CACHE_KEY, &payload.to_string(), 60).await;
+    }
+    json(payload)
 }
 async fn dao_depositors_csv(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let range = CsvRange::from_query(&q);
