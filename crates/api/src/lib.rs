@@ -1,6 +1,7 @@
 pub mod csv_export;
 pub mod dbq;
 pub mod http;
+mod quantum;
 pub mod shaping;
 pub mod state;
 pub mod v1;

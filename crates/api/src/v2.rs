@@ -5246,6 +5246,7 @@ async fn item_transfer_show2(
 }
 pub fn v2_router() -> Router<AppState> {
     Router::new()
+        .merge(crate::quantum::router())
         .route("/das_accounts", post(das_query))
         .route("/bitcoin_transactions", post(btc_query))
         .route("/ckb_transactions", get(txs_list))

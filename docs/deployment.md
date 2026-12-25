@@ -1,9 +1,9 @@
 # Deployment Guide
 
 This guide covers deploying the Rust API (`ckb-explorer-rust api`) next to the
-existing Rails service for shadow comparison, and later cutover. No database
-migration is required: the Rust service reads/writes the **same PostgreSQL
-schema** (`db/structure.sql` of the Rails repo) and the same Redis instance.
+existing Rails service for shadow comparison, and later cutover. Both read and
+write the shared PostgreSQL schema and Redis instance. For installations without
+the Rails #2964 table, [create it before serving quantum history](#quantum-adoption).
 
 ## Architecture during shadow deployment
 
@@ -153,6 +153,67 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ckb-explorer-rust
 sudo journalctl -u ckb-explorer-rust -f
 ```
+
+### Quantum adoption
+
+Use a separate database per network. Set `CKB_NET_MODE` to `mainnet` or
+`testnet` and use the matching `DATABASE_URL` for both the API and the job.
+The job reads indexed blocks, cells and chart data from the existing Explorer
+database. The indexer and the producer of `daily_statistics` must keep running.
+
+From the repository root, apply the idempotent equivalent of the
+[Rails migration](https://github.com/nervosnetwork/ckb-explorer/blob/5474c0ed8d8252c24d97900a78be7ef293c734f4/db/migrate/20261210120000_create_quantum_statistics.rb)
+with a database owner account. Then run the backfill with the job account,
+which needs read access, write access to `quantum_statistics` and permission
+to use its ID sequence. The API can serve these endpoints with read access.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f scripts/quantum-statistics.sql
+ckb-explorer-rust quantum-backfill 90
+ckb-explorer-rust quantum-snapshot
+```
+
+`quantum-backfill [days]` rebuilds the last N completed UTC+8 days (default 30).
+It skips dates without a daily circulating supply. Each upsert uses a single
+database transaction and the date is unique. A cell spent exactly at midnight
+counts towards the previous day. A cell created at midnight counts from the new day.
+
+Schedule `quantum-snapshot` once per database at 09:00 Asia/Shanghai, after
+the daily supply job. It refreshes yesterday, fills gaps from the earliest
+snapshot or the last 30 days, whichever covers more time, and recomputes dates
+affected by changes in supply or newer `forked_events`. It leaves the chart
+worker's event statuses alone. Missing supply for yesterday returns a nonzero
+exit code after older gaps have been repaired. Run the same command after a
+reorg to refresh immediately, or let the next scheduled run pick it up.
+
+The example units use the same installation directory and environment file as
+the API above. Configure the service account with the job permissions described
+above. The timer catches up after downtime and the service retries failures at
+ten-minute intervals up to three times within an hour.
+
+```bash
+sudo install -m 0644 scripts/ckb-quantum-snapshot.{service,timer} /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now ckb-quantum-snapshot.timer
+systemctl list-timers ckb-quantum-snapshot.timer
+```
+
+Verify the three GET endpoints under `/api/v2/quantum_stats` on each network.
+
+- The current response includes the indexed block number and a timestamp.
+  It uses a ten-minute Redis cache per network. A database with no blocks
+  returns 503 and the result is never cached.
+- `/history?range=30d` returns ascending daily snapshots, cached for five
+  minutes. The server cache key changes when backfills update the rows.
+- `/address/{address}` checks that network's address and reads live cells
+  directly. Its DAO deposit excludes withdrawing cells. Both phases contribute
+  to adoption. Only distinct addresses with positive capacity count.
+
+Amounts are decimal strings in shannons and the ratio is a fraction rounded
+to 12 decimal places. For comparison with the Rails PR use the parity runner
+with `--cases tests/parity/quantum-cases.txt`. The contract test in
+`crates/api/tests/quantum.rs` also covers the current response, whose timestamp
+depends on when the cache was populated.
 
 ## 5. Run the diff sidecar
 

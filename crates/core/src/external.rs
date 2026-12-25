@@ -637,6 +637,11 @@ pub fn address_to_lock_hash(address: &str) -> String {
     let Some((code_hash, hash_type_byte, args)) = payload_script_for_hrp(hrp, &payload) else {
         return address.to_string();
     };
+    script_hash(&code_hash, hash_type_byte, &args)
+}
+
+/// Hash a decoded CKB lock without having to decode its address a second time.
+pub fn script_hash(code_hash: &[u8], hash_type_byte: u8, args: &[u8]) -> String {
     // mol encode Script(code_hash, hash_type, args: Bytes)
     let args_field_len = 4 + args.len();
     let total_size: u32 = (16 + 32 + 1 + args_field_len) as u32;
@@ -645,10 +650,10 @@ pub fn address_to_lock_hash(address: &str) -> String {
     mol.extend_from_slice(&16u32.to_le_bytes());
     mol.extend_from_slice(&48u32.to_le_bytes());
     mol.extend_from_slice(&49u32.to_le_bytes());
-    mol.extend_from_slice(&code_hash);
+    mol.extend_from_slice(code_hash);
     mol.push(hash_type_byte);
     mol.extend_from_slice(&(args.len() as u32).to_le_bytes());
-    mol.extend_from_slice(&args);
+    mol.extend_from_slice(args);
     let h = blake2b_simd::Params::new()
         .hash_length(32)
         .personal(b"ckb-default-hash")
