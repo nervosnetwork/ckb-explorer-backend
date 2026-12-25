@@ -2012,7 +2012,19 @@ async fn tx_query(
     body_bytes: axum::body::Bytes,
 ) -> Response {
     let body: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
-    let (page, per) = match pagination(&q) {
+    let mut merged_q = q.clone();
+    for key in ["page", "page_size", "per_page"] {
+        if let Some(v) = body.get(key) {
+            if let Some(sv) = v.as_str() {
+                merged_q.insert(key.into(), sv.to_string());
+            } else if let Some(n) = v.as_i64() {
+                merged_q.insert(key.into(), n.to_string());
+            } else if !v.is_null() {
+                merged_q.insert(key.into(), v.to_string());
+            }
+        }
+    }
+    let (page, per) = match pagination(&merged_q) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
@@ -2685,6 +2697,34 @@ async fn address_show(
     }
 }
 async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response {
+    if kind == "udt" {
+        // Mirror Validations::AddressUdtTransaction (runs before validate_pagination_params).
+        let th_opt = q.get("type_hash").map(|v| v.as_str()).unwrap_or("");
+        let valid_th = th_opt.starts_with("0x")
+            && th_opt.len() == 66
+            && th_opt[2..].bytes().all(|b| b.is_ascii_hexdigit());
+        let valid_addr = ckb_explorer_core::external::is_valid_ckb_address(&id);
+        let mut errs = Vec::new();
+        if !valid_th {
+            errs.push(ckb_explorer_core::error::ApiError::new(
+                "URI parameters is invalid",
+                "URI parameters should be a type hash",
+                1025,
+                422,
+            ));
+        }
+        if !valid_addr {
+            errs.push(ckb_explorer_core::error::ApiError::new(
+                "URI parameters is invalid",
+                "URI parameters should be a address hash",
+                1009,
+                422,
+            ));
+        }
+        if !errs.is_empty() {
+            return err(errs);
+        }
+    }
     let (page, per) = match pagination(&q) {
         Ok(v) => v,
         Err(e) => return err(e),
@@ -2770,45 +2810,25 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             txs_preview_json(&s, rows, page, per, total, false).await
         }
         "udt" => {
-            let a = match find_address(&s, &id).await {
+            let _a = match find_address(&s, &id).await {
                 Ok(a) => a,
                 Err(r) => return r,
             };
-            let aid = get_str(&a, "id").parse::<i64>().unwrap_or(-1);
-            if let Some(th) = q.get("type_hash").filter(|v| !v.is_empty()) {
-                let valid_th =
-                    th.starts_with("0x") && th.len() == 66 && th[2..].bytes().all(|b| b.is_ascii_hexdigit());
-                if !valid_th {
-                    return e(1025, "URI parameters is invalid", "URI parameters should be a type hash", 422);
-                }
-                let Some(u) = find_udt(&s, th).await else {
-                    return udt_err();
-                };
-                let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
-                let rows = all_bound(
-                    &s,
-                    &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id WHERE ut.udt_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
-                    &[int(uid)],
-                )
-                .await;
-                let total = count_bound(
-                    &s,
-                    "SELECT count(*) AS c FROM udt_transactions WHERE udt_id = $1",
-                    &[int(uid)],
-                )
-                .await;
-                return txs_preview_json(&s, rows, page, per, total, false).await;
-            }
+            let th = q.get("type_hash").map(|v| v.as_str()).unwrap_or("");
+            let Some(u) = find_udt(&s, th).await else {
+                return udt_err();
+            };
+            let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.* FROM ckb_transactions t JOIN address_udt_transactions aut ON aut.ckb_transaction_id = t.id WHERE aut.address_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
-                &[int(aid)],
+                &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id WHERE ut.udt_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
+                &[int(uid)],
             )
             .await;
             let total = count_bound(
                 &s,
-                "SELECT count(*) AS c FROM address_udt_transactions WHERE address_id = $1",
-                &[int(aid)],
+                "SELECT count(*) AS c FROM udt_transactions WHERE udt_id = $1",
+                &[int(uid)],
             )
             .await;
             txs_preview_json(&s, rows, page, per, total, false).await
@@ -3807,24 +3827,46 @@ async fn statistics_show(State(s): State<AppState>, Path(id): Path<String>) -> R
     json_serialize(&payload)
 }
 async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
-    let to = q.get("to").cloned().unwrap_or_default();
-    let rows = all(&s, "SELECT hash_rate, difficulty, uncle_rate FROM epoch_statistics ORDER BY epoch_number ASC LIMIT 1000").await;
-    let ts_row = one_sql(
+    let _ = q;
+    let rows = all(
         &s,
-        "SELECT updated_at FROM statistic_infos ORDER BY id DESC LIMIT 1",
+        "SELECT epoch_number, hash_rate, difficulty, uncle_rate FROM epoch_statistics ORDER BY epoch_number ASC",
     )
-    .await
-    .unwrap_or_default();
-    let created_ts = epoch_secs(&ts_row, "updated_at");
-    let _ = to;
+    .await;
+    let hash_rate: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "epoch_number": get_i64(r, "epoch_number"),
+                "hash_rate": r.get("hash_rate").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let difficulty: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "epoch_number": get_i64(r, "epoch_number"),
+                "difficulty": r.get("difficulty").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
+    let uncle_rate: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "epoch_number": get_i64(r, "epoch_number"),
+                "uncle_rate": r.get("uncle_rate").cloned().unwrap_or(Value::Null),
+            })
+        })
+        .collect();
     let a = serde_json::json!({
-        "hash_rate": rows.iter().map(|r| r.get("hash_rate").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-        "difficulty": rows.iter().map(|r| r.get("difficulty").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-        "uncle_rate": rows.iter().map(|r| r.get("uncle_rate").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
-        "created_at_unixtimestamp": created_ts,
+        "hash_rate": hash_rate,
+        "difficulty": difficulty,
+        "uncle_rate": uncle_rate,
     });
     json(v1_data(
-        &Value::String("1".into()),
+        &Value::String(epoch_secs_now()),
         "statistic_info_chart",
         a,
     ))
@@ -4590,58 +4632,89 @@ async fn distribution(
     )
     .await
     .unwrap_or_default();
-    let mut a = Map::new();
-    a.insert(
-        "created_at_unixtimestamp".into(),
-        Value::String(get_str(&row, "created_at_unixtimestamp")),
+    let mut raw_attrs: Vec<(String, Box<serde_json::value::RawValue>)> = Vec::new();
+    let push_val = |out: &mut Vec<(String, Box<serde_json::value::RawValue>)>, k: &str, v: &Value| {
+        if let Ok(rv) = serde_json::value::to_raw_value(v) {
+            out.push((k.to_string(), rv));
+        }
+    };
+    push_val(
+        &mut raw_attrs,
+        "created_at_unixtimestamp",
+        &Value::String(get_str(&row, "created_at_unixtimestamp")),
     );
     for key in valid_keys {
         match key {
             "updated_at" => {}
             "miner_address_distribution" => {
-                let dist_val = match miner_checkpoint.flatten() {
-                    None => Value::Null,
+                let raw_dist: Box<serde_json::value::RawValue> = match miner_checkpoint.flatten() {
+                    None => serde_json::value::RawValue::from_string("null".into()).unwrap(),
                     Some(checkpoint) => {
                         let cache_key = format!("miner_address_distribution:{checkpoint}");
-                        if let Some(cached) = s.cache_get(&cache_key).await {
-                            serde_json::from_str::<Value>(&cached)
-                                .unwrap_or_else(|_| Value::Array(vec![]))
+                        let cached_obj = s.cache_get(&cache_key).await.and_then(|cached| {
+                            let trimmed = cached.trim();
+                            // Ignore stale cached empty arrays from earlier timeouts.
+                            if trimmed.starts_with('{')
+                                && serde_json::from_str::<serde_json::Value>(trimmed).is_ok()
+                            {
+                                serde_json::value::RawValue::from_string(trimmed.to_string()).ok()
+                            } else {
+                                None
+                            }
+                        });
+                        if let Some(rv) = cached_obj {
+                            rv
                         } else {
                             let cutoff_ms =
                                 chrono::Utc::now().timestamp_millis() - checkpoint * 86_400 * 1000;
-                            let rows = all_bound(
+                            match try_all_bound(
                                 &s,
                                 "SELECT miner_hash, count(*) AS c FROM blocks WHERE timestamp >= $1 AND miner_hash IS NOT NULL GROUP BY miner_hash ORDER BY c DESC",
                                 &[int(cutoff_ms)],
                             )
-                            .await;
-                            let val = if rows.is_empty() {
-                                Value::Array(vec![])
-                            } else {
-                                let cut_off = ((rows.len() as f64) * 0.7).floor() as usize;
-                                let mut m = Map::new();
-                                for r in rows.iter().take(cut_off + 1) {
-                                    m.insert(get_str(r, "miner_hash"), Value::String(get_str(r, "c")));
+                            .await
+                            {
+                                Ok(rows) if !rows.is_empty() => {
+                                    let cut_off = ((rows.len() as f64) * 0.7).floor() as usize;
+                                    let mut entries: Vec<(String, Value)> =
+                                        Vec::with_capacity(cut_off + 2);
+                                    for r in rows.iter().take(cut_off + 1) {
+                                        entries.push((
+                                            get_str(r, "miner_hash"),
+                                            Value::String(get_str(r, "c")),
+                                        ));
+                                    }
+                                    let tail: Vec<i64> = rows
+                                        .iter()
+                                        .skip(cut_off + 1)
+                                        .map(|r| get_i64(r, "c"))
+                                        .collect();
+                                    let other_str = if tail.is_empty() {
+                                        String::new()
+                                    } else {
+                                        tail.iter().sum::<i64>().to_string()
+                                    };
+                                    entries.push(("other".into(), Value::String(other_str)));
+                                    let rv = ordered_object_raw(&entries);
+                                    s.cache_put(&cache_key, rv.get(), 86_400).await;
+                                    rv
                                 }
-                                let tail: Vec<i64> = rows
-                                    .iter()
-                                    .skip(cut_off + 1)
-                                    .map(|r| get_i64(r, "c"))
-                                    .collect();
-                                let other_str = if tail.is_empty() {
-                                    String::new()
-                                } else {
-                                    tail.iter().sum::<i64>().to_string()
-                                };
-                                m.insert("other".into(), Value::String(other_str));
-                                Value::Object(m)
-                            };
-                            s.cache_put(&cache_key, &val.to_string(), 86_400).await;
-                            val
+                                Ok(_) => {
+                                    serde_json::value::RawValue::from_string("[]".into()).unwrap()
+                                }
+                                Err(err) => {
+                                    tracing::warn!(
+                                        checkpoint,
+                                        error = %err,
+                                        "miner_address_distribution query failed (not caching)"
+                                    );
+                                    serde_json::value::RawValue::from_string("[]".into()).unwrap()
+                                }
+                            }
                         }
                     }
                 };
-                a.insert("miner_address_distribution".into(), dist_val);
+                raw_attrs.push(("miner_address_distribution".into(), raw_dist));
             }
             "address_balance_distribution"
             | "block_time_distribution"
@@ -4655,7 +4728,7 @@ async fn distribution(
                     }
                     other => other,
                 };
-                a.insert(key.to_string(), fn_stringify(&parsed));
+                push_val(&mut raw_attrs, key, &fn_stringify(&parsed));
             }
             "nodes_distribution" => {
                 let mut val = row.get("nodes_distribution").cloned().unwrap_or(Value::Null);
@@ -4674,7 +4747,7 @@ async fn distribution(
                     Value::String(st) => serde_json::from_str(&st).unwrap_or(Value::Array(vec![])),
                     other => other,
                 };
-                a.insert("nodes_distribution".into(), parsed);
+                push_val(&mut raw_attrs, "nodes_distribution", &parsed);
             }
             "average_block_time" => {
                 let val = row.get("average_block_time").cloned().unwrap_or(Value::Null);
@@ -4683,19 +4756,31 @@ async fn distribution(
                     Value::String(st) => serde_json::from_str(&st).unwrap_or(Value::Array(vec![])),
                     other => other,
                 };
-                a.insert("average_block_time".into(), parsed);
+                push_val(&mut raw_attrs, "average_block_time", &parsed);
             }
             _ => {}
         }
     }
-    with_cache_control(
-        json(v1_data(
-            &Value::String(now_ts.to_string()),
-            "distribution_data",
-            Value::Object(a),
-        )),
-        CC,
-    )
+    struct RawAttrMap(Vec<(String, Box<serde_json::value::RawValue>)>);
+    impl serde::Serialize for RawAttrMap {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeMap;
+            let mut m = serializer.serialize_map(Some(self.0.len()))?;
+            for (k, v) in &self.0 {
+                m.serialize_entry(k, v)?;
+            }
+            m.end()
+        }
+    }
+    let payload = OrderedFastJsonApi {
+        data: OrderedFastJsonApiData {
+            id: Value::String(now_ts.to_string()),
+            typ: "distribution_data",
+            attributes: RawAttrMap(raw_attrs),
+            relationships: None,
+        },
+    };
+    with_cache_control(json_serialize(&payload), CC)
 }
 fn fn_stringify(v: &Value) -> Value {
     match v {
@@ -5079,7 +5164,7 @@ async fn market_index(State(s): State<AppState>) -> Response {
 async fn market_show(State(s): State<AppState>, Path(id): Path<String>) -> Response {
     const CC: &str = "max-age=1800, public, stale-while-revalidate=600, stale-if-error=600";
     if !["total_supply", "circulating_supply"].contains(&id.as_str()) {
-        return with_cache_control((axum::http::StatusCode::NO_CONTENT).into_response(), CC);
+        return with_cache_control(json(Value::Null), CC);
     }
     let need_total_supply = id == "total_supply";
     let v = if let Some((total_supply, circulating_supply)) =
@@ -5110,7 +5195,8 @@ async fn external_stats(State(s): State<AppState>, Path(id): Path<String>) -> Re
     let row = one_sql(&s, "SELECT number FROM blocks ORDER BY number DESC LIMIT 1")
         .await
         .unwrap_or_default();
-    json(Value::String(get_str(&row, "number")))
+    // Rails `render json: Block.recent.first&.number.to_s` emits bare decimal digits (unquoted).
+    raw_json_response(get_str(&row, "number"))
 }
 
 // ---------- UDT family ----------
@@ -5257,7 +5343,8 @@ async fn enrich_udt_attrs(s: &AppState, r: &Map<String, Value>) -> Value {
 }
 
 async fn udt_list(s: AppState, q: Q, kind: &str) -> Response {
-    let (page, per) = match pagination(&q) {
+    // Udt does not override Kaminari's default_per_page (25).
+    let (page, per) = match pagination_with_default(&q, 25) {
         Ok(v) => v,
         Err(e) => return err(e),
     };
@@ -5285,10 +5372,24 @@ async fn udt_list(s: AppState, q: Q, kind: &str) -> Response {
         "omiga" => {
             joins.push_str(" JOIN omiga_inscription_infos oii ON oii.udt_id = u.id");
             conds.push("u.udt_type = 4".to_string());
-            conds.push(
-                "NOT (oii.mint_status = 1 AND oii.udt_hash IN (SELECT pre_udt_hash FROM omiga_inscription_infos WHERE pre_udt_hash IS NOT NULL))"
-                    .to_string(),
-            );
+            // Mirror OmigaInscriptionsController#index: pre_udt_hash is bytea while udt_hash is varchar.
+            let pre_rows = all(
+                &s,
+                "SELECT pre_udt_hash FROM omiga_inscription_infos WHERE pre_udt_hash IS NOT NULL",
+            )
+            .await;
+            let pre_hashes: Vec<String> = pre_rows
+                .iter()
+                .map(|r| get_str(r, "pre_udt_hash"))
+                .filter(|h| !h.is_empty())
+                .collect();
+            if !pre_hashes.is_empty() {
+                conds.push(format!(
+                    "NOT (oii.mint_status = 1 AND oii.udt_hash = ANY(${idx}))"
+                ));
+                params.push(text_list(&pre_hashes));
+                idx += 1;
+            }
         }
         _ => {
             // fungible_tokens: sudt(0), xudt(5), xudt_compatible(6), ssri(8)
@@ -5559,6 +5660,16 @@ async fn udt_update(
     json(Value::String("ok".into()))
 }
 async fn udt_holder_alloc(State(s): State<AppState>, Path(id): Path<String>) -> Response {
+    let valid_th =
+        id.starts_with("0x") && id.len() == 66 && id[2..].bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid_th {
+        return e(
+            1025,
+            "URI parameters is invalid",
+            "URI parameters should be a type hash",
+            422,
+        );
+    }
     let Some(u) = find_udt(&s, &id).await else {
         return udt_err();
     };

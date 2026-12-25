@@ -161,11 +161,29 @@ async fn all_routes_against_seeded_pg() {
     let ssri_server = rpc_server(json!("0x54657374546f6b656e")).await;
     let ckb_server = rpc_server(json!({"version":"0.110.0","node_id":"QmMock","addresses":["127.0.0.1:8115"],"active":true})).await;
 
+    let valid_ckb_addr = {
+        let mut payload: Vec<u8> = vec![0x00];
+        payload.extend_from_slice(&[0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23, 0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b, 0xbd, 0xa3, 0xcc, 0xe8]);
+        payload.push(0x01);
+        payload.extend_from_slice(&[0x42u8; 20]);
+        ckb_explorer_core::external::bech32_encode("ckb", &payload).expect("valid ckb address")
+    };
+    let valid_ckb_lh = ckb_explorer_core::external::address_to_lock_hash(&valid_ckb_addr);
+    let _ = sqlx::query(
+        "INSERT INTO addresses (id, address_hash, lock_hash, balance, created_at, updated_at) \
+         VALUES (999001, $1, $2, 0, now(), now()) ON CONFLICT (id) DO NOTHING",
+    )
+    .bind(valid_ckb_addr.as_bytes())
+    .bind(hex::decode(valid_ckb_lh.trim_start_matches("0x")).unwrap())
+    .execute(&pool)
+    .await;
+
     let _ = sqlx::query(
         "UPDATE udt_verifications SET token = 123456, sent_at = now() - interval '2 minutes' WHERE id = 1",
     )
     .execute(&pool)
     .await;
+    let pool_cleanup = pool.clone();
     let mailer = Arc::new(CapturingMailer::default());
     let mut state = AppState::for_tests(Some(pool));
     state.das = Arc::new(HttpExternal::with_url(das_server.uri()));
@@ -220,7 +238,7 @@ async fn all_routes_against_seeded_pg() {
         format!("/api/v1/address_transactions/download_csv?id={LOCK_HASH}"),
         format!("/api/v1/address_transactions/{LOCK_HASH}/download_csv"),
         format!("/api/v1/address_dao_transactions/{LOCK_HASH}"),
-        format!("/api/v1/address_udt_transactions/{LOCK_HASH}"),
+        format!("/api/v1/address_udt_transactions/{valid_ckb_addr}?type_hash={TYPE_HASH}"),
         format!("/api/v1/address_pending_transactions/{LOCK_HASH}"),
         format!("/api/v1/address_live_cells/{LOCK_HASH}"),
         format!("/api/v1/address_deployed_cells/{LOCK_HASH}"),
@@ -399,7 +417,7 @@ async fn all_routes_against_seeded_pg() {
         "/api/v2/udt_hourly_statistics?page=1&page_size=10".into(),
         "/api/v2/udt_hourly_statistics/1".into(),
         "/api/v2/rgb_assets_statistics?page=1&page_size=10".into(),
-        format!("/api/v2/rgb_top_holders/{TYPE_HASH}"),
+        format!("/api/v2/rgb_top_holders/{XUDT_TYPE_HASH}"),
         "/api/v2/fiber/graph_nodes?page=1&page_size=10".into(),
         "/api/v2/fiber/graph_nodes/node-seed-1".into(),
         "/api/v2/fiber/graph_nodes/addresses".into(),
@@ -920,6 +938,9 @@ async fn all_routes_against_seeded_pg() {
         }
     }
 
+    let _ = sqlx::query("DELETE FROM addresses WHERE id = 999001")
+        .execute(&pool_cleanup)
+        .await;
     let failures = failures.borrow();
     assert!(
         failures.is_empty(),

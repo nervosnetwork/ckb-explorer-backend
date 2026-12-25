@@ -3,22 +3,63 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use ckb_explorer_core::error::{error_body, ApiError};
-use serde_json::{Map, Value};
+use ckb_explorer_core::error::{errors_body, ApiError};
+use serde_json::{value::RawValue, Map, Value};
 use std::collections::HashMap;
 
 pub type Q = HashMap<String, String>;
 
 pub const JSON_API_CONTENT_TYPE: &str = "application/vnd.api+json; charset=utf-8";
 
-pub fn err(err: ApiError) -> Response {
-    let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut resp = (status, Json(error_body(&err))).into_response();
+pub trait IntoApiErrors {
+    fn into_api_errors(self) -> Vec<ApiError>;
+}
+impl IntoApiErrors for ApiError {
+    fn into_api_errors(self) -> Vec<ApiError> {
+        vec![self]
+    }
+}
+impl IntoApiErrors for Vec<ApiError> {
+    fn into_api_errors(self) -> Vec<ApiError> {
+        self
+    }
+}
+
+pub fn err(err: impl IntoApiErrors) -> Response {
+    let errs = err.into_api_errors();
+    let status = errs
+        .first()
+        .and_then(|e| StatusCode::from_u16(e.status).ok())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let mut resp = (status, Json(errors_body(&errs))).into_response();
     resp.headers_mut().insert(
         header::CONTENT_TYPE,
         header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
     );
     resp
+}
+pub fn raw_json_response(body: String) -> Response {
+    let mut resp = (StatusCode::OK, body).into_response();
+    resp.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static(JSON_API_CONTENT_TYPE),
+    );
+    resp
+}
+/// Serialize an ordered slice of `(key, value)` pairs into a JSON object preserving insertion order.
+pub fn ordered_object_raw(entries: &[(String, Value)]) -> Box<RawValue> {
+    let mut s = String::with_capacity(entries.len() * 32 + 2);
+    s.push('{');
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            s.push(',');
+        }
+        s.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".into()));
+        s.push(':');
+        s.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "null".into()));
+    }
+    s.push('}');
+    RawValue::from_string(s).unwrap_or_else(|_| RawValue::from_string("{}".into()).unwrap())
 }
 pub fn err_empty_404() -> Response {
     (StatusCode::NOT_FOUND, "").into_response()
@@ -89,49 +130,44 @@ pub fn v2_data(v: Value) -> Value {
 
 pub const MAX_PAGE: i64 = 10_000_000;
 
-pub fn pagination(q: &Q) -> Result<(i64, i64), ApiError> {
-    let page: i64 = q
-        .get("page")
-        .map(|x| x.parse())
-        .transpose()
-        .map_err(|_| {
-            ApiError::new(
-                "Page Param Invalid",
-                "Params page should be a integer",
-                1007,
-                400,
-            )
-        })?
-        .unwrap_or(1);
-    let per: i64 = q
-        .get("page_size")
-        .or_else(|| q.get("per_page"))
-        .map(|x| x.parse())
-        .transpose()
-        .map_err(|_| {
-            ApiError::new(
-                "Page Size Param Invalid",
-                "Params page size should be a integer",
-                1008,
-                400,
-            )
-        })?
-        .unwrap_or(10);
-    if !(1..=MAX_PAGE).contains(&page) {
-        return Err(ApiError::new(
-            "Page Param Invalid",
-            "Params page should be a integer",
-            1007,
-            400,
-        ));
-    }
-    if per < 1 {
-        return Err(ApiError::new(
-            "Page Size Param Invalid",
-            "Params page size should be a integer",
-            1008,
-            400,
-        ));
+pub fn pagination(q: &Q) -> Result<(i64, i64), Vec<ApiError>> {
+    pagination_with_default(q, 10)
+}
+
+pub fn pagination_with_default(q: &Q, default_per: i64) -> Result<(i64, i64), Vec<ApiError>> {
+    let mut errs = Vec::new();
+    let page = match q.get("page") {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(p) if (1..=MAX_PAGE).contains(&p) => p,
+            _ => {
+                errs.push(ApiError::new(
+                    "Page Param Invalid",
+                    "Params page should be a integer",
+                    1007,
+                    400,
+                ));
+                1
+            }
+        },
+        None => 1,
+    };
+    let per = match q.get("page_size").or_else(|| q.get("per_page")) {
+        Some(raw) => match raw.parse::<i64>() {
+            Ok(p) if p >= 1 => p,
+            _ => {
+                errs.push(ApiError::new(
+                    "Page Size Param Invalid",
+                    "Params page size should be a integer",
+                    1008,
+                    400,
+                ));
+                default_per
+            }
+        },
+        None => default_per,
+    };
+    if !errs.is_empty() {
+        return Err(errs);
     }
     // Rails Kaminari clamps page_size > 100 via max_paginates_per instead of returning 400.
     let per = per.min(100);
@@ -208,12 +244,20 @@ mod tests {
         assert_eq!(pagination(&q).unwrap(), (MAX_PAGE, 10));
 
         q.insert("page".into(), (MAX_PAGE + 1).to_string());
-        let err = pagination(&q).unwrap_err();
-        assert_eq!(err.code, 1007);
-        assert_eq!(err.status, 400);
+        let errs = pagination(&q).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].code, 1007);
+        assert_eq!(errs[0].status, 400);
 
         q.insert("page".into(), i64::MAX.to_string());
-        let err = pagination(&q).unwrap_err();
-        assert_eq!(err.code, 1007);
+        let errs = pagination(&q).unwrap_err();
+        assert_eq!(errs[0].code, 1007);
+
+        // Both invalid -> returns both 1007 and 1008.
+        q.insert("page".into(), "0".into());
+        q.insert("page_size".into(), "bad".into());
+        let errs = pagination(&q).unwrap_err();
+        let codes: Vec<i64> = errs.iter().map(|e| e.code).collect();
+        assert_eq!(codes, vec![1007, 1008]);
     }
 }

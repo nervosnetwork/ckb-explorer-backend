@@ -110,3 +110,20 @@ The following endpoints from legacy `ckb-explorer` are intentionally **not serve
   - `GET /api/v2/portfolio/ckb_transactions`
   - `GET /api/v2/portfolio/ckb_transactions/download_csv`
 - **Rationale**: Never integrated into `ckb-explorer-frontend` (0 references across codebase and history) and receives 0 production traffic on Mainnet and Testnet. Removing Portfolio eliminates JWT/`SECRET_KEY_BASE` coupling between Rails and Rust. Existing database tables (`users`, `portfolios`) are left untouched.
+
+---
+
+## 9. Legacy Rails Pagination & Query Bugs Intentionally Fixed in Rust
+
+- **`GET /api/v2/ckb_transactions/:id/display_inputs` (cellbase pagination)**:
+  - **Legacy Rails**: `CkbTransactionsController#display_inputs` returns `cellbase_display_inputs` unpaginated, repeating the sole synthetic input on `page=2&page_size=1` even though `meta.total == 1`.
+  - **Rust**: Properly paginates the single synthetic cellbase input, returning `[]` for `page > 1`.
+- **`GET /api/v1/address_transactions/download_csv` (UDT cell types)**:
+  - **Legacy Rails**: `output.udt?` only checks `cell_type = 3` (`sudt`), omitting xUDT / Omiga / SSRI cells from CSV exports.
+  - **Rust**: Recognizes all fungible UDT cell types (`udt`, `omiga_inscription`, `xudt`, `xudt_compatible`, `ssri`).
+- **`GET /api/v1/contract_transactions/download_csv` (newest-first slice)**:
+  - **Legacy Rails**: ActiveRecord `find_in_batches` overrides `.order("block_timestamp desc")` to `id ASC`, accidentally exporting the oldest 500 DAO transactions.
+  - **Rust**: Exports the newest `query_default_limit` committed DAO transactions in descending timestamp order.
+- **`GET /api/v2/nft/collections/:collection_id/items/:item_id/transfers` & unindexed address filter**:
+  - **Legacy Rails**: Ignores `:item_id` when listing item transfers, and matches `WHERE from_id IS NULL` (leaking all mints/burns) when filtering by an unindexed CKB address.
+  - **Rust**: Filters strictly by `:item_id` and returns an empty list for unindexed addresses.

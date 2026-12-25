@@ -94,10 +94,26 @@ async fn etag_and_conditional_get(req: Request<Body>, next: Next) -> Response {
         return resp;
     }
 
+    const MAX_ETAG_BYTES: usize = 16 * 1024 * 1024;
     let (mut parts, body) = resp.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, 16 * 1024 * 1024).await else {
+    // Skip ETag buffering for responses larger than 16 MiB so large downloads/snapshots
+    // are never truncated to an empty 200 OK body.
+    let declared_len = parts
+        .headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if declared_len.is_some_and(|n| n > MAX_ETAG_BYTES)
+        || axum::body::HttpBody::size_hint(&body).lower() > MAX_ETAG_BYTES as u64
+    {
+        return Response::from_parts(parts, body);
+    }
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
         return Response::from_parts(parts, Body::empty());
     };
+    if bytes.len() > MAX_ETAG_BYTES {
+        return Response::from_parts(parts, Body::from(bytes));
+    }
 
     let etag_val = if let Some(existing) = parts
         .headers

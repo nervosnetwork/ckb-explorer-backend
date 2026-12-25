@@ -103,19 +103,84 @@ async fn external_clients_via_mock_servers() {
     let key = v.as_object().unwrap().keys().next().cloned().unwrap();
     assert_eq!(v[&key], "seed.test");
 
-    // Bitcoin raw tx query via RPC mock
+    // Bitcoin raw tx query via RPC mock (also verifies `"error": null` JSON-RPC 1.0/2.0 envelope)
+    let btc_null_err = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"result":{"txid":"abc123","vin":[]},"error":null,"id":1})),
+        )
+        .mount(&btc_null_err)
+        .await;
+    let mut state_btc = state.clone();
+    state_btc.btc = Arc::new(HttpExternal::with_url(btc_null_err.uri()));
+    let app_btc = build_router(state_btc);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/bitcoin_transactions")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"txids":["abc123","abc123"]}"#))
+        .unwrap();
+    let r = app_btc.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v.as_object().unwrap().len(), 1);
+    assert_eq!(v["abc123"]["result"]["txid"], "abc123");
+    assert_eq!(v["abc123"]["error"], serde_json::Value::Null);
+    assert_eq!(v["abc123"]["id"], 1);
+
+    // #29: missing or non-array txids -> 404 {}
+    for bad in [r#"{}"#, r#"{"txids":"not-an-array"}"#, r#"{"txids":null}"#] {
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/v2/bitcoin_transactions")
+            .header("content-type", "application/json")
+            .body(Body::from(bad))
+            .unwrap();
+        let r = app_btc.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND, "body={bad}");
+        assert_eq!(j(r).await, json!({}));
+    }
+
+    // #29: all-error batch -> 200 {} (and testnet Signet-first fallback to btc)
+    let err_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/"))
+        .respond_with(
+            ResponseTemplate::new(500).set_body_json(
+                json!({"result":null,"error":{"code":-5,"message":"No such mempool or blockchain transaction"},"id":1}),
+            ),
+        )
+        .mount(&err_rpc)
+        .await;
+    let mut state_err = state.clone();
+    state_err.btc = Arc::new(HttpExternal::with_url(err_rpc.uri()));
+    let app_err = build_router(state_err);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/bitcoin_transactions")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"txids":["unknown-txid","not-a-txid"]}"#))
+        .unwrap();
+    let r = app_err.oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(j(r).await, json!({}));
+
+    let mut state_testnet = state.clone();
+    state_testnet.cfg.net_mode = "testnet".into();
+    state_testnet.btc_signet = Some(Arc::new(HttpExternal::with_url(err_rpc.uri())));
+    state_testnet.btc = Arc::new(HttpExternal::with_url(btc_null_err.uri()));
+    let app_testnet = build_router(state_testnet);
     let req = Request::builder()
         .method("POST")
         .uri("/api/v2/bitcoin_transactions")
         .header("content-type", "application/json")
         .body(Body::from(r#"{"txids":["abc123"]}"#))
         .unwrap();
-    let r = app.clone().oneshot(req).await.unwrap();
+    let r = app_testnet.oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let v = j(r).await;
-    assert_eq!(v["abc123"]["result"]["txid"], "abc123");
-    assert_eq!(v["abc123"]["error"], serde_json::Value::Null);
-    assert_eq!(v["abc123"]["id"], 1);
+    assert_eq!(j(r).await["abc123"]["result"]["txid"], "abc123");
 
     // CoTA is_claimed via JSON-RPC mock
     let req = Request::builder()

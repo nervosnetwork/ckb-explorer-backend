@@ -11,6 +11,7 @@ pub struct AppState {
     pub cota: Arc<dyn CotaClient>,
     pub das: Arc<dyn DasClient>,
     pub btc: Arc<dyn RpcClient>,
+    pub btc_signet: Option<Arc<dyn RpcClient>>,
     pub fiber: Arc<dyn RpcClient>,
     pub ssri: Arc<dyn SsriClient>,
     pub ckb_rpc: Arc<dyn RpcClient>,
@@ -57,10 +58,22 @@ impl AppState {
         )
         .await;
         let cache: Arc<dyn CacheStore> = Arc::new(Cache::connect(&cfg.redis_url).await?);
+        let btc_signet: Option<Arc<dyn RpcClient>> = cfg
+            .bitcoin_signet_node_url
+            .as_deref()
+            .filter(|u| !u.is_empty())
+            .map(|_| {
+                Arc::new(HttpExternal::with_basic_auth(
+                    cfg.bitcoin_signet_node_url.clone(),
+                    cfg.bitcoin_signet_user.clone(),
+                    cfg.bitcoin_signet_pass.clone(),
+                )) as Arc<dyn RpcClient>
+            });
         Ok(Self {
             cota: Arc::new(HttpExternal::new(cfg.cota_aggregator_url.clone())),
             das: Arc::new(HttpExternal::new(Some(cfg.das_indexer_url.clone()))),
             btc: Arc::new(HttpExternal::new(cfg.bitcoin_node_url.clone())),
+            btc_signet,
             fiber: Arc::new(HttpExternal::new(cfg.fiber_node_url.clone())),
             ssri: Arc::new(HttpExternal::new(cfg.ssri_url.clone())),
             ckb_rpc: Arc::new(HttpExternal::new(Some(cfg.ckb_node_url.clone()))),
@@ -79,6 +92,7 @@ impl AppState {
             cota: fake.clone(),
             das: fake.clone(),
             btc: fake.clone(),
+            btc_signet: None,
             fiber: fake.clone(),
             ssri: fake.clone(),
             ckb_rpc: fake.clone(),

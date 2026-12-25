@@ -431,3 +431,135 @@ async fn v2_pending_count_shape() {
     let v = body_json(r).await;
     assert_eq!(v["data"], 0);
 }
+
+#[tokio::test]
+async fn github_issues_stateless_regressions() {
+    // #14 / #18 / #23 / #24: combined invalid page & page_size returns BOTH codes [1007, 1008]
+    for uri in [
+        "/api/v1/contract_transactions/nervos_dao?page=0&page_size=not-an-integer",
+        "/api/v1/udts?page=bad&page_size=bad",
+        "/api/v1/xudts?page=bad&page_size=bad",
+    ] {
+        let r = app().oneshot(v1_req("GET", uri)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{uri}");
+        let v = body_json(r).await;
+        let codes: Vec<i64> = v
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["code"].as_i64())
+            .collect();
+        assert_eq!(codes, vec![1007, 1008], "{uri}");
+    }
+
+    // #19: address_udt_transactions validates type_hash (1025) and address (1009) before pagination
+    let valid_th = format!("0x{}", "ab".repeat(32));
+    let r = app()
+        .oneshot(v1_req(
+            "GET",
+            &format!("/api/v1/address_udt_transactions/bad?type_hash={valid_th}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body_json(r).await[0]["code"], 1009);
+
+    let valid_addr = {
+        let mut payload: Vec<u8> = vec![0x00];
+        payload.extend_from_slice(&[0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23, 0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b, 0xbd, 0xa3, 0xcc, 0xe8]);
+        payload.push(0x01);
+        payload.extend_from_slice(&[0x33u8; 20]);
+        ckb_explorer_core::external::bech32_encode("ckb", &payload).unwrap()
+    };
+    let r = app()
+        .oneshot(v1_req(
+            "GET",
+            &format!("/api/v1/address_udt_transactions/{valid_addr}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body_json(r).await[0]["code"], 1025);
+
+    let r = app()
+        .oneshot(v1_req(
+            "GET",
+            &format!("/api/v1/address_udt_transactions/{valid_addr}?type_hash={valid_th}&page=0&page_size=x"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let codes: Vec<i64> = body_json(r)
+        .await
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["code"].as_i64())
+        .collect();
+    assert_eq!(codes, vec![1007, 1008]);
+
+    // #20: UDT list endpoints default to page_size = 25 (Kaminari default)
+    for uri in ["/api/v1/omiga_inscriptions", "/api/v1/udts", "/api/v1/xudts"] {
+        let r = app().oneshot(v1_req("GET", uri)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{uri}");
+        assert_eq!(body_json(r).await["meta"]["page_size"], 25, "{uri}");
+    }
+
+    // #22: udts/:id/holder_allocation invalid type_hash -> 422 code 1025
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/udts/not-a-hash/holder_allocation"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body_json(r).await[0]["code"], 1025);
+
+    // #26 & #27: missing NFT collection holders -> 404 code 2001; missing collection items -> 404
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/nft/collections/999999999/holders"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(body_json(r).await[0]["code"], 2001);
+
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/nft/collections/999999999/items"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // #32: rgb_live_cells rejects missing/unknown/wrong-network code_hash with empty list
+    for uri in [
+        "/api/v2/rgb_live_cells?page=1&page_size=7",
+        "/api/v2/rgb_live_cells?page=1&page_size=7&code_hash=0x0000000000000000000000000000000000000000000000000000000000000000",
+        "/api/v2/rgb_live_cells?page=1&page_size=7&code_hash=0x61ca7a4796a4eb19ca4f0d065cb9b10ddcf002f10f7cbb810c706cb6bb5c3248",
+    ] {
+        let r = app().oneshot(plain("GET", uri)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{uri}");
+        let v = body_json(r).await;
+        assert_eq!(v["cells"], serde_json::json!([]));
+        assert_eq!(v["meta"]["total"], 0);
+    }
+
+    // #36: unknown market_data indicator returns 200 null with Cache-Control
+    let r = app()
+        .oneshot(plain("GET", "/api/v1/market_data/not-a-supply"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert!(r.headers().contains_key("cache-control"));
+    assert_eq!(body_text(r).await, "null");
+
+    // #40: fiber/statistics/created_at_unixtimestamp returns 200
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/fiber/statistics/created_at_unixtimestamp"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body_json(r).await, serde_json::json!({"data": []}));
+
+    // SYS-13: cell_data.data starting with ASCII "0x..." must still be hex-encoded as binary
+    assert_eq!(
+        ckb_explorer_core::db::decode_bytea_col("data", b"0xdead"),
+        serde_json::json!("0x307864656164")
+    );
+}

@@ -37,7 +37,6 @@ const ASCII_HEX_OR_BIN_BYTEA_COLS: &[&str] = &[
     "code_hash",
     "tx_hash",
     "block_hash",
-    "data",
 ];
 
 pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
@@ -360,6 +359,7 @@ pub async fn one_where(
 }
 
 /// Generic bound-parameter list query.
+#[derive(Clone)]
 pub enum Bound {
     Text(String),
     Int(i64),
