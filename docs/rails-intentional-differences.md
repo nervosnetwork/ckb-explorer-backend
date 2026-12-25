@@ -127,3 +127,6 @@ The following endpoints from legacy `ckb-explorer` are intentionally **not serve
 - **`GET /api/v2/nft/collections/:collection_id/items/:item_id/transfers` & unindexed address filter**:
   - **Legacy Rails**: Ignores `:item_id` when listing item transfers, and matches `WHERE from_id IS NULL` (leaking all mints/burns) when filtering by an unindexed CKB address.
   - **Rust**: Filters strictly by `:item_id` and returns an empty list for unindexed addresses.
+- **No implicit Rails `(.:format)` suffix stripping on integer `:id` routes** (`cell_{input,output}_{data,lock_scripts,type_scripts}/:id`):
+  - **Legacy Rails**: `resources ..., only: :show` implicitly generates `/:id(.:format)`, so a non-integer decimal path such as `/api/v1/cell_output_data/132446500.5` is split into `id = "132446500"` and `format = "5"`, returning `200 OK` for id `132446500` despite the validator requiring an integer.
+  - **Rust**: Parses the full `:id` path segment strictly as an integer and returns `422` (`1013` / `1015`, `"URI parameters should be a integer"`) for values like `132446500.5`.
