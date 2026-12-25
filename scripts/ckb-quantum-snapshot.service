@@ -1,0 +1,15 @@
+[Unit]
+Description=Refresh CKB Explorer daily quantum adoption statistics
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=1h
+StartLimitBurst=4
+
+[Service]
+Type=oneshot
+User=ckb-explorer
+WorkingDirectory=/opt/ckb-explorer-rust
+EnvironmentFile=/opt/ckb-explorer-rust/.env
+ExecStart=/opt/ckb-explorer-rust/ckb-explorer-rust quantum-snapshot
+Restart=on-failure
+RestartSec=10min

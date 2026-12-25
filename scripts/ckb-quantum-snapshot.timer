@@ -1,0 +1,9 @@
+[Unit]
+Description=Schedule CKB quantum adoption after daily supply is indexed
+
+[Timer]
+OnCalendar=*-*-* 09:00:00 Asia/Shanghai
+Persistent=true
+
+[Install]
+WantedBy=timers.target

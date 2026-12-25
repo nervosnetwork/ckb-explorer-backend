@@ -7,7 +7,7 @@ A Rust rewrite of [ckb-explorer](https://github.com/nervosnetwork/ckb-explorer) 
 
 ```text
 Cargo.toml                     # workspace (root binary: ckb-explorer-rust)
-src/main.rs                    # CLI: `api` subcommand
+src/main.rs                    # CLI: api, quantum-snapshot, quantum-backfill
 config/                        # Bundled mainnet/testnet network settings
 crates/core/                   # Config, PG row mapping, Redis/memory cache, external-service traits/clients
 crates/api/                    # Axum V1/V2 API (see docs/route-inventory.md)
@@ -22,12 +22,20 @@ docs/
 ## Run
 
 ```bash
-cp .env.example .env   # optional; defaults work for local dev
-DATABASE_URL=postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp cargo run --bin ckb-explorer-rust -- api
+REDIS_URL='redis://127.0.0.1:6379/1' \
+DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
+  cargo run --bin ckb-explorer-rust -- api
 # listens on $PORT (default 3000)
 ```
 
-Redis is optional: when `REDIS_URL` is unset/unreachable the API falls back to an in-memory cache.
+Set `REDIS_URL` to a reachable Redis instance for the API. The snapshot commands only need PostgreSQL.
+
+## Quantum adoption
+
+Both networks expose current adoption at `/api/v2/quantum_stats`, daily snapshots at
+`/api/v2/quantum_stats/history` and address details at `/api/v2/quantum_stats/address/{address}`.
+See the [database setup and daily schedule](docs/deployment.md#quantum-adoption)
+before enabling historical queries. Each indexed network uses its own database.
 
 ## Test
 
@@ -38,6 +46,8 @@ cargo test --workspace
 scripts/setup-test-db.sh
 TEST_DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
   cargo test -p ckb-explorer-api --test pg_contract -- --ignored
+TEST_DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
+  cargo test -p ckb-explorer-api --test quantum -- --include-ignored
 ```
 
 ## Live parity diff vs Rails (optional, needs a running Rails)

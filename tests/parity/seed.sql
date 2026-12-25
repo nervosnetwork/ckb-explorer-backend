@@ -24,6 +24,9 @@ VALUES (1, 10000000000, 'ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50x
 INSERT INTO blocks (id, block_hash, number, parent_hash, timestamp, transactions_root, uncles_count, version, proposals_count, cell_consumed, miner_hash, reward, total_transaction_fee, ckb_transactions_count, total_cell_capacity, epoch, reward_status, received_tx_fee_status, received_tx_fee, nonce, start_number, length, live_cell_changes, block_size, cycles, difficulty, created_at, updated_at)
 VALUES (1, decode('abababababababababababababababababababababababababababababababab','hex'), 1, decode('0000000000000000000000000000000000000000000000000000000000000000','hex'), 1700000000000, decode('2222222222222222222222222222222222222222222222222222222222222222','hex'), 0, 0, 0, 1000, '0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee', 100000000, 1000, 1, 20000000000, 0, 0, 0, 1000, 0, 0, 100, 0, 800, 1000, 1000, now(), now());
 
+-- Seed a valid DAO header for the indexed circulating supply in quantum_stats.
+UPDATE blocks SET dao = '0xe70348f00ed90b5140420f00000000006c030000000000000000000000000000' WHERE id = 1;
+
 INSERT INTO ckb_transactions (id, tx_hash, block_id, block_number, block_timestamp, tx_status, version, is_cellbase, transaction_fee, live_cell_changes, capacity_involved, bytes, cycles, tx_index)
 VALUES (1, decode('cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd','hex'), 1, 1, 1700000000000, 2, 0, false, 1000, 0, 10000000000, 200, 500, 0),
        (2, decode('efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef','hex'), 1, 1, 1700000000000, 0, 0, false, 2000, 0, 500000000, 150, 300, 1);

@@ -4899,7 +4899,7 @@ async fn monetary(
         "max-age=3600, public, stale-while-revalidate=600, stale-if-error=3600",
     )
 }
-fn parse_dao_fields(dao_hex: &str) -> Option<(u64, u64, u64, u64)> {
+pub(crate) fn parse_dao_fields(dao_hex: &str) -> Option<(u64, u64, u64, u64)> {
     let raw = hex_bytes(dao_hex)?;
     if raw.len() < 32 {
         return None;
@@ -4926,9 +4926,14 @@ fn shannons_to_ckb_str(shannons: i128) -> String {
     }
 }
 
+const BURN_QUOTA: i128 = 840_000_000_000_000_000;
+pub(crate) const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
+
+pub(crate) fn circulating_shannons(issued: i128, secondary: i128, bounty: i128) -> i128 {
+    issued - secondary - BURN_QUOTA - bounty
+}
+
 async fn compute_market_data(s: &AppState, need_total_supply: bool) -> Option<(String, String)> {
-    const BURN_QUOTA: i128 = 840_000_000_000_000_000;
-    const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
     const DAO_TYPE_HASH: &str =
         "0x82d76d1b75fe2fd9a27dfbaa65a039221a380d76c926f378d3f81cf3e7e13f2e";
     const DAO_CODE_HASH: &str =
@@ -5051,7 +5056,7 @@ async fn compute_market_data(s: &AppState, need_total_supply: bool) -> Option<(S
     let c_i = c_i as i128;
     let s_i = s_i as i128;
     let total_supply_shannons = c_i - BURN_QUOTA - (s_i - unmade);
-    let circulating_supply_shannons = c_i - s_i - BURN_QUOTA - bug_bounty_locked;
+    let circulating_supply_shannons = circulating_shannons(c_i, s_i, bug_bounty_locked);
     Some((
         shannons_to_ckb_str(total_supply_shannons),
         shannons_to_ckb_str(circulating_supply_shannons),

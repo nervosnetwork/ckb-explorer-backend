@@ -1,0 +1,11 @@
+# Compare with Rails #2964 using the same indexed database. Current updated_at varies per cache fill.
+GET /api/v2/quantum_stats/history
+GET /api/v2/quantum_stats/history?range=30d
+GET /api/v2/quantum_stats/history?range=90d
+GET /api/v2/quantum_stats/history?range=all
+GET /api/v2/quantum_stats/history?range=7d
+GET /api/v2/quantum_stats/history?range%5B%5D=30d
+GET /api/v2/quantum_stats/address/ckb1invalid
+GET /api/v2/quantum_stats/address/ckb1qqcz6dvc97r9a097mwdfxc8yq5cw6v4dhrsskshmhecdsvf07l8d7qg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zywals3z
+GET /api/v2/quantum_stats/address/ckt1qq28aja4c5f8mxpwuymz6tptksn8sq7696cqd52saz90dj42pfl27pq3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyg3zyj4ehmq
+GET /api/v2/quantum_stats/address/ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc

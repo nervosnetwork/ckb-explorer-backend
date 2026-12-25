@@ -3,7 +3,7 @@
 Source of truth: `../ckb-explorer/config/routes.rb` + `../ckb-explorer/config/routes/v2.rb`.
 Excluded (per goal confirmation): `api/v1/block_statistics` (marked `TODO: unused route` upstream),
 top-level `token_transfers`/`token_items`, and Rails-only `/sidekiq`. Everything else below is
-implemented in Rust (`crates/api/src/v1.rs`, `crates/api/src/v2.rs`, `crates/api/src/lib.rs`).
+implemented in Rust (`crates/api/src/v1.rs`, `crates/api/src/v2.rs`, `crates/api/src/quantum.rs`, `crates/api/src/lib.rs`).
 
 ## Root & static (no V1 header check)
 | Method | Path | Handler |
@@ -34,6 +34,7 @@ implemented in Rust (`crates/api/src/v1.rs`, `crates/api/src/v2.rs`, `crates/api
 | Method | Path |
 |---|---|
 | POST | `/api/v2/das_accounts`, `/api/v2/bitcoin_transactions` (10 min cache via `CacheStore`) |
+| GET | `/api/v2/quantum_stats` (current), `/api/v2/quantum_stats/history?range=30d` (30d, 90d or all, default all), `/api/v2/quantum_stats/address/:address` |
 | GET | `/api/v2/ckb_transactions` (+ `:id`, `:id/details`, `:id/display_inputs`, `:id/display_outputs`, `:id/rgb_digest`), `/api/v2/transactions` (+ `:id`, `:id/raw`, `:id/details`) |
 | GET | `/api/v2/pending_transactions`, `/api/v2/pending_transactions/count`, `/api/v2/monitors/daily_statistics`, `/api/v2/dao_events` |
 | GET | `/api/v2/scripts` (+ collection `ckb_transactions`, `deployed_cells`, `referring_cells`, `general_info`), `/api/v2/blocks/ckb_node_versions`, `/api/v2/blocks/by_epoch`, `/api/v2/statistics/transaction_fees`, `/api/v2/statistics/contract_resource_distributed` |
