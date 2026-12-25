@@ -2380,11 +2380,11 @@ fn pagy_metadata_json(
     let empty_page_url = build_pagy_url(base_path, raw_query, q, "");
     let prev_url = prev
         .as_i64()
-        .map(&page_url_for)
+        .map(page_url_for)
         .unwrap_or_else(|| empty_page_url.clone());
     let next_url = next
         .as_i64()
-        .map(&page_url_for)
+        .map(page_url_for)
         .unwrap_or(empty_page_url);
     let vars_page = match q.get("page") {
         Some(raw) => Value::String(raw.clone()),

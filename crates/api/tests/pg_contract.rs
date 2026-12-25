@@ -191,6 +191,22 @@ async fn pg_address_udt_cells() {
         .unwrap();
     let v = j(r).await;
     assert_eq!(v["data"]["type"], "block");
+
+    // The search dropdown filters an array even when only one block matches.
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/suggest_queries?q=1&filter_by=0"))
+        .await
+        .unwrap();
+    let aggregate = j(r).await;
+    assert_eq!(aggregate["data"], serde_json::json!([v["data"]]));
+
+    let r = app
+        .oneshot(v1("/api/v1/suggest_queries?q=1&filter_by=1"))
+        .await
+        .unwrap();
+    let single = j(r).await;
+    assert_eq!(single["data"], v["data"]);
 }
 
 #[tokio::test]

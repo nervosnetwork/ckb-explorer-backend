@@ -3451,25 +3451,33 @@ async fn cell_data_show(s: &AppState, id: &str, is_input: bool) -> Response {
 
 async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     let key = q.get("q").cloned().unwrap_or_default();
+    let aggregate = q.get("filter_by").map(String::as_str) == Some("0");
+    let respond = |id: Value, typ: &str, attrs: Value| {
+        if aggregate {
+            json(v1_list_no_meta(vec![(id, attrs)], typ))
+        } else {
+            json(v1_data(&id, typ, attrs))
+        }
+    };
     // numeric -> block; 0x66 hex -> block/tx/address-by-lockhash/udt; else address
     if let Ok(n) = key.parse::<i64>() {
         if let Some(b) = one(&s, "blocks", "number", &n.to_string()).await {
             let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
-            return json(v1_data(
-                &row_id(&b),
+            return respond(
+                row_id(&b),
                 "block",
                 block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
-            ));
+            );
         }
     }
     if key.starts_with("0x") && key.len() == 66 {
         if let Ok(b) = find_block(&s, &key).await {
             let (lb_ep, lb_gl, mc_ep, mc_gl) = coinbase_extras(&s, &b).await;
-            return json(v1_data(
-                &row_id(&b),
+            return respond(
+                row_id(&b),
                 "block",
                 block_attrs(&b, lb_ep, lb_gl, mc_ep, mc_gl),
-            ));
+            );
         }
         if let Ok(t) = find_tx(&s, &key).await {
             let ((wits, deps, hdeps), (is_rgb, is_btc, rgb_txid, rgb_step), (lt_ep, lt_gl, mt_ep, mt_gl)) = tokio::join!(
@@ -3477,8 +3485,8 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
                 tx_rgb_flags(&s, &t),
                 tx_epoch_extras(&s, &t),
             );
-            return json(v1_data(
-                &row_id(&t),
+            return respond(
+                row_id(&t),
                 "ckb_transaction",
                 tx_attrs(
                     &t,
@@ -3497,26 +3505,26 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
                     mt_ep,
                     mt_gl,
                 ),
-            ));
+            );
         }
         if let Ok(a) = find_address(&s, &key).await {
             let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
-            return json(v1_data(
-                &row_id(&a),
+            return respond(
+                row_id(&a),
                 "address",
                 address_attrs(&a, None, ua, sp, special_addr, btc, lock_script),
-            ));
+            );
         }
         if let Some(u) = find_udt(&s, &key).await {
-            return json(v1_data(&row_id(&u), "udt", udt_attrs(&u)));
+            return respond(row_id(&u), "udt", udt_attrs(&u));
         }
     } else if let Ok(a) = find_address(&s, &key).await {
         let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
-        return json(v1_data(
-            &row_id(&a),
+        return respond(
+            row_id(&a),
             "address",
             address_attrs(&a, Some(&key), ua, sp, special_addr, btc, lock_script),
-        ));
+        );
     }
     e(
         1018,
