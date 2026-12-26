@@ -239,7 +239,7 @@ struct CorsOrigins {
 }
 
 impl CorsOrigins {
-    fn from_partner_domains(partner_domains: Option<&str>) -> Self {
+    fn new(net_mode: &str, partner_domains: Option<&str>) -> Self {
         let mut exact = vec![
             "https://explorer.nervos.org".to_string(),
             "https://pudge.explorer.nervos.org".to_string(),
@@ -249,6 +249,18 @@ impl CorsOrigins {
             r"\Ahttps://ckb-explorer-.*\.magickbase\.vercel\.app\z",
         )
         .expect("static vercel preview regex is valid")];
+
+        if net_mode == "testnet" {
+            // Vercel shortens long branch aliases to "rep-git-<hash>" to fit a 63-byte DNS label.
+            regexes.push(
+                Regex::new(concat!(
+                    r"\Ahttps://ckb-explorer-frontend-in-nervosnetwork-",
+                    r"(?:repo-[a-z0-9]{9}|repo-git-[a-z0-9-]{1,5}|rep-git-[0-9a-f]{6})",
+                    r"-ckba-team\.vercel\.app\z",
+                ))
+                .expect("valid Explorer testnet preview origin"),
+            );
+        }
 
         if let Some(raw) = partner_domains {
             for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -278,8 +290,8 @@ impl CorsOrigins {
     }
 }
 
-fn build_cors_layer(partner_domains: Option<&str>) -> CorsLayer {
-    let origins = Arc::new(CorsOrigins::from_partner_domains(partner_domains));
+fn build_cors_layer(net_mode: &str, partner_domains: Option<&str>) -> CorsLayer {
+    let origins = Arc::new(CorsOrigins::new(net_mode, partner_domains));
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _req_parts| {
@@ -296,7 +308,7 @@ pub fn build_router(state: AppState) -> Router {
 }
 
 fn build_router_with_partner_domains(state: AppState, partner_domains: Option<&str>) -> Router {
-    let cors = build_cors_layer(partner_domains);
+    let cors = build_cors_layer(&state.cfg.net_mode, partner_domains);
     let inner = Router::new()
         .route("/", get(homepage))
         .route("/api_doc.html", get(|| async { static_text("<meta http-equiv=\"refresh\" content=\"0; url=https://onnhbgvkmy.apifox.cn/\">\n", "text/html; charset=utf-8") }))
@@ -476,9 +488,10 @@ mod tests {
 
     #[test]
     fn cors_origins_match_rails_defaults_vercel_and_partner_domains() {
-        let origins = CorsOrigins::from_partner_domains(Some(
-            "https://partner.example.com, /localhost:\\d*/, /[invalid-regex/",
-        ));
+        let origins = CorsOrigins::new(
+            "mainnet",
+            Some("https://partner.example.com, /localhost:\\d*/, /[invalid-regex/"),
+        );
 
         assert!(origins.is_allowed("https://explorer.nervos.org"));
         assert!(origins.is_allowed("https://pudge.explorer.nervos.org"));
@@ -489,6 +502,77 @@ mod tests {
 
         assert!(!origins.is_allowed("https://evil.example.com"));
         assert!(!origins.is_allowed("https://ckb-explorer-git-featXmagickbase.vercel.app"));
+    }
+
+    const DEPLOYMENT: &str =
+        "https://ckb-explorer-frontend-in-nervosnetwork-repo-l3ll70ee3-ckba-team.vercel.app";
+    const BRANCH: &str =
+        "https://ckb-explorer-frontend-in-nervosnetwork-rep-git-75e990-ckba-team.vercel.app";
+
+    #[test]
+    fn cors_limits_new_previews_to_the_testnet_explorer_project() {
+        let mainnet = CorsOrigins::new("mainnet", None);
+        let testnet = CorsOrigins::new("testnet", Some("https://partner.example.com"));
+        for origin in [
+            DEPLOYMENT,
+            BRANCH,
+            "https://ckb-explorer-frontend-in-nervosnetwork-repo-git-main-ckba-team.vercel.app",
+        ] {
+            assert!(testnet.is_allowed(origin));
+            assert!(!mainnet.is_allowed(origin));
+        }
+        assert!(testnet.is_allowed("https://partner.example.com"));
+        for origin in [
+            DEPLOYMENT.replace("https://", "http://"),
+            DEPLOYMENT.replace("ckba-team", "another-team"),
+            BRANCH.replace("ckb-explorer-frontend", "other-project"),
+            format!("{BRANCH}.example.org"),
+            format!("{DEPLOYMENT}:8443"),
+        ] {
+            assert!(!testnet.is_allowed(&origin), "{origin}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cors_allows_testnet_explorer_preflights_and_statistics_reads() {
+        let mut state = AppState::for_tests(None);
+        state.cfg.net_mode = "testnet".into();
+        let app = build_router_with_partner_domains(state, None);
+
+        for (origin, path) in [
+            (DEPLOYMENT, "/api/v1/statistics"),
+            (BRANCH, "/api/v1/statistics/blockchain_info"),
+            (BRANCH, "/api/v1/statistics/tip_block_number"),
+        ] {
+            let preflight = Request::builder()
+                .method("OPTIONS")
+                .uri(path)
+                .header(header::ORIGIN, origin)
+                .header(header::ACCESS_CONTROL_REQUEST_METHOD, "GET")
+                .header(header::ACCESS_CONTROL_REQUEST_HEADERS, "content-type")
+                .body(Body::empty())
+                .unwrap();
+            let get = Request::builder()
+                .uri(path)
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/vnd.api+json")
+                .header(header::ACCEPT, "application/vnd.api+json")
+                .body(Body::empty())
+                .unwrap();
+
+            for request in [preflight, get] {
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::OK);
+                assert_eq!(
+                    response
+                        .headers()
+                        .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                        .and_then(|value| value.to_str().ok()),
+                    Some(origin),
+                    "{path} from {origin}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

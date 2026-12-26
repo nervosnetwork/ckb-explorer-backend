@@ -105,6 +105,7 @@ REDIS_URL=redis://redis-host:6379/1
 PORT=3001                        # internal only; Nginx proxies to it
 CKB_NET_MODE=mainnet
 RAILS_ENV=production
+# Testnet also allows the ckba-team Explorer frontend's Vercel deployment and branch previews.
 # Optional extra CORS origins (comma-separated exact origins or /regex/, matching Rails)
 # PARTNER_DOMAINS="/localhost:\d*/"
 
