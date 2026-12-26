@@ -4686,7 +4686,7 @@ async fn build_fiber_channel_tx_infos(
                 "block_number": get_i64(tx, "block_number"),
                 "block_timestamp": get_i64(tx, "block_timestamp"),
                 "capacity": fcell.map(|c| get_i64(c, "capacity")).unwrap_or(0),
-                "udt_info": fcell.map(&cell_udt_info).unwrap_or(Value::Null),
+                "udt_info": fcell.map(cell_udt_info).unwrap_or(Value::Null),
                 "address": fcell.and_then(|c| c.get("addr").cloned()).unwrap_or(Value::Null),
             })
         } else {
