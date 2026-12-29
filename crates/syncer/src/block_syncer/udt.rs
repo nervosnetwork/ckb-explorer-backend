@@ -1,0 +1,604 @@
+use crate::block_syncer::delta::{
+    collect_affected_udt_keys, ConsumedCellInfo, CreatedCellInfo, Direction, CELL_STATUS_LIVE,
+};
+use crate::cell_classifier::CellType;
+use crate::codecs::{
+    compute_xudt_tags, hex_to_bigdecimal, parse_nrc_721_args, parse_nrc_721_factory_data,
+    parse_omiga_inscription_info, parse_spore_cell_data, parse_spore_cluster_data,
+    parse_token_class_data, parse_unique_cell, sanitize_string,
+};
+use anyhow::{Context, Result};
+use bigdecimal::BigDecimal;
+use ckb_explorer_core::Config;
+use sqlx::{Postgres, Row, Transaction};
+use std::collections::{HashMap, HashSet};
+
+/// Upsert `omiga_inscription_infos` for any `omiga_inscription_info` outputs in the block
+/// BEFORE cell classification runs, returning the set of newly created/known `udt_hash`es.
+pub async fn preprocess_omiga_infos(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    block_outputs: &[(Option<&crate::tx_parser::ParsedScript>, &[u8])],
+) -> Result<HashSet<String>> {
+    let mut omiga_hashes = HashSet::new();
+    for (type_script, data_bytes) in block_outputs {
+        let Some(ts) = type_script else {
+            continue;
+        };
+        if ts.hash_type != "type" || ts.code_hash_hex != cfg.omiga_inscription_info_code_hash {
+            continue;
+        }
+        let Some(info) = parse_omiga_inscription_info(data_bytes) else {
+            continue;
+        };
+        let info_type_hash_bytes = ts.script_hash_hex.as_bytes();
+        let pre_closed: Option<(String, bool)> = sqlx::query(
+            "SELECT udt_hash, COALESCE(is_repeated_symbol, false) AS is_rep \
+             FROM omiga_inscription_infos \
+             WHERE type_hash = $1 AND mint_status = 1 \
+             LIMIT 1",
+        )
+        .bind(info_type_hash_bytes)
+        .fetch_optional(&mut **db_tx)
+        .await?
+        .and_then(|r| Some((r.try_get("udt_hash").ok()?, r.try_get("is_rep").ok()?)));
+
+        let (pre_udt_hash_opt, is_repeated_symbol) = if let Some((pre_hash, is_rep)) = pre_closed {
+            (Some(pre_hash), is_rep)
+        } else if let Some(sym) = info.symbol.as_deref() {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM omiga_inscription_infos WHERE symbol = $1)",
+            )
+            .bind(sym)
+            .fetch_one(&mut **db_tx)
+            .await
+            .unwrap_or(false);
+            (None, exists)
+        } else {
+            (None, false)
+        };
+
+        let decimal_bd = BigDecimal::from(info.decimal);
+        let expected_bd = BigDecimal::from(info.expected_supply);
+        let limit_bd = BigDecimal::from(info.mint_limit);
+
+        // Rails OmigaInscriptionInfo has NO `:ckb_hash`, so code_hash/type_hash/pre_udt_hash are ASCII "0x..." bytes.
+        sqlx::query(
+            "INSERT INTO omiga_inscription_infos \
+                (code_hash, hash_type, args, decimal, name, symbol, udt_hash, expected_supply, \
+                 mint_limit, mint_status, type_hash, pre_udt_hash, is_repeated_symbol, \
+                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, NOW(), NOW()) \
+             ON CONFLICT (udt_hash) DO UPDATE SET \
+                mint_status = EXCLUDED.mint_status, \
+                expected_supply = EXCLUDED.expected_supply, \
+                mint_limit = EXCLUDED.mint_limit, \
+                updated_at = NOW()",
+        )
+        .bind(ts.code_hash_hex.as_bytes())
+        .bind(&ts.hash_type)
+        .bind(&ts.args_hex)
+        .bind(&decimal_bd)
+        .bind(info.name.as_deref())
+        .bind(info.symbol.as_deref())
+        .bind(&info.udt_hash)
+        .bind(&expected_bd)
+        .bind(&limit_bd)
+        .bind(info.mint_status)
+        .bind(info_type_hash_bytes)
+        .bind(pre_udt_hash_opt.as_deref().map(|s| s.as_bytes()))
+        .bind(is_repeated_symbol)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to upsert omiga_inscription_infos")?;
+
+        omiga_hashes.insert(info.udt_hash);
+    }
+    Ok(omiga_hashes)
+}
+
+/// Upsert `nrc_factory_cells` for any `nrc_721_factory` outputs in the block.
+pub async fn process_nrc_factory_outputs(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    created_cells: &[CreatedCellInfo],
+) -> Result<()> {
+    for cell in created_cells
+        .iter()
+        .filter(|c| c.cell_type == CellType::Nrc721Factory)
+    {
+        let (Some(ts), Some(data)) = (&cell.type_script, cell.data_bytes.as_deref()) else {
+            continue;
+        };
+        let Some(parsed) =
+            parse_nrc_721_factory_data(data, &cfg.nrc_721_factory_output_data_header)
+        else {
+            continue;
+        };
+        // Rails NrcFactoryCell stores code_hash as ASCII "0x..." bytes in bytea.
+        sqlx::query(
+            "INSERT INTO nrc_factory_cells \
+                (code_hash, hash_type, args, name, symbol, base_token_uri, extra_data, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) \
+             ON CONFLICT (code_hash, hash_type, args) DO UPDATE SET \
+                name = EXCLUDED.name, \
+                symbol = EXCLUDED.symbol, \
+                base_token_uri = EXCLUDED.base_token_uri, \
+                extra_data = EXCLUDED.extra_data, \
+                updated_at = NOW()",
+        )
+        .bind(ts.code_hash_hex.as_bytes())
+        .bind(&ts.hash_type)
+        .bind(&ts.args_hex)
+        .bind(&parsed.name)
+        .bind(&parsed.symbol)
+        .bind(&parsed.base_token_uri)
+        .bind(&parsed.extra_data)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to upsert nrc_factory_cells")?;
+    }
+    Ok(())
+}
+
+/// Create missing `udts` rows (plus inline `xudt_tags`) for all newly created cells in the block.
+/// Returns a map `type_hash -> udt_id` for all UDTs touched in `created_cells` & `consumed_cells`.
+pub async fn ensure_udts_for_block(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    block_timestamp: i64,
+    created_cells: &[CreatedCellInfo],
+    consumed_cells: &[ConsumedCellInfo],
+) -> Result<HashMap<String, i64>> {
+    // Index unique_cell outputs by ckb_transaction_id so xudt/xudt_compatible can extract metadata.
+    let mut unique_cells_by_tx: HashMap<i64, Vec<&[u8]>> = HashMap::new();
+    for cell in created_cells {
+        if let Some(ts) = &cell.type_script {
+            if ts.code_hash_hex == cfg.unique_cell_code_hash {
+                if let Some(d) = cell.data_bytes.as_deref() {
+                    unique_cells_by_tx
+                        .entry(cell.ckb_transaction_id)
+                        .or_default()
+                        .push(d);
+                }
+            }
+        }
+    }
+
+    let mut seen_type_hashes: HashSet<String> = HashSet::new();
+    for cell in created_cells {
+        if !cell.cell_type.creates_udt_row() {
+            continue;
+        }
+        let Some(ts) = &cell.type_script else {
+            continue;
+        };
+
+        // Determine target UDT type_hash & udt_type
+        let (target_type_hash, udt_type, omiga_parsed) =
+            if cell.cell_type == CellType::OmigaInscriptionInfo {
+                let Some(d) = cell.data_bytes.as_deref() else {
+                    continue;
+                };
+                let Some(info) = parse_omiga_inscription_info(d) else {
+                    continue;
+                };
+                (info.udt_hash.clone(), 4i32, Some(info))
+            } else {
+                let Some(ut) = cell.cell_type.udt_type_i32() else {
+                    continue;
+                };
+                (ts.script_hash_hex.clone(), ut, None)
+            };
+
+        // If this is an actual `omiga_inscription` cell, ensure the `udts` row has its real script fields.
+        if cell.cell_type == CellType::OmigaInscription {
+            sqlx::query(
+                "UPDATE udts SET code_hash = $2, hash_type = $3, args = $4, updated_at = NOW() \
+                 WHERE type_hash = $1",
+            )
+            .bind(&target_type_hash)
+            .bind(&ts.code_hash_bytes)
+            .bind(&ts.hash_type)
+            .bind(&ts.args_hex)
+            .execute(&mut **db_tx)
+            .await?;
+        }
+
+        if !seen_type_hashes.insert(target_type_hash.clone()) {
+            continue;
+        }
+
+        let existing_id: Option<i64> =
+            sqlx::query_scalar("SELECT id FROM udts WHERE type_hash = $1 LIMIT 1")
+                .bind(&target_type_hash)
+                .fetch_optional(&mut **db_tx)
+                .await?;
+        if existing_id.is_some() {
+            continue;
+        }
+
+        let mut full_name = String::new();
+        let mut symbol = String::new();
+        let mut decimal: Option<i32> = None;
+        let mut icon_file = String::new();
+        let mut published = false;
+        let mut nrc_factory_cell_id: Option<i64> = None;
+        let mut issuer_address: Option<String> = Some(cell.address_hash.clone());
+
+        match cell.cell_type {
+            CellType::OmigaInscriptionInfo => {
+                if let Some(info) = &omiga_parsed {
+                    full_name = info.name.clone().unwrap_or_default();
+                    symbol = info.symbol.clone().unwrap_or_default();
+                    decimal = Some(info.decimal as i32);
+                    published = true;
+                }
+            }
+            CellType::Xudt | CellType::XudtCompatible => {
+                if ts.args_hex.len() == 66 {
+                    let lock_hash_prefix = &ts.args_hex[..66];
+                    let found_addr: Option<Vec<u8>> = sqlx::query_scalar(
+                        "SELECT address_hash FROM addresses WHERE lock_hash = $1 LIMIT 1",
+                    )
+                    .bind(lock_hash_prefix.as_bytes())
+                    .fetch_optional(&mut **db_tx)
+                    .await?;
+                    issuer_address =
+                        found_addr.and_then(|b| String::from_utf8(b).ok());
+                }
+                if let Some(unique_datas) = unique_cells_by_tx.get(&cell.ckb_transaction_id) {
+                    if let Some(u) = unique_datas.iter().find_map(|d| parse_unique_cell(d)) {
+                        full_name = u.name;
+                        symbol = u.symbol;
+                        decimal = Some(u.decimal);
+                        published = true;
+                    }
+                }
+            }
+            CellType::MNftToken => {
+                if ts.args_hex.len() >= 50 {
+                    let class_args = &ts.args_hex[..50];
+                    let class_code_bytes = hex::decode(
+                        cfg.token_class_script_code_hash
+                            .trim_start_matches("0x"),
+                    )
+                    .unwrap_or_default();
+                    let class_data: Option<Vec<u8>> = sqlx::query_scalar(
+                        "SELECT cd.data FROM type_scripts ts \
+                         JOIN cell_outputs co ON co.type_script_id = ts.id \
+                         JOIN cell_data cd ON cd.cell_output_id = co.id \
+                         WHERE ts.code_hash = $1 AND ts.args = $2 \
+                         ORDER BY co.status ASC, co.id DESC LIMIT 1",
+                    )
+                    .bind(&class_code_bytes)
+                    .bind(class_args)
+                    .fetch_optional(&mut **db_tx)
+                    .await?;
+                    if let Some(raw) = class_data {
+                        if let Some(parsed) = parse_token_class_data(&raw) {
+                            full_name = parsed.name;
+                            icon_file = parsed.renderer;
+                            published = true;
+                        }
+                    }
+                }
+            }
+            CellType::SporeCell | CellType::DidCell => {
+                published = true;
+                if let Some(raw) = cell.data_bytes.as_deref() {
+                    if let Some(sp) = parse_spore_cell_data(raw) {
+                        if let Some(cid) = sp.cluster_id {
+                            let cluster_codes: Vec<Vec<u8>> = cfg
+                                .spore_cluster_code_hashes
+                                .iter()
+                                .filter_map(|h| hex::decode(h.trim_start_matches("0x")).ok())
+                                .collect();
+                            let cluster_data: Option<Vec<u8>> = sqlx::query_scalar(
+                                "SELECT cd.data FROM type_scripts ts \
+                                 JOIN cell_outputs co ON co.type_script_id = ts.id \
+                                 JOIN cell_data cd ON cd.cell_output_id = co.id \
+                                 WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' AND ts.args = $2 \
+                                 ORDER BY co.status ASC, co.id DESC LIMIT 1",
+                            )
+                            .bind(&cluster_codes)
+                            .bind(&cid)
+                            .fetch_optional(&mut **db_tx)
+                            .await?;
+                            if let Some(cdata) = cluster_data {
+                                if let Some(parsed) = parse_spore_cluster_data(&cdata) {
+                                    full_name = parsed.name.unwrap_or_default();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            CellType::Nrc721Token => {
+                if let Some(nrc) = parse_nrc_721_args(&ts.args_hex) {
+                    let row = sqlx::query(
+                        "INSERT INTO nrc_factory_cells (code_hash, hash_type, args, created_at, updated_at) \
+                         VALUES ($1, $2, $3, NOW(), NOW()) \
+                         ON CONFLICT (code_hash, hash_type, args) DO UPDATE SET updated_at = NOW() \
+                         RETURNING id, name, symbol, base_token_uri",
+                    )
+                    .bind(nrc.code_hash.as_bytes())
+                    .bind(&nrc.hash_type)
+                    .bind(&nrc.args)
+                    .fetch_one(&mut **db_tx)
+                    .await?;
+                    let fid: i64 = row.try_get("id")?;
+                    let fname: String = row.try_get::<Option<String>, _>("name")?.unwrap_or_default();
+                    let fsym: String = row.try_get::<Option<String>, _>("symbol")?.unwrap_or_default();
+                    let furi: String = row.try_get::<Option<String>, _>("base_token_uri")?.unwrap_or_default();
+                    full_name = sanitize_string(&fname);
+                    symbol = sanitize_string(&fsym).chars().take(16).collect();
+                    icon_file = format!("{}/{}", furi.trim_end_matches('/'), nrc.token_id_hex);
+                    nrc_factory_cell_id = Some(fid);
+                    published = true;
+                }
+            }
+            _ => {}
+        }
+
+        let udt_id: i64 = sqlx::query_scalar(
+            "INSERT INTO udts \
+                (type_hash, udt_type, block_timestamp, args, code_hash, hash_type, \
+                 issuer_address, full_name, symbol, decimal, icon_file, published, \
+                 nrc_factory_cell_id, addresses_count, total_amount, ckb_transactions_count, \
+                 created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, 0, 0, NOW(), NOW()) \
+             ON CONFLICT (type_hash) DO UPDATE SET updated_at = NOW() \
+             RETURNING id",
+        )
+        .bind(&target_type_hash)
+        .bind(udt_type)
+        .bind(block_timestamp)
+        .bind(&ts.args_hex)
+        .bind(&ts.code_hash_bytes)
+        .bind(&ts.hash_type)
+        .bind(issuer_address.as_deref().map(|s| s.as_bytes()))
+        .bind(&full_name)
+        .bind(&symbol)
+        .bind(decimal)
+        .bind(&icon_file)
+        .bind(published)
+        .bind(nrc_factory_cell_id)
+        .fetch_one(&mut **db_tx)
+        .await
+        .context("failed to insert udt row")?;
+
+        if udt_type == 4 {
+            sqlx::query(
+                "UPDATE omiga_inscription_infos SET udt_id = $1, updated_at = NOW() WHERE udt_hash = $2",
+            )
+            .bind(udt_id)
+            .bind(&target_type_hash)
+            .execute(&mut **db_tx)
+            .await?;
+        }
+
+        // Inline XudtTagWorker: tag newly published xudt / xudt_compatible with issuer_address.
+        if matches!(cell.cell_type, CellType::Xudt | CellType::XudtCompatible)
+            && published
+            && issuer_address.is_some()
+        {
+            let tags = compute_xudt_tags(
+                Some(&symbol),
+                &ts.args_hex,
+                issuer_address.as_deref(),
+                cell.cell_type == CellType::Xudt,
+                cfg,
+            );
+            sqlx::query(
+                "INSERT INTO xudt_tags (udt_id, udt_type_hash, tags, created_at, updated_at) \
+                 VALUES ($1, $2, $3, NOW(), NOW()) \
+                 ON CONFLICT (udt_id) DO UPDATE SET tags = EXCLUDED.tags, updated_at = NOW()",
+            )
+            .bind(udt_id as i32)
+            .bind(&target_type_hash)
+            .bind(&tags)
+            .execute(&mut **db_tx)
+            .await?;
+        }
+    }
+
+    // Load all touched udt_ids by type_hash
+    let mut all_hashes: Vec<String> = created_cells
+        .iter()
+        .filter_map(|c| c.type_hash.clone())
+        .chain(consumed_cells.iter().filter_map(|c| c.type_hash.clone()))
+        .collect();
+    all_hashes.sort();
+    all_hashes.dedup();
+
+    let mut map = HashMap::new();
+    if !all_hashes.is_empty() {
+        let rows = sqlx::query("SELECT id, type_hash FROM udts WHERE type_hash = ANY($1)")
+            .bind(&all_hashes)
+            .fetch_all(&mut **db_tx)
+            .await?;
+        for r in rows {
+            let id: i64 = r.try_get("id")?;
+            let th: String = r.try_get("type_hash")?;
+            map.insert(th, id);
+        }
+    }
+    Ok(map)
+}
+
+/// Synchronize `udt_accounts` and `udts.{total_amount, addresses_count, ckb_transactions_count}`
+/// for all UDT keys touched by a block. Works identically for both `Direction::Forward` (after Apply)
+/// and `Direction::Backward` (after Revert cell resurrection/deletion)!
+pub async fn sync_udt_accounts_and_totals(
+    db_tx: &mut Transaction<'_, Postgres>,
+    created_cells: &[CreatedCellInfo],
+    consumed_cells: &[ConsumedCellInfo],
+    direction: Direction,
+) -> Result<()> {
+    let affected_keys = collect_affected_udt_keys(created_cells, consumed_cells);
+    if affected_keys.is_empty() {
+        return Ok(());
+    }
+
+    let mut touched_type_hashes: HashSet<String> = HashSet::new();
+
+    // Sort keys deterministically to avoid deadlocks and guarantee repeatable order.
+    let mut sorted_keys: Vec<(i64, String, i32)> = affected_keys.into_iter().collect();
+    sorted_keys.sort();
+
+    for (address_id, type_hash, cell_type_i32) in sorted_keys {
+        touched_type_hashes.insert(type_hash.clone());
+        let cell_type = CellType::from_i32(cell_type_i32);
+
+        // Query live cell count & sum(udt_amount) for this (address_id, type_hash, cell_type).
+        let live_row = sqlx::query(
+            "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(udt_amount), 0)::numeric(40,0) AS total \
+             FROM cell_outputs \
+             WHERE status = $1 AND address_id = $2 AND type_hash = $3 AND cell_type = $4",
+        )
+        .bind(CELL_STATUS_LIVE)
+        .bind(BigDecimal::from(address_id))
+        .bind(&type_hash)
+        .bind(cell_type_i32)
+        .fetch_one(&mut **db_tx)
+        .await?;
+
+        let live_cnt: i64 = live_row.try_get("cnt")?;
+        let live_amount: BigDecimal = if cell_type == CellType::Nrc721Token {
+            BigDecimal::from(0u8)
+        } else {
+            live_row.try_get("total")?
+        };
+
+        if cell_type.is_nft_type() {
+            if live_cnt == 0 {
+                sqlx::query(
+                    "DELETE FROM udt_accounts WHERE address_id = $1 AND type_hash = $2",
+                )
+                .bind(address_id)
+                .bind(&type_hash)
+                .execute(&mut **db_tx)
+                .await?;
+            } else {
+                upsert_udt_account(db_tx, address_id, &type_hash, cell_type, &live_amount).await?;
+            }
+        } else {
+            // Fungible UDT:
+            // On Forward: always upsert (keeping 0-balance accounts if already owned, matching Ruby).
+            // On Backward: if live_cnt == 0 and no remaining committed cells exist for (address_id, type_hash),
+            // delete the account so newly-created accounts from the reverted block vanish cleanly!
+            if direction == Direction::Backward && live_cnt == 0 {
+                let any_remaining: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM cell_outputs \
+                        WHERE status IN (0, 1) AND address_id = $1 AND type_hash = $2 \
+                     )",
+                )
+                .bind(BigDecimal::from(address_id))
+                .bind(&type_hash)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                if !any_remaining {
+                    sqlx::query(
+                        "DELETE FROM udt_accounts WHERE address_id = $1 AND type_hash = $2",
+                    )
+                    .bind(address_id)
+                    .bind(&type_hash)
+                    .execute(&mut **db_tx)
+                    .await?;
+                    continue;
+                }
+            }
+            upsert_udt_account(db_tx, address_id, &type_hash, cell_type, &live_amount).await?;
+        }
+    }
+
+    // Recompute exact `udts` aggregate columns for every touched type_hash (replaces UpdateUdtInfoWorker).
+    let mut hashes: Vec<String> = touched_type_hashes.into_iter().collect();
+    hashes.sort();
+    for th in hashes {
+        sqlx::query(
+            "UPDATE udts u SET \
+                total_amount = COALESCE((SELECT SUM(amount) FROM udt_accounts WHERE type_hash = u.type_hash), 0), \
+                addresses_count = (SELECT COUNT(*)::bigint FROM udt_accounts WHERE type_hash = u.type_hash), \
+                ckb_transactions_count = (SELECT COUNT(*)::bigint FROM udt_transactions WHERE udt_id = u.id), \
+                updated_at = NOW() \
+             WHERE u.type_hash = $1",
+        )
+        .bind(&th)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to refresh udts aggregates")?;
+    }
+
+    Ok(())
+}
+
+async fn upsert_udt_account(
+    db_tx: &mut Transaction<'_, Postgres>,
+    address_id: i64,
+    type_hash: &str,
+    cell_type: CellType,
+    amount: &BigDecimal,
+) -> Result<()> {
+    let Some(udt_row) = sqlx::query(
+        "SELECT id, udt_type, full_name, symbol, decimal, published, code_hash, args \
+         FROM udts WHERE type_hash = $1 LIMIT 1",
+    )
+    .bind(type_hash)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    else {
+        return Ok(());
+    };
+
+    let udt_id: i64 = udt_row.try_get("id")?;
+    let udt_type: i32 = udt_row.try_get("udt_type")?;
+    let full_name: Option<String> = udt_row.try_get("full_name")?;
+    let symbol: Option<String> = udt_row.try_get("symbol")?;
+    let decimal: Option<i32> = udt_row.try_get("decimal")?;
+    let published: Option<bool> = udt_row.try_get("published")?;
+    let code_hash: Vec<u8> = udt_row.try_get("code_hash")?;
+    let args: Option<String> = udt_row.try_get("args")?;
+
+    let nft_token_id: Option<String> = match cell_type {
+        CellType::Nrc721Token => args
+            .as_deref()
+            .and_then(parse_nrc_721_args)
+            .map(|a| a.token_id_hex),
+        CellType::SporeCell | CellType::DidCell => args
+            .as_deref()
+            .and_then(hex_to_bigdecimal)
+            .map(|bd| bd.with_scale(0).to_string()),
+        _ => None,
+    };
+
+    sqlx::query(
+        "INSERT INTO udt_accounts \
+            (address_id, udt_type, full_name, symbol, decimal, published, code_hash, \
+             type_hash, amount, udt_id, nft_token_id, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, NOW(), NOW()) \
+         ON CONFLICT (type_hash, address_id) DO UPDATE SET \
+            amount = EXCLUDED.amount, \
+            udt_id = EXCLUDED.udt_id, \
+            nft_token_id = COALESCE(EXCLUDED.nft_token_id, udt_accounts.nft_token_id), \
+            updated_at = NOW()",
+    )
+    .bind(address_id)
+    .bind(udt_type)
+    .bind(full_name.as_deref())
+    .bind(symbol.as_deref())
+    .bind(decimal)
+    .bind(published.unwrap_or(false))
+    .bind(&code_hash)
+    .bind(type_hash)
+    .bind(amount)
+    .bind(udt_id)
+    .bind(nft_token_id.as_deref())
+    .execute(&mut **db_tx)
+    .await
+    .context("failed to upsert udt_accounts")?;
+
+    Ok(())
+}

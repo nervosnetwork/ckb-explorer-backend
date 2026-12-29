@@ -351,7 +351,7 @@ pub async fn import_parsed_pending_txs(
             .bind(&udt_amt_bd)
             .bind(lock_script_id)
             .bind(type_script_id)
-            .bind(out.data_hash_bytes.as_deref())
+            .bind(out.data_hash_hex.as_deref().map(|s| s.as_bytes()))
             .fetch_one(&mut *db_tx)
             .await
             .context("failed to upsert pending cell_output")?;

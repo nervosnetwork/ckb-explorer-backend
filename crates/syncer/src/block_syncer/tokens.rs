@@ -1,0 +1,674 @@
+use crate::block_syncer::delta::{
+    ConsumedCellInfo, CreatedCellInfo, CELL_STATUS_LIVE, TOKEN_ITEM_BURNT, TOKEN_ITEM_NORMAL,
+    TOKEN_TRANSFER_DESTRUCTION, TOKEN_TRANSFER_MINT, TOKEN_TRANSFER_NORMAL,
+};
+use crate::cell_classifier::CellType;
+use crate::codecs::{
+    compute_token_collection_tags, hex_to_bigdecimal, parse_nrc_721_args, parse_spore_cell_data,
+    parse_spore_cluster_data, parse_token_class_data, sanitize_string, script_hash_type_from_str,
+};
+use crate::tx_parser::parse_script;
+use anyhow::{Context, Result};
+use ckb_explorer_core::Config;
+use ckb_jsonrpc_types::{JsonBytes, Script};
+use ckb_types::H256;
+use sqlx::{Postgres, Row, Transaction};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Inline replacement for `TokenTransferDetectWorker` + `TokenCollectionTagWorker`.
+/// Processes NFT mints, transfers, and burns in exact transaction order.
+pub async fn apply_tokens(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    created_cells: &[CreatedCellInfo],
+    consumed_cells: &[ConsumedCellInfo],
+) -> Result<()> {
+    // Group NFT inputs and outputs by (tx_index, ckb_transaction_id) so we process in tx order.
+    type TxNftBucket<'a> = (Vec<&'a ConsumedCellInfo>, Vec<&'a CreatedCellInfo>);
+    let mut txs_with_nfts: BTreeMap<(i32, i64), TxNftBucket<'_>> = BTreeMap::new();
+
+    for c in consumed_cells {
+        if c.cell_type.is_nft_type() {
+            txs_with_nfts
+                .entry((c.spending_tx_index, c.spending_tx_id))
+                .or_default()
+                .0
+                .push(c);
+        }
+    }
+    for c in created_cells {
+        if c.cell_type.is_nft_type() {
+            txs_with_nfts
+                .entry((c.tx_index, c.ckb_transaction_id))
+                .or_default()
+                .1
+                .push(c);
+        }
+    }
+
+    if txs_with_nfts.is_empty() {
+        return Ok(());
+    }
+
+    let mut touched_collections: HashSet<i64> = HashSet::new();
+
+    for ((_tx_index, tx_id), (inputs, outputs)) in txs_with_nfts {
+        let mut source_tokens: HashMap<i64, &ConsumedCellInfo> = HashMap::new();
+        for inp in inputs {
+            if let Some(ts_id) = inp.type_script_id {
+                source_tokens.insert(ts_id, inp);
+            }
+        }
+
+        // Handle mints and transfers (outputs)
+        for out in outputs {
+            let Some(ts_id) = out.type_script_id else {
+                continue;
+            };
+            let Some((item_id, collection_id)) =
+                find_or_create_token_item(db_tx, cfg, out, ts_id).await?
+            else {
+                continue;
+            };
+            touched_collections.insert(collection_id);
+
+            let (action, from_id) = if let Some(src) = source_tokens.remove(&ts_id) {
+                (TOKEN_TRANSFER_NORMAL, Some(src.address_id as i32))
+            } else {
+                (TOKEN_TRANSFER_MINT, None)
+            };
+
+            insert_token_transfer_if_absent(
+                db_tx,
+                item_id as i32,
+                tx_id as i32,
+                action,
+                from_id,
+                Some(out.address_id as i32),
+            )
+            .await?;
+        }
+
+        // Handle burns / destructions (remaining consumed inputs with no matching output)
+        for (ts_id, src) in source_tokens {
+            let item_row = sqlx::query(
+                "SELECT id, collection_id FROM token_items WHERE type_script_id = $1 LIMIT 1",
+            )
+            .bind(ts_id as i32)
+            .fetch_optional(&mut **db_tx)
+            .await?;
+            let Some(row) = item_row else {
+                continue;
+            };
+            let item_id: i64 = row.try_get("id")?;
+            let collection_id: i32 = row.try_get("collection_id")?;
+            touched_collections.insert(collection_id as i64);
+
+            insert_token_transfer_if_absent(
+                db_tx,
+                item_id as i32,
+                tx_id as i32,
+                TOKEN_TRANSFER_DESTRUCTION,
+                Some(src.address_id as i32),
+                None,
+            )
+            .await?;
+
+            sqlx::query("UPDATE token_items SET status = $2, updated_at = NOW() WHERE id = $1")
+                .bind(item_id)
+                .bind(TOKEN_ITEM_BURNT)
+                .execute(&mut **db_tx)
+                .await?;
+        }
+    }
+
+    refresh_token_collection_counts(db_tx, &touched_collections).await?;
+    Ok(())
+}
+
+/// Lossless symmetric revert of `token_transfers`, `token_items`, and `token_collections` counters.
+/// Runs AFTER `cell_outputs` from the reverted block have been deleted and prior consumed cells resurrected!
+pub async fn revert_tokens(
+    db_tx: &mut Transaction<'_, Postgres>,
+    tip_tx_ids: &[i64],
+) -> Result<()> {
+    if tip_tx_ids.is_empty() {
+        return Ok(());
+    }
+    let tx_ids_i32: Vec<i32> = tip_tx_ids.iter().map(|&id| id as i32).collect();
+
+    let rows = sqlx::query(
+        "SELECT tt.item_id, ti.collection_id, ti.type_script_id \
+         FROM token_transfers tt \
+         JOIN token_items ti ON ti.id = tt.item_id \
+         WHERE tt.transaction_id = ANY($1)",
+    )
+    .bind(&tx_ids_i32)
+    .fetch_all(&mut **db_tx)
+    .await
+    .context("failed to load token_transfers for revert")?;
+
+    if rows.is_empty() {
+        return Ok(());
+    }
+
+    let mut affected_items: HashMap<i64, (i64, Option<i32>)> = HashMap::new();
+    let mut touched_collections: HashSet<i64> = HashSet::new();
+
+    for r in rows {
+        let item_id: i32 = r.try_get("item_id")?;
+        let collection_id: i32 = r.try_get("collection_id")?;
+        let type_script_id: Option<i32> = r.try_get("type_script_id")?;
+        affected_items.insert(item_id as i64, (collection_id as i64, type_script_id));
+        touched_collections.insert(collection_id as i64);
+    }
+
+    // 1. Delete all token_transfers created by this block's transactions.
+    sqlx::query("DELETE FROM token_transfers WHERE transaction_id = ANY($1)")
+        .bind(&tx_ids_i32)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to delete reverted token_transfers")?;
+
+    // 2. For each affected item: restore from resurrected live cell, or delete if it was minted in this block.
+    let mut item_ids: Vec<i64> = affected_items.keys().copied().collect();
+    item_ids.sort_unstable();
+
+    for item_id in item_ids {
+        let (_collection_id, type_script_id) = affected_items[&item_id];
+        let resurrected = if let Some(ts_id) = type_script_id {
+            sqlx::query(
+                "SELECT id, address_id::bigint AS addr_id \
+                 FROM cell_outputs \
+                 WHERE status = $1 AND type_script_id = $2 \
+                 ORDER BY block_timestamp DESC NULLS LAST, id DESC LIMIT 1",
+            )
+            .bind(CELL_STATUS_LIVE)
+            .bind(ts_id as i64)
+            .fetch_optional(&mut **db_tx)
+            .await?
+        } else {
+            None
+        };
+
+        if let Some(live) = resurrected {
+            let live_cell_id: i64 = live.try_get("id")?;
+            let live_owner_id: i64 = live.try_get("addr_id")?;
+            sqlx::query(
+                "UPDATE token_items \
+                 SET cell_id = $2, owner_id = $3, status = $4, updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(item_id)
+            .bind(live_cell_id as i32)
+            .bind(live_owner_id as i32)
+            .bind(TOKEN_ITEM_NORMAL)
+            .execute(&mut **db_tx)
+            .await?;
+        } else {
+            // No live cell remains after revert => item was minted in this block (or had no prior live cell).
+            let has_prior_transfers: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM token_transfers WHERE item_id = $1)",
+            )
+            .bind(item_id as i32)
+            .fetch_one(&mut **db_tx)
+            .await?;
+            if !has_prior_transfers {
+                sqlx::query("DELETE FROM token_items WHERE id = $1")
+                    .bind(item_id)
+                    .execute(&mut **db_tx)
+                    .await?;
+            }
+        }
+    }
+
+    refresh_token_collection_counts(db_tx, &touched_collections).await?;
+    Ok(())
+}
+
+async fn insert_token_transfer_if_absent(
+    db_tx: &mut Transaction<'_, Postgres>,
+    item_id: i32,
+    tx_id: i32,
+    action: i32,
+    from_id: Option<i32>,
+    to_id: Option<i32>,
+) -> Result<()> {
+    let exists: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM token_transfers WHERE item_id = $1 AND transaction_id = $2)",
+    )
+    .bind(item_id)
+    .bind(tx_id)
+    .fetch_one(&mut **db_tx)
+    .await?;
+    if !exists {
+        sqlx::query(
+            "INSERT INTO token_transfers (item_id, from_id, to_id, transaction_id, action, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, NOW(), NOW())",
+        )
+        .bind(item_id)
+        .bind(from_id)
+        .bind(to_id)
+        .bind(tx_id)
+        .bind(action)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to insert token_transfer")?;
+    }
+    Ok(())
+}
+
+async fn refresh_token_collection_counts(
+    db_tx: &mut Transaction<'_, Postgres>,
+    collections: &HashSet<i64>,
+) -> Result<()> {
+    let mut ids: Vec<i64> = collections.iter().copied().collect();
+    ids.sort_unstable();
+    for cid in ids {
+        sqlx::query(
+            "UPDATE token_collections SET \
+                items_count = (SELECT COUNT(*)::integer FROM token_items WHERE collection_id = $1 AND status = $2), \
+                holders_count = (SELECT COUNT(DISTINCT owner_id)::integer FROM token_items WHERE collection_id = $1 AND status = $2), \
+                updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(cid)
+        .bind(TOKEN_ITEM_NORMAL)
+        .execute(&mut **db_tx)
+        .await
+        .context("failed to refresh token_collections counts")?;
+    }
+    Ok(())
+}
+
+async fn find_or_create_token_item(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    cell: &CreatedCellInfo,
+    type_script_id: i64,
+) -> Result<Option<(i64, i64)>> {
+    let Some(ts) = &cell.type_script else {
+        return Ok(None);
+    };
+
+    let (collection_id, token_id_bd) = match cell.cell_type {
+        CellType::MNftToken => {
+            if ts.args_hex.len() < 58 {
+                return Ok(None);
+            }
+            let Some(cid) = find_or_create_mnft_collection(db_tx, cfg, &ts.args_hex[..50]).await?
+            else {
+                return Ok(None);
+            };
+            let Some(tid) = hex_to_bigdecimal(&ts.args_hex[50..]) else {
+                return Ok(None);
+            };
+            (cid, tid)
+        }
+        CellType::Nrc721Token => {
+            let Some(nrc) = parse_nrc_721_args(&ts.args_hex) else {
+                return Ok(None);
+            };
+            let Some(cid) = find_or_create_nrc721_collection(db_tx, cfg, &nrc).await? else {
+                return Ok(None);
+            };
+            let Some(tid) = hex_to_bigdecimal(&nrc.token_id_hex) else {
+                return Ok(None);
+            };
+            (cid, tid)
+        }
+        CellType::SporeCell | CellType::DidCell => {
+            let Some(cid) = find_or_create_spore_collection(db_tx, cfg, cell).await? else {
+                return Ok(None);
+            };
+            let Some(tid) = hex_to_bigdecimal(&ts.args_hex) else {
+                return Ok(None);
+            };
+            (cid, tid)
+        }
+        _ => return Ok(None),
+    };
+
+    let item_id: i64 = sqlx::query_scalar(
+        "INSERT INTO token_items \
+            (collection_id, token_id, owner_id, cell_id, type_script_id, status, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, NOW(), NOW()) \
+         ON CONFLICT (collection_id, token_id) DO UPDATE SET \
+            owner_id = EXCLUDED.owner_id, \
+            cell_id = EXCLUDED.cell_id, \
+            type_script_id = EXCLUDED.type_script_id, \
+            status = $6, \
+            updated_at = NOW() \
+         RETURNING id",
+    )
+    .bind(collection_id as i32)
+    .bind(&token_id_bd)
+    .bind(cell.address_id as i32)
+    .bind(cell.id as i32)
+    .bind(type_script_id as i32)
+    .bind(TOKEN_ITEM_NORMAL)
+    .fetch_one(&mut **db_tx)
+    .await
+    .context("failed to upsert token_item")?;
+
+    Ok(Some((item_id, collection_id)))
+}
+
+async fn find_or_create_mnft_collection(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    class_args_hex: &str,
+) -> Result<Option<i64>> {
+    let ts_id_and_hash = upsert_type_script_by_parts(
+        db_tx,
+        &cfg.token_class_script_code_hash,
+        "type",
+        class_args_hex,
+    )
+    .await?;
+    let Some((class_ts_id, class_script_hash)) = ts_id_and_hash else {
+        return Ok(None);
+    };
+
+    // Look up latest live/dead class cell for metadata
+    let class_cell = sqlx::query(
+        "SELECT co.id, co.address_id::bigint AS addr_id, co.block_timestamp::bigint AS block_timestamp, cd.data \
+         FROM cell_outputs co \
+         LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+         WHERE co.type_script_id = $1 \
+         ORDER BY co.status ASC, co.id DESC LIMIT 1",
+    )
+    .bind(class_ts_id)
+    .fetch_optional(&mut **db_tx)
+    .await?;
+
+    let (cell_id, creator_id, block_ts, name, desc, icon_url) = if let Some(row) = class_cell {
+        let cid: i64 = row.try_get("id")?;
+        let aid: i64 = row.try_get("addr_id")?;
+        let bts: Option<i64> = row.try_get("block_timestamp")?;
+        let data: Option<Vec<u8>> = row.try_get("data")?;
+        if let Some(parsed) = data.as_deref().and_then(parse_token_class_data) {
+            (
+                Some(cid as i32),
+                Some(aid as i32),
+                bts,
+                Some(parsed.name),
+                Some(parsed.description),
+                Some(parsed.renderer),
+            )
+        } else {
+            (Some(cid as i32), Some(aid as i32), bts, None, None, None)
+        }
+    } else {
+        (None, None, None, None, None, None)
+    };
+
+    let coll_id = upsert_token_collection(
+        db_tx,
+        cfg,
+        "m_nft",
+        &class_script_hash,
+        Some(class_ts_id as i32),
+        cell_id,
+        creator_id,
+        block_ts,
+        name.as_deref(),
+        None,
+        desc.as_deref(),
+        icon_url.as_deref(),
+    )
+    .await?;
+    Ok(Some(coll_id))
+}
+
+async fn find_or_create_nrc721_collection(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    nrc: &crate::codecs::Nrc721ArgsData,
+) -> Result<Option<i64>> {
+    let ts_id_and_hash =
+        upsert_type_script_by_parts(db_tx, &nrc.code_hash, &nrc.hash_type, &nrc.args).await?;
+    let Some((factory_ts_id, factory_script_hash)) = ts_id_and_hash else {
+        return Ok(None);
+    };
+
+    let factory_row = sqlx::query(
+        "SELECT id, name, symbol, base_token_uri FROM nrc_factory_cells \
+         WHERE code_hash = $1 AND hash_type = $2 AND args = $3 LIMIT 1",
+    )
+    .bind(nrc.code_hash.as_bytes())
+    .bind(&nrc.hash_type)
+    .bind(&nrc.args)
+    .fetch_optional(&mut **db_tx)
+    .await?;
+
+    let (cell_id, name, symbol, icon_url) = if let Some(r) = factory_row {
+        let fid: i64 = r.try_get("id")?;
+        let n: Option<String> = r.try_get("name")?;
+        let s: Option<String> = r
+            .try_get::<Option<String>, _>("symbol")?
+            .map(|x| sanitize_string(&x).chars().take(16).collect());
+        let u: Option<String> = r.try_get("base_token_uri")?;
+        (Some(fid as i32), n, s, u)
+    } else {
+        (None, None, None, None)
+    };
+
+    let coll_id = upsert_token_collection(
+        db_tx,
+        cfg,
+        "nrc721",
+        &factory_script_hash,
+        Some(factory_ts_id as i32),
+        cell_id,
+        None,
+        None,
+        name.as_deref(),
+        symbol.as_deref(),
+        None,
+        icon_url.as_deref(),
+    )
+    .await?;
+    Ok(Some(coll_id))
+}
+
+async fn find_or_create_spore_collection(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    cell: &CreatedCellInfo,
+) -> Result<Option<i64>> {
+    let cluster_id = cell
+        .data_bytes
+        .as_deref()
+        .and_then(parse_spore_cell_data)
+        .and_then(|s| s.cluster_id);
+
+    if let Some(cid_hex) = cluster_id {
+        let cluster_codes: Vec<Vec<u8>> = cfg
+            .spore_cluster_code_hashes
+            .iter()
+            .filter_map(|h| hex::decode(h.trim_start_matches("0x")).ok())
+            .collect();
+        let cluster_row = sqlx::query(
+            "SELECT co.id, co.type_script_id, co.type_hash, co.address_id::bigint AS addr_id, \
+                    co.block_timestamp::bigint AS block_timestamp, cd.data \
+             FROM type_scripts ts \
+             JOIN cell_outputs co ON co.type_script_id = ts.id \
+             LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+             WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' AND ts.args = $2 \
+             ORDER BY co.status ASC, co.id DESC LIMIT 1",
+        )
+        .bind(&cluster_codes)
+        .bind(&cid_hex)
+        .fetch_optional(&mut **db_tx)
+        .await?;
+
+        if let Some(row) = cluster_row {
+            let co_id: i64 = row.try_get("id")?;
+            let co_ts_id: Option<i64> = row.try_get("type_script_id")?;
+            let sn: String = row.try_get("type_hash")?;
+            let creator_id: i64 = row.try_get("addr_id")?;
+            let block_ts: Option<i64> = row.try_get("block_timestamp")?;
+            let data: Option<Vec<u8>> = row.try_get("data")?;
+            let (name, desc) = data
+                .as_deref()
+                .and_then(parse_spore_cluster_data)
+                .map(|p| (p.name, p.description))
+                .unwrap_or((None, None));
+            let coll_id = upsert_token_collection(
+                db_tx,
+                cfg,
+                "spore",
+                &sn,
+                co_ts_id.map(|v| v as i32),
+                Some(co_id as i32),
+                Some(creator_id as i32),
+                block_ts,
+                name.as_deref(),
+                None,
+                desc.as_deref(),
+                None,
+            )
+            .await?;
+            return Ok(Some(coll_id));
+        }
+    }
+
+    // No cluster or cluster not found on-chain: fallback to the default "no-cluster" spore collection.
+    let Some(first_cluster_code) = cfg.spore_cluster_code_hashes.first() else {
+        return Ok(None);
+    };
+    let Some((ts_id, sn)) =
+        upsert_type_script_by_parts(db_tx, first_cluster_code, "data1", "0x").await?
+    else {
+        return Ok(None);
+    };
+    let coll_id = upsert_token_collection(
+        db_tx,
+        cfg,
+        "spore",
+        &sn,
+        Some(ts_id as i32),
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some("Only for no cluster spore cell"),
+        None,
+    )
+    .await?;
+    Ok(Some(coll_id))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn upsert_token_collection(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    standard: &str,
+    sn: &str,
+    type_script_id: Option<i32>,
+    cell_id: Option<i32>,
+    creator_id: Option<i32>,
+    block_timestamp: Option<i64>,
+    name: Option<&str>,
+    symbol: Option<&str>,
+    description: Option<&str>,
+    icon_url: Option<&str>,
+) -> Result<i64> {
+    let tags: Vec<String> = if let Some(n) = name.filter(|s| !s.is_empty()) {
+        let creator_addr: Option<String> = if let Some(cid) = creator_id {
+            sqlx::query_scalar::<_, Vec<u8>>(
+                "SELECT address_hash FROM addresses WHERE id = $1 LIMIT 1",
+            )
+            .bind(cid as i64)
+            .fetch_optional(&mut **db_tx)
+            .await?
+            .and_then(|b| String::from_utf8(b).ok())
+        } else {
+            None
+        };
+        compute_token_collection_tags(n, creator_addr.as_deref(), cfg)
+    } else {
+        Vec::new()
+    };
+
+    let coll_id: i64 = sqlx::query_scalar(
+        "INSERT INTO token_collections \
+            (standard, sn, type_script_id, cell_id, creator_id, block_timestamp, \
+             name, symbol, description, icon_url, items_count, holders_count, tags, \
+             created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 0, 0, $11, NOW(), NOW()) \
+         ON CONFLICT (sn) DO UPDATE SET \
+            type_script_id = COALESCE(EXCLUDED.type_script_id, token_collections.type_script_id), \
+            cell_id = COALESCE(EXCLUDED.cell_id, token_collections.cell_id), \
+            creator_id = COALESCE(EXCLUDED.creator_id, token_collections.creator_id), \
+            block_timestamp = COALESCE(EXCLUDED.block_timestamp, token_collections.block_timestamp), \
+            name = COALESCE(NULLIF(EXCLUDED.name, ''), token_collections.name), \
+            symbol = COALESCE(NULLIF(EXCLUDED.symbol, ''), token_collections.symbol), \
+            description = COALESCE(NULLIF(EXCLUDED.description, ''), token_collections.description), \
+            icon_url = COALESCE(NULLIF(EXCLUDED.icon_url, ''), token_collections.icon_url), \
+            tags = CASE WHEN cardinality(token_collections.tags) = 0 AND cardinality(EXCLUDED.tags) > 0 \
+                        THEN EXCLUDED.tags ELSE token_collections.tags END, \
+            updated_at = NOW() \
+         RETURNING id",
+    )
+    .bind(standard)
+    .bind(sn)
+    .bind(type_script_id)
+    .bind(cell_id)
+    .bind(creator_id)
+    .bind(block_timestamp)
+    .bind(name)
+    .bind(symbol)
+    .bind(description)
+    .bind(icon_url)
+    .bind(&tags)
+    .fetch_one(&mut **db_tx)
+    .await
+    .context("failed to upsert token_collection")?;
+
+    Ok(coll_id)
+}
+
+async fn upsert_type_script_by_parts(
+    db_tx: &mut Transaction<'_, Postgres>,
+    code_hash_hex: &str,
+    hash_type: &str,
+    args_hex: &str,
+) -> Result<Option<(i64, String)>> {
+    let Ok(code_bytes) = hex::decode(code_hash_hex.trim_start_matches("0x")) else {
+        return Ok(None);
+    };
+    if code_bytes.len() != 32 {
+        return Ok(None);
+    }
+    let Ok(args_bytes) = hex::decode(args_hex.trim_start_matches("0x")) else {
+        return Ok(None);
+    };
+    let h256 = H256::from_slice(&code_bytes).ok();
+    let Some(h256) = h256 else {
+        return Ok(None);
+    };
+    let script = Script {
+        code_hash: h256,
+        hash_type: script_hash_type_from_str(hash_type),
+        args: JsonBytes::from_vec(args_bytes),
+    };
+    let parsed = parse_script(&script);
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ($1, $2, $3, $4, NOW(), NOW()) \
+         ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
+         RETURNING id",
+    )
+    .bind(&parsed.args_hex)
+    .bind(&parsed.code_hash_bytes)
+    .bind(&parsed.hash_type)
+    .bind(&parsed.script_hash_hex)
+    .fetch_one(&mut **db_tx)
+    .await
+    .context("failed to upsert synthetic type_script")?;
+
+    Ok(Some((id, parsed.script_hash_hex)))
+}

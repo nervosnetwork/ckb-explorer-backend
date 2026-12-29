@@ -177,7 +177,8 @@ async fn pool_syncer_end_to_end_pending_rejected_gc_and_advisory_lock() {
     let data_size: i32 = cell_row.try_get("data_size").unwrap();
     let data_hash: Option<Vec<u8>> = cell_row.try_get("data_hash").unwrap();
     assert_eq!(data_size, 4);
-    assert_eq!(data_hash.as_deref().map(|b| b.len()), Some(32));
+    assert_eq!(data_hash.as_deref().map(|b| b.len()), Some(66));
+    assert!(data_hash.as_deref().unwrap().starts_with(b"0x"));
 
     let stored_data: Vec<u8> =
         sqlx::query_scalar("SELECT data FROM cell_data WHERE cell_output_id = $1")

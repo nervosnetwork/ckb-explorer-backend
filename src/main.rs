@@ -6,8 +6,9 @@ async fn main() -> anyhow::Result<()> {
     match cmd.as_str() {
         "api" => ckb_explorer_api::serve().await,
         "poolsyncer" => ckb_explorer_syncer::run_pool_syncer().await,
+        "blocksyncer" => ckb_explorer_syncer::run_block_syncer().await,
         other => anyhow::bail!(
-            "unknown command {other:?}; supported commands: api, poolsyncer (blocksyncer/worker coming in M2/M3)"
+            "unknown command {other:?}; supported commands: api, poolsyncer, blocksyncer (worker coming in M3)"
         ),
     }
 }

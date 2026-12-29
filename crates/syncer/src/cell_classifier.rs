@@ -32,6 +32,112 @@ impl CellType {
     pub fn as_i32(self) -> i32 {
         self as i32
     }
+
+    pub fn from_i32(v: i32) -> Self {
+        match v {
+            1 => Self::NervosDaoDeposit,
+            2 => Self::NervosDaoWithdrawing,
+            3 => Self::Udt,
+            4 => Self::MNftIssuer,
+            5 => Self::MNftClass,
+            6 => Self::MNftToken,
+            7 => Self::Nrc721Token,
+            8 => Self::Nrc721Factory,
+            9 => Self::CotaRegistry,
+            10 => Self::CotaRegular,
+            11 => Self::SporeCluster,
+            12 => Self::SporeCell,
+            13 => Self::OmigaInscriptionInfo,
+            14 => Self::OmigaInscription,
+            15 => Self::Xudt,
+            16 => Self::UniqueCell,
+            17 => Self::XudtCompatible,
+            18 => Self::DidCell,
+            19 => Self::StableppPool,
+            20 => Self::Ssri,
+            _ => Self::Normal,
+        }
+    }
+
+    /// Map `CellType` to `udts.udt_type` / `udt_accounts.udt_type` integer enum.
+    pub fn udt_type_i32(self) -> Option<i32> {
+        match self {
+            Self::Udt => Some(0),                  // sudt
+            Self::MNftToken => Some(1),            // m_nft_token
+            Self::Nrc721Token => Some(2),          // nrc_721_token
+            Self::SporeCell => Some(3),            // spore_cell
+            Self::OmigaInscription => Some(4),     // omiga_inscription
+            Self::OmigaInscriptionInfo => Some(4), // omiga_inscription (info creates udts row)
+            Self::Xudt => Some(5),                 // xudt
+            Self::XudtCompatible => Some(6),       // xudt_compatible
+            Self::DidCell => Some(7),              // did_cell
+            Self::Ssri => Some(8),                 // ssri
+            _ => None,
+        }
+    }
+
+    /// Cell types that participate in `udt_accounts` tracking (`UDT_CELL_TYPES` in Ruby).
+    pub fn is_udt_account_type(self) -> bool {
+        matches!(
+            self,
+            Self::Udt
+                | Self::MNftToken
+                | Self::Nrc721Token
+                | Self::SporeCell
+                | Self::DidCell
+                | Self::OmigaInscription
+                | Self::Xudt
+                | Self::XudtCompatible
+        )
+    }
+
+    /// Cell types that represent NFTs (`NFT_UDT_TYPES` in Ruby).
+    pub fn is_nft_type(self) -> bool {
+        matches!(
+            self,
+            Self::MNftToken | Self::Nrc721Token | Self::SporeCell | Self::DidCell
+        )
+    }
+
+    /// Cell types that represent fungible UDTs synced by blocksyncer.
+    pub fn is_fungible_udt_type(self) -> bool {
+        matches!(
+            self,
+            Self::Udt | Self::OmigaInscription | Self::Xudt | Self::XudtCompatible
+        )
+    }
+
+    /// Cell types that create `udts` rows during block ingestion.
+    pub fn creates_udt_row(self) -> bool {
+        self.is_udt_account_type() || matches!(self, Self::OmigaInscriptionInfo)
+    }
+
+    /// Cell types that populate `udt_transactions`, `address_udt_transactions`, and tx `tags` on outputs.
+    pub fn output_tx_tag(self) -> Option<&'static str> {
+        match self {
+            Self::NervosDaoDeposit | Self::NervosDaoWithdrawing => Some("dao"),
+            Self::Udt => Some("udt"),
+            Self::Ssri => Some("ssri"),
+            Self::OmigaInscription => Some("omiga_inscription"),
+            Self::Xudt => Some("xudt"),
+            Self::XudtCompatible => Some("xudt_compatible"),
+            _ => None,
+        }
+    }
+
+    /// Cell types that populate `ckb_transactions.tags` on inputs (legacy includes `nrc_721_token`).
+    pub fn input_tx_tag(self) -> Option<&'static str> {
+        match self {
+            Self::NervosDaoWithdrawing => Some("dao"),
+            Self::Udt => Some("udt"),
+            Self::Ssri => Some("ssri"),
+            Self::OmigaInscription => Some("omiga_inscription"),
+            Self::Xudt => Some("xudt"),
+            Self::XudtCompatible => Some("xudt_compatible"),
+            Self::Nrc721Token => Some("nrc_721_token"),
+            _ => None,
+        }
+    }
 }
 
 /// Minimum byte length of an sUDT cell's data (uint128 LE = 16 bytes).

@@ -408,6 +408,7 @@ name = "ckb-explorer-syncer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "bigdecimal",
  "blake2b_simd",
  "chrono",
@@ -417,6 +418,7 @@ dependencies = [
  "crc32fast",
  "futures-util",
  "hex",
+ "reqwest",
  "serde",
  "serde_json",
  "sqlx",

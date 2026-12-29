@@ -55,6 +55,7 @@ pub struct ParsedCellOutput {
     pub type_script: Option<ParsedScript>,
     pub udt_amount: Option<String>,
     pub data_size: i32,
+    pub data_hash_hex: Option<String>,
     pub data_hash_bytes: Option<Vec<u8>>,
     pub data_bytes: Option<Vec<u8>>,
 }
@@ -207,14 +208,16 @@ where
             data_bytes,
             type_parsed.as_ref().map(|t| t.args_hex.as_str()),
         );
-        let (data_hash_bytes, stored_data) = if data_bytes.is_empty() {
-            (None, None)
+        let (data_hash_hex, data_hash_bytes, stored_data) = if data_bytes.is_empty() {
+            (None, None, None)
         } else {
             let h = blake2b_simd::Params::new()
                 .hash_length(32)
                 .personal(b"ckb-default-hash")
                 .hash(data_bytes);
-            (Some(h.as_bytes().to_vec()), Some(data_bytes.to_vec()))
+            let raw = h.as_bytes().to_vec();
+            let hex_str = format!("0x{}", hex::encode(&raw));
+            (Some(hex_str), Some(raw), Some(data_bytes.to_vec()))
         };
 
         outputs.push(ParsedCellOutput {
@@ -227,6 +230,7 @@ where
             type_script: type_parsed,
             udt_amount,
             data_size: data_bytes.len() as i32,
+            data_hash_hex,
             data_hash_bytes,
             data_bytes: stored_data,
         });
