@@ -75,3 +75,7 @@ pub fn error_body(err: &ApiError) -> serde_json::Value {
     // emits a bare JSON array: [{"title":...,"detail":...,"code":...,"status":...}]
     serde_json::json!([err])
 }
+
+pub fn errors_body(errs: &[ApiError]) -> serde_json::Value {
+    serde_json::json!(errs)
+}

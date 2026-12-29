@@ -279,8 +279,11 @@ pub fn tx_preview_attrs(
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S%.f")
         {
             let utc = dt.and_utc();
+            let beijing = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
             (
-                utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
+                utc.with_timezone(&beijing)
+                    .format("%Y-%m-%d %H:%M:%S %z")
+                    .to_string(),
                 utc.timestamp_millis().to_string(),
             )
         } else {

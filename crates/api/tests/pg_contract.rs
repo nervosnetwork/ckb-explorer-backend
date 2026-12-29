@@ -995,3 +995,422 @@ async fn pg_csv_exports_parity() {
         let _ = sqlx::query(q).execute(&pool).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL with seeded PG"]
+async fn pg_github_issues_regressions() {
+    let _guard = PG_LOCK.lock().await;
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(4)
+        .connect(&url)
+        .await
+        .expect("connect test pg");
+    let app = build_router(AppState::for_tests(Some(pool.clone())));
+
+    async fn raw_body(resp: axum::response::Response) -> (StatusCode, String) {
+        let st = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (st, String::from_utf8_lossy(&bytes).to_string())
+    }
+    let get_v2 = |uri: &str| {
+        Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(Body::empty())
+            .unwrap()
+    };
+
+    // #35: external/stats/tip_block_number returns unquoted decimal digits
+    let (st, txt) = raw_body(
+        app.clone()
+            .oneshot(get_v2("/api/v1/external/stats/tip_block_number"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        !txt.is_empty() && txt.chars().all(|c| c.is_ascii_digit()),
+        "expected unquoted decimal height, got: {txt}"
+    );
+
+    // #9: POST /api/v1/transactions/query honors body page & page_size
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v1/transactions/query")
+        .header("content-type", "application/vnd.api+json")
+        .header("accept", "application/vnd.api+json")
+        .body(Body::from(r#"{"page":1,"page_size":3}"#))
+        .unwrap();
+    let r = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(j(r).await["meta"]["page_size"], 3);
+
+    // Seed isolated rows in 910xxx range for #10, #12, #16, #20, #25, #26, #31, #33, #34
+    for q in [
+        "DELETE FROM rgbpp_assets_statistics WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM udt_hourly_statistics WHERE id IN (910001, 910002)",
+        "DELETE FROM udt_accounts WHERE id IN (910001, 910002)",
+        "DELETE FROM bitcoin_address_mappings WHERE id = 910001",
+        "DELETE FROM bitcoin_addresses WHERE id = 910001",
+        "DELETE FROM token_items WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM token_collections WHERE id = 910001",
+        "DELETE FROM omiga_inscription_infos WHERE id IN (910001, 910002)",
+        "DELETE FROM udts WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM contracts WHERE id IN (910001, 910002)",
+        "DELETE FROM cell_outputs WHERE id IN (910001, 910002, 910003, 910004)",
+        "DELETE FROM cell_inputs WHERE id = 910001",
+        "DELETE FROM ckb_transactions WHERE id = 910001",
+        "DELETE FROM blocks WHERE id IN (910001, 910002, 910003, 910004)",
+        "DELETE FROM addresses WHERE id IN (910001, 910002)",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    // #10 & #34: blocks with out-of-order node versions and distinct miner counts (a_miner=1, z_miner=3)
+    let tip_epoch: i64 = sqlx::query_scalar("SELECT COALESCE(MAX(epoch), 100) FROM blocks")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    for (id, num, ver, miner) in [
+        (910001i64, 910001i64, Some("0.211.0"), "ckb1z_top_miner"),
+        (910002, 910002, Some("0.209.0"), "ckb1z_top_miner"),
+        (910003, 910003, Some("0.210.0"), "ckb1z_top_miner"),
+        (910004, 910004, None, "ckb1a_small_miner"),
+    ] {
+        let bh = hex::decode(format!("{id:064x}")).unwrap();
+        sqlx::query(
+            "INSERT INTO blocks (id, block_hash, number, parent_hash, timestamp, epoch, ckb_node_version, miner_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $2, $4, $5, $6, $7, now(), now())",
+        )
+        .bind(id)
+        .bind(&bh)
+        .bind(num)
+        .bind(now_ms)
+        .bind(tip_epoch)
+        .bind(ver)
+        .bind(miner.as_bytes())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // #10 check: named versions ascending, "others" last
+    let r = app
+        .clone()
+        .oneshot(get_v2("/api/v2/blocks/ckb_node_versions"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let vers: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["version"].as_str())
+        .collect();
+    assert_eq!(vers.last().copied(), Some("others"), "vers={vers:?}");
+    let named: Vec<&str> = vers.iter().copied().filter(|&x| x != "others").collect();
+    let mut sorted = named.clone();
+    sorted.sort();
+    assert_eq!(named, sorted, "named versions not ascending: {named:?}");
+
+    // #34 check: miner_address_distribution7 preserves descending order ("ckb1z_top_miner" before "ckb1a_small_miner", "other" last)
+    let (st, raw_dist) = raw_body(
+        app.clone()
+            .oneshot(v1("/api/v1/distribution_data/miner_address_distribution7"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let pos_top = raw_dist.find("ckb1z_top_miner").expect("top miner present");
+    let pos_small = raw_dist
+        .find("ckb1a_small_miner")
+        .expect("small miner present");
+    let pos_other = raw_dist.find("\"other\":").expect("other present");
+    assert!(
+        pos_top < pos_small && pos_small < pos_other,
+        "miner order not descending: {raw_dist}"
+    );
+
+    // #12 & #26: two addresses, one tx with normal + udt cells, and one NFT collection with 1 vs 2 items
+    sqlx::query(
+        "INSERT INTO addresses (id, address_hash, lock_hash, balance, created_at, updated_at) VALUES \
+         (910001, 'ckb1a_holder'::bytea, decode('9100010000000000000000000000000000000000000000000000000000000001','hex'), 0, now(), now()), \
+         (910002, 'ckb1z_holder'::bytea, decode('9100010000000000000000000000000000000000000000000000000000000002','hex'), 0, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // #12: tx 910001 consumes 1000 normal from addr 910001 and outputs 600 normal to addr 910002 + 400 udt to addr 910002
+    let tx_h = format!("0x{:064x}", 910001u64);
+    sqlx::query(
+        "INSERT INTO ckb_transactions (id, tx_hash, block_id, block_number, block_timestamp, tx_status, is_cellbase, created_at, updated_at) \
+         VALUES (910001, decode(lpad(to_hex(910001), 64, '0'), 'hex'), 910001, 910001, $1, 2, false, now(), now())",
+    )
+    .bind(now_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cell_outputs (id, capacity, ckb_transaction_id, consumed_by_id, status, cell_type, address_id, block_id, tx_hash, cell_index, block_timestamp, created_at, updated_at) VALUES \
+         (910001, 1000, 910001, 910001, 1, 0, 910001, 910001, decode(lpad(to_hex(910001), 64, '0'), 'hex'), 0, $1, now(), now()), \
+         (910002, 600,  910001, NULL,   0, 0, 910002, 910001, decode(lpad(to_hex(910001), 64, '0'), 'hex'), 1, $1, now(), now()), \
+         (910003, 400,  910001, NULL,   0, 3, 910002, 910001, decode(lpad(to_hex(910001), 64, '0'), 'hex'), 2, $1, now(), now()), \
+         (910004, 100,  910001, NULL,   0, 0, 910001, 910001, decode(lpad(to_hex(910001), 64, '0'), 'hex'), 3, $1, now(), now())",
+    )
+    .bind(now_ms)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cell_inputs (id, ckb_transaction_id, previous_cell_output_id, from_cell_base, block_id, created_at, updated_at) \
+         VALUES (910001, 910001, 910001, false, 910001, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(get_v2(&format!("/api/v2/transactions/{tx_h}/details")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let items = v["data"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "details={v}");
+    for item in items {
+        let trs = item["transfers"].as_array().unwrap();
+        assert_eq!(trs.len(), 1);
+        assert_eq!(trs[0]["asset"], "CKB");
+        assert_eq!(trs[0]["transfer_type"], "simple_transfer");
+    }
+
+    // #16: scripts notes filter OR union
+    sqlx::query(
+        "INSERT INTO contracts (id, name, verified, deprecated, rfc, deployed_cell_output_id, deployed_block_timestamp, created_at, updated_at) VALUES \
+         (910001, 'DepOnly', true, true, NULL, 910002, 1000, now(), now()), \
+         (910002, 'RfcOnly', true, false, 'https://rfc.test', 910004, 1001, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(get_v2("/api/v2/scripts?notes=deprecated,rfc&page_size=100"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let names: Vec<String> = j(r).await["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["name"].as_str().map(String::from))
+        .collect();
+    assert!(names.contains(&"DepOnly".to_string()), "names={names:?}");
+    assert!(names.contains(&"RfcOnly".to_string()), "names={names:?}");
+
+    // #20: omiga_inscriptions excludes closed pre_udt_hash inscription without varchar=bytea SQL error
+    let th_old = format!("0x{:064x}", 910010u64);
+    let th_new = format!("0x{:064x}", 910011u64);
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, udt_type, published, total_amount, created_at, updated_at) VALUES \
+         (910001, $1, 4, true, 100, now(), now()), \
+         (910002, $2, 4, true, 100, now(), now())",
+    )
+    .bind(&th_old)
+    .bind(&th_new)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO omiga_inscription_infos (id, udt_id, udt_hash, mint_status, pre_udt_hash, created_at, updated_at) VALUES \
+         (910001, 910001, $1, 1, NULL, now(), now()), \
+         (910002, 910002, $2, 0, $3, now(), now())",
+    )
+    .bind(&th_old)
+    .bind(&th_new)
+    .bind(th_old.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/omiga_inscriptions"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["meta"]["page_size"], 25);
+    let omiga_hashes: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["attributes"]["type_hash"].as_str())
+        .collect();
+    assert!(omiga_hashes.contains(&th_new.as_str()), "omiga={omiga_hashes:?}");
+    assert!(!omiga_hashes.contains(&th_old.as_str()), "rebased closed old should be excluded");
+
+    // #25: udt_hourly_statistics index descending
+    sqlx::query(
+        "INSERT INTO udt_hourly_statistics (id, udt_id, ckb_transactions_count, holders_count, created_at_unixtimestamp, created_at, updated_at) VALUES \
+         (910001, 910001, 5, 2, 1900000100, now(), now()), \
+         (910002, 910001, 7, 3, 1900000200, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(get_v2("/api/v2/udt_hourly_statistics"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let ts_list: Vec<i64> = j(r).await["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["created_at_unixtimestamp"].as_str()?.parse().ok())
+        .collect();
+    assert!(ts_list.windows(2).all(|w| w[0] > w[1]), "not descending: {ts_list:?}");
+
+    // #26: nft holders quantity.asc vs quantity.desc preserves exact JSON key order
+    sqlx::query(
+        "INSERT INTO token_collections (id, sn, name, standard, created_at, updated_at) \
+         VALUES (910001, 'sn-910001', 'OrderTest', 'spore', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    // ckb1a_holder has 2 items, ckb1z_holder has 1 item (so alphabetical order conflicts with quantity.asc!)
+    sqlx::query(
+        "INSERT INTO token_items (id, collection_id, token_id, owner_id, status, created_at, updated_at) VALUES \
+         (910001, 910001, 1, 910001, 1, now(), now()), \
+         (910002, 910001, 2, 910001, 1, now(), now()), \
+         (910003, 910001, 3, 910002, 1, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (st, raw_asc) = raw_body(
+        app.clone()
+            .oneshot(get_v2("/api/v2/nft/collections/910001/holders?sort=quantity.asc"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        raw_asc.find("ckb1z_holder").unwrap() < raw_asc.find("ckb1a_holder").unwrap(),
+        "quantity.asc wrong order: {raw_asc}"
+    );
+    let (st, raw_desc) = raw_body(
+        app.clone()
+            .oneshot(get_v2("/api/v2/nft/collections/910001/holders?sort=quantity.desc"))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        raw_desc.find("ckb1a_holder").unwrap() < raw_desc.find("ckb1z_holder").unwrap(),
+        "quantity.desc wrong order: {raw_desc}"
+    );
+
+    // #31: rgb_assets_statistics enum names and filters
+    sqlx::query(
+        "INSERT INTO rgbpp_assets_statistics (id, indicator, value, network, created_at_unixtimestamp, created_at, updated_at) VALUES \
+         (910001, 0, 11, 2, 1900001000, now(), now()), \
+         (910002, 3, 22, 1, 1900001001, now(), now()), \
+         (910003, 1, 33, 0, 1900001002, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(get_v2("/api/v2/rgb_assets_statistics?network=btc&indicators=ft_count,dob_count"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let rows = v["data"].as_array().unwrap();
+    assert!(rows.iter().any(|x| x["indicator"] == "ft_count" && x["network"] == "btc" && x["value"] == "11"), "rows={rows:?}");
+    assert!(rows.iter().all(|x| x["network"] == "btc"), "rows={rows:?}");
+
+    // #33: rgb_top_holders merges BTC + CKB top holders with network + position_ratio
+    let xudt_th = format!("0x{:064x}", 910020u64);
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, udt_type, published, total_amount, created_at, updated_at) \
+         VALUES (910003, $1, 5, true, 1000, now(), now())",
+    )
+    .bind(&xudt_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bitcoin_addresses (id, address_hash, created_at, updated_at) \
+         VALUES (910001, 'bc1q_top_btc'::bytea, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bitcoin_address_mappings (id, bitcoin_address_id, ckb_address_id, created_at, updated_at) \
+         VALUES (910001, 910001, 910001, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO udt_accounts (id, udt_id, address_id, type_hash, amount, udt_type, created_at, updated_at) VALUES \
+         (910001, 910003, 910001, $1, 700, 5, now(), now()), \
+         (910002, 910003, 910002, $1, 300, 5, now(), now())",
+    )
+    .bind(&xudt_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(get_v2(&format!("/api/v2/rgb_top_holders/{xudt_th}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let holders = v["data"].as_array().unwrap();
+    assert_eq!(holders.len(), 2, "holders={holders:?}");
+    assert_eq!(holders[0]["address_hash"], "bc1q_top_btc");
+    assert_eq!(holders[0]["network"], "btc");
+    assert_eq!(holders[0]["position_ratio"], "0.70000");
+    assert_eq!(holders[1]["address_hash"], "ckb1z_holder");
+    assert_eq!(holders[1]["network"], "ckb");
+    assert_eq!(holders[1]["position_ratio"], "0.30000");
+
+    // Cleanup
+    for q in [
+        "DELETE FROM rgbpp_assets_statistics WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM udt_hourly_statistics WHERE id IN (910001, 910002)",
+        "DELETE FROM udt_accounts WHERE id IN (910001, 910002)",
+        "DELETE FROM bitcoin_address_mappings WHERE id = 910001",
+        "DELETE FROM bitcoin_addresses WHERE id = 910001",
+        "DELETE FROM token_items WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM token_collections WHERE id = 910001",
+        "DELETE FROM omiga_inscription_infos WHERE id IN (910001, 910002)",
+        "DELETE FROM udts WHERE id IN (910001, 910002, 910003)",
+        "DELETE FROM contracts WHERE id IN (910001, 910002)",
+        "DELETE FROM cell_outputs WHERE id IN (910001, 910002, 910003, 910004)",
+        "DELETE FROM cell_inputs WHERE id = 910001",
+        "DELETE FROM ckb_transactions WHERE id = 910001",
+        "DELETE FROM blocks WHERE id IN (910001, 910002, 910003, 910004)",
+        "DELETE FROM addresses WHERE id IN (910001, 910002)",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+}

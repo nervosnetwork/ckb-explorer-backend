@@ -109,20 +109,28 @@ pub fn row_id(m: &Map<String, Value>) -> Value {
     m.get("id").cloned().unwrap_or(Value::Null)
 }
 
+pub async fn try_all_bound(
+    s: &AppState,
+    sql: &str,
+    params: &[ckb_explorer_core::db::Bound],
+) -> Result<Vec<Map<String, Value>>, sqlx::Error> {
+    match &s.pool {
+        Some(p) => db::list_bound(p, sql, params).await,
+        None => Ok(vec![]),
+    }
+}
+
 pub async fn all_bound(
     s: &AppState,
     sql: &str,
     params: &[ckb_explorer_core::db::Bound],
 ) -> Vec<Map<String, Value>> {
-    match &s.pool {
-        Some(p) => match db::list_bound(p, sql, params).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("sql failed: {e} :: {sql}");
-                vec![]
-            }
-        },
-        None => vec![],
+    match try_all_bound(s, sql, params).await {
+        Ok(r) => r,
+        Err(e) => {
+            tracing::warn!("sql failed: {e} :: {sql}");
+            vec![]
+        }
     }
 }
 

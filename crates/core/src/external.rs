@@ -35,35 +35,63 @@ pub trait SignatureVerifier: Send + Sync {
 pub struct HttpExternal {
     pub base_url: String,
     pub client: reqwest::Client,
+    pub basic_auth: Option<(String, String)>,
 }
 impl HttpExternal {
     pub fn new(base: Option<String>) -> Self {
         Self {
             base_url: base.unwrap_or_default(),
             client: reqwest::Client::new(),
+            basic_auth: None,
         }
     }
     pub fn with_url(base: String) -> Self {
         Self {
             base_url: base,
             client: reqwest::Client::new(),
+            basic_auth: None,
+        }
+    }
+    pub fn with_basic_auth(
+        base: Option<String>,
+        user: Option<String>,
+        pass: Option<String>,
+    ) -> Self {
+        let basic_auth = match (user, pass) {
+            (Some(u), Some(p)) if !u.is_empty() => Some((u, p)),
+            (Some(u), None) if !u.is_empty() => Some((u, String::new())),
+            _ => None,
+        };
+        Self {
+            base_url: base.unwrap_or_default(),
+            client: reqwest::Client::new(),
+            basic_auth,
         }
     }
     async fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
-        let resp: Value = self
+        let mut req = self
             .client
             .post(&self.base_url)
-            .json(&json!({"id":1,"jsonrpc":"2.0","method":method,"params":params}))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?
-            .error_for_status()
-            .map_err(|e| e.to_string())?
-            .json()
-            .await
-            .map_err(|e| e.to_string())?;
-        if let Some(e) = resp.get("error") {
+            .json(&json!({"id":1,"jsonrpc":"2.0","method":method,"params":params}));
+        if let Some((user, pass)) = &self.basic_auth {
+            req = req.basic_auth(user, Some(pass));
+        }
+        let http_resp = req.send().await.map_err(|e| e.to_string())?;
+        let status = http_resp.status();
+        let body = http_resp.text().await.map_err(|e| e.to_string())?;
+        let resp: Value = serde_json::from_str(&body).map_err(|e| {
+            if !status.is_success() {
+                format!("http {status}: {body}")
+            } else {
+                e.to_string()
+            }
+        })?;
+        // JSON-RPC 1.0/2.0 (e.g. Bitcoin Core) includes `"error": null` on success.
+        if let Some(e) = resp.get("error").filter(|v| !v.is_null()) {
             return Err(e.to_string());
+        }
+        if !status.is_success() {
+            return Err(format!("http {status}: {body}"));
         }
         Ok(resp.get("result").cloned().unwrap_or(Value::Null))
     }
@@ -580,6 +608,20 @@ pub fn is_das_eligible_address(address: &str) -> bool {
         script_args_from_address(address),
         Some(args) if args.first() == Some(&0x05) && args.len() >= 20
     )
+}
+
+/// Returns true iff `address` is a valid CKB bech32/bech32m address (CKB2019 or CKB2021),
+/// matching `QueryKeyUtils.valid_address?` (`CkbUtils.parse_address`).
+pub fn is_valid_ckb_address(address: &str) -> bool {
+    let Some((hrp, _)) = address.split_once('1') else {
+        return false;
+    };
+    if hrp != "ckb" && hrp != "ckt" {
+        return false;
+    }
+    bech32_decode(address)
+        .and_then(|payload| payload_script_for_hrp(hrp, &payload))
+        .is_some()
 }
 
 /// Legacy `address_to_lock_hash`: 0x lock hashes pass through; bech32/bech32m CKB addresses
