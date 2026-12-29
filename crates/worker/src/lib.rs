@@ -1,0 +1,489 @@
+pub mod bitcoin;
+pub mod cota;
+pub mod daily_snapshots;
+pub mod dao_metrics;
+pub mod fiber;
+pub mod periodic_stats;
+pub mod sliding_windows;
+pub mod ssri;
+pub mod watermarks;
+
+use crate::bitcoin::{
+    run_bitcoin_detect_step, run_bitcoin_vout_spent_checker, HttpBitcoinClient,
+};
+use crate::cota::{run_cota_step, CotaStepOutcome, HttpCotaClient};
+use crate::daily_snapshots::{
+    run_daily_statistics_and_fork_repair, run_rgbpp_assets_statistics, run_udt_hourly_statistics,
+};
+use crate::dao_metrics::{refresh_average_deposit_time, refresh_unclaimed_compensation};
+use crate::fiber::{run_fiber_graph_detect, run_update_fiber_channels, HttpFiberClient};
+use crate::periodic_stats::{
+    refresh_average_block_time_views, refresh_bitcoin_statistics, refresh_statistic_info_4h,
+    refresh_statistic_info_hourly, refresh_udt_holder_allocations,
+};
+use crate::sliding_windows::{
+    refresh_contracts_stats, refresh_token_collections_h24, refresh_udts_h24,
+};
+use crate::ssri::{run_ssri_probe_step, HttpSsriProbeClient};
+use crate::watermarks::{ensure_watermarks_table, try_with_task_lock};
+use anyhow::{anyhow, Context, Result};
+use ckb_explorer_core::Config;
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tracing_subscriber::EnvFilter;
+
+/// Entrypoint for `ckb-explorer-rust worker`.
+/// Runs all 4 Group A external-RPC loops and all 4 Group B periodic aggregation schedules
+/// inside one lightweight Tokio supervisor with per-task PostgreSQL advisory locks (`overlap: false`)
+/// and graceful `SIGTERM`/`SIGINT` shutdown.
+pub async fn run_worker() -> Result<()> {
+    init_tracing();
+
+    let cfg = Config::default();
+    let db_url = cfg
+        .database_url
+        .clone()
+        .ok_or_else(|| anyhow!("DATABASE_URL is required for worker"))?;
+
+    let pool = PgPoolOptions::new()
+        .max_connections(cfg.db_max_connections.max(8))
+        .connect(&db_url)
+        .await
+        .context("failed to connect worker to PostgreSQL")?;
+
+    ensure_watermarks_table(&pool).await?;
+
+    tracing::info!(
+        net_mode = %cfg.net_mode,
+        bitcoin_enabled = cfg.bitcoin_node_url.is_some() || cfg.bitcoin_signet_node_url.is_some(),
+        cota_enabled = cfg.cota_aggregator_url.as_deref().is_some_and(|s| !s.is_empty()),
+        fiber_enabled = cfg.fiber_node_url.as_deref().is_some_and(|s| !s.is_empty()),
+        ssri_enabled = cfg.ssri_url.as_deref().is_some_and(|s| !s.is_empty()),
+        "starting ckb-explorer-rust worker"
+    );
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let ctrl_c = async {
+            let _ = tokio::signal::ctrl_c().await;
+        };
+        #[cfg(unix)]
+        let terminate = async {
+            if let Ok(mut sig) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            {
+                sig.recv().await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<()>();
+
+        tokio::select! {
+            _ = ctrl_c => tracing::info!("worker received SIGINT"),
+            _ = terminate => tracing::info!("worker received SIGTERM"),
+        }
+        let _ = shutdown_tx.send(true);
+    });
+
+    let mut handles = Vec::new();
+
+    // --- Group A-1: Bitcoin / RGB++ block cursor (every 3s) + vout spent checker (every 2h) ---
+    if let Some(btc_client) = HttpBitcoinClient::from_config(&cfg) {
+        let btc = Arc::new(btc_client);
+        {
+            let pool = pool.clone();
+            let cfg = cfg.clone();
+            let btc = Arc::clone(&btc);
+            let mut rx = shutdown_rx.clone();
+            handles.push(tokio::spawn(async move {
+                loop {
+                    if *rx.borrow() {
+                        break;
+                    }
+                    let step_res = try_with_task_lock(&pool, "bitcoin_detect", |conn| {
+                        let pool = pool.clone();
+                        let cfg = cfg.clone();
+                        let btc = Arc::clone(&btc);
+                        async move {
+                            let r = run_bitcoin_detect_step(&pool, &cfg, btc.as_ref(), 20).await;
+                            (conn, r)
+                        }
+                    })
+                    .await;
+                    let sleep_secs = match step_res {
+                        Ok(Some(n)) if n > 0 => {
+                            tracing::info!(blocks = n, "bitcoin_detect scanned blocks");
+                            1
+                        }
+                        Ok(_) => 3,
+                        Err(err) => {
+                            tracing::warn!(error = %err, "bitcoin_detect failed");
+                            10
+                        }
+                    };
+                    tokio::select! {
+                        _ = rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                    }
+                }
+            }));
+        }
+        {
+            let pool = pool.clone();
+            let cfg = cfg.clone();
+            let btc = Arc::clone(&btc);
+            let rx = shutdown_rx.clone();
+            handles.push(spawn_periodic(
+                "bitcoin_vout_spent_checker",
+                Duration::from_secs(2 * 3600),
+                rx,
+                pool.clone(),
+                move || {
+                    let pool = pool.clone();
+                    let cfg = cfg.clone();
+                    let btc = Arc::clone(&btc);
+                    async move {
+                        let n = run_bitcoin_vout_spent_checker(&pool, &cfg, btc.as_ref()).await?;
+                        tracing::info!(updated = n, "bitcoin_vout_spent_checker completed");
+                        Ok(())
+                    }
+                },
+            ));
+        }
+    }
+
+    // --- Group A-2: CoTA Aggregator block cursor (every 5s, backs off 60s when aggregator lags) ---
+    if let Some(cota_client) = HttpCotaClient::from_config(&cfg) {
+        let cota = Arc::new(cota_client);
+        let pool = pool.clone();
+        let cfg = cfg.clone();
+        let mut rx = shutdown_rx.clone();
+        handles.push(tokio::spawn(async move {
+            loop {
+                if *rx.borrow() {
+                    break;
+                }
+                let step_res = try_with_task_lock(&pool, "cota_fetch", |conn| {
+                    let pool = pool.clone();
+                    let cfg = cfg.clone();
+                    let cota = Arc::clone(&cota);
+                    async move {
+                        let r = run_cota_step(&pool, &cfg, cota.as_ref(), 20).await;
+                        (conn, r)
+                    }
+                })
+                .await;
+                let sleep_secs = match step_res {
+                    Ok(Some(CotaStepOutcome::Processed(n))) if n > 0 => {
+                        tracing::info!(blocks = n, "cota_fetch scanned blocks");
+                        1
+                    }
+                    Ok(Some(CotaStepOutcome::AggregatorLagging)) => 60,
+                    Ok(_) => 5,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "cota_fetch failed");
+                        30
+                    }
+                };
+                tokio::select! {
+                    _ = rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(sleep_secs)) => {}
+                }
+            }
+        }));
+    }
+
+    // --- Group A-3: Fiber Graph Detect (every 4h) + UpdateFiberChannel (every 1h) ---
+    if let Some(fiber_client) = HttpFiberClient::from_config(&cfg) {
+        let fiber = Arc::new(fiber_client);
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "fiber_graph_detect",
+            Duration::from_secs(4 * 3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                let fiber = Arc::clone(&fiber);
+                async move {
+                    let (nodes, chs) = run_fiber_graph_detect(&p, fiber.as_ref()).await?;
+                    tracing::info!(nodes, channels = chs, "fiber_graph_detect completed");
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "update_fiber_channels",
+            Duration::from_secs(3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    let n = run_update_fiber_channels(&p).await?;
+                    if n > 0 {
+                        tracing::info!(closed = n, "update_fiber_channels reconciled");
+                    }
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    // --- Group A-4: SSRI Contract Probe (every 30s) ---
+    if let Some(ssri_client) = HttpSsriProbeClient::from_config(&cfg) {
+        let ssri = Arc::new(ssri_client);
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "ssri_contract_probe",
+            Duration::from_secs(30),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                let ssri = Arc::clone(&ssri);
+                async move {
+                    let n = run_ssri_probe_step(&p, ssri.as_ref(), 20).await?;
+                    if n > 0 {
+                        tracing::info!(probed = n, "ssri_contract_probe completed");
+                    }
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    // --- Group B-5: Unified 24h sliding windows + contract stats (every 1h) ---
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "sliding_windows_and_contracts",
+            Duration::from_secs(3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    let u = refresh_udts_h24(&p).await?;
+                    let tc = refresh_token_collections_h24(&p).await?;
+                    let c = refresh_contracts_stats(&p).await?;
+                    tracing::info!(
+                        udts_updated = u,
+                        collections_updated = tc,
+                        contracts_updated = c,
+                        "sliding_windows_and_contracts completed"
+                    );
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    // --- Group B-6: DAO unclaimed compensation (1h) + average deposit time (6h) ---
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "dao_unclaimed_compensation",
+            Duration::from_secs(3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    let (total, addrs) = refresh_unclaimed_compensation(&p).await?;
+                    tracing::info!(
+                        total_unclaimed = %total,
+                        depositors_updated = addrs,
+                        "dao_unclaimed_compensation completed"
+                    );
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "dao_average_deposit_time",
+            Duration::from_secs(6 * 3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    let n = refresh_average_deposit_time(&p).await?;
+                    tracing::info!(depositors_updated = n, "dao_average_deposit_time completed");
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    // --- Group B-7: Daily snapshots + cross-day forked_events repair (checked every 30m; idempotent per day!) ---
+    {
+        let p = pool.clone();
+        let cfg = cfg.clone();
+        handles.push(spawn_periodic(
+            "daily_snapshots",
+            Duration::from_secs(1800),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                let cfg = cfg.clone();
+                async move {
+                    let ds = run_daily_statistics_and_fork_repair(&p, &cfg).await?;
+                    let uh = run_udt_hourly_statistics(&p).await?;
+                    let rg = run_rgbpp_assets_statistics(&p).await?;
+                    if ds > 0 || uh > 0 || rg > 0 {
+                        tracing::info!(
+                            daily_statistics = ds,
+                            udt_hourly_statistics = uh,
+                            rgbpp_assets_statistics = rg,
+                            "daily_snapshots completed"
+                        );
+                    }
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    // --- Group B-8: UDT holder allocations (10m), Bitcoin stats (30m), MatViews & StatisticInfo (1h/4h) ---
+    {
+        let p = pool.clone();
+        let cfg = cfg.clone();
+        handles.push(spawn_periodic(
+            "udt_holder_allocations",
+            Duration::from_secs(600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                let cfg = cfg.clone();
+                async move {
+                    let n = refresh_udt_holder_allocations(&p, &cfg).await?;
+                    if n > 0 {
+                        tracing::info!(updated = n, "udt_holder_allocations completed");
+                    }
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "bitcoin_statistics",
+            Duration::from_secs(1800),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    refresh_bitcoin_statistics(&p).await?;
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        let cfg = cfg.clone();
+        handles.push(spawn_periodic(
+            "hourly_views_and_stats",
+            Duration::from_secs(3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                let cfg = cfg.clone();
+                async move {
+                    refresh_average_block_time_views(&p).await?;
+                    refresh_statistic_info_hourly(&p, &cfg).await?;
+                    tracing::info!("hourly_views_and_stats completed");
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "statistic_info_4h",
+            Duration::from_secs(4 * 3600),
+            shutdown_rx.clone(),
+            pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    refresh_statistic_info_4h(&p).await?;
+                    tracing::info!("statistic_info_4h completed");
+                    Ok(())
+                }
+            },
+        ));
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+    tracing::info!("ckb-explorer-rust worker exited cleanly");
+    Ok(())
+}
+
+fn spawn_periodic<F, Fut>(
+    task_name: &'static str,
+    period: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    pool: PgPool,
+    f: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = Result<()>> + Send,
+{
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(period);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                _ = interval.tick() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                    let res = try_with_task_lock(&pool, task_name, |conn| async {
+                        let r = f().await;
+                        (conn, r)
+                    })
+                    .await;
+                    if let Err(err) = res {
+                        tracing::error!(task = task_name, error = %err, "periodic worker task failed");
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn init_tracing() {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,sqlx::query=warn"));
+    let log_format = std::env::var("LOG_FORMAT").unwrap_or_else(|_| "json".into());
+    if log_format.eq_ignore_ascii_case("text") {
+        let _ = tracing_subscriber::fmt().with_env_filter(filter).try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .json()
+            .try_init();
+    }
+}

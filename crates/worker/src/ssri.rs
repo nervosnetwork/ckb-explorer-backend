@@ -1,0 +1,435 @@
+use crate::watermarks::decode_hex_bytea;
+use anyhow::{Context, Result};
+use async_trait::async_trait;
+use bigdecimal::BigDecimal;
+use ckb_explorer_core::Config;
+use ckb_explorer_syncer::codecs::sanitize_string;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+use std::collections::HashMap;
+use std::time::Duration;
+
+const GET_METHODS_HEX: &str = "0x58f02409de9de7b1";
+const UDT_NAME_HEX: &str = "0xc78a67cec2fcc54f";
+const UDT_SYMBOL_HEX: &str = "0x35fa711c8c918aad";
+const UDT_DECIMAL_HEX: &str = "0x2f87f08056af234d";
+const UDT_ICON_HEX: &str = "0xa306f89e40893737";
+const DECIMAL_METHOD_NO_PREFIX: &str = "2f87f08056af234d";
+
+#[derive(Debug, Clone, Default)]
+pub struct SsriUdtInfo {
+    pub name: String,
+    pub symbol: String,
+    pub decimal: i32,
+    pub icon: String,
+}
+
+/// Mockable SSRI Indexer JSON-RPC client.
+#[async_trait]
+pub trait SsriProbeClient: Send + Sync {
+    async fn fetch_methods(&self, tx_hash: &str, cell_index: i32) -> Result<Vec<String>>;
+    async fn fetch_udt_fields(
+        &self,
+        tx_hash: &str,
+        cell_index: i32,
+        code_hash: &str,
+        hash_type: &str,
+        args: &str,
+    ) -> Result<SsriUdtInfo>;
+}
+
+pub struct HttpSsriProbeClient {
+    url: String,
+    client: reqwest::Client,
+}
+
+impl HttpSsriProbeClient {
+    pub fn from_config(cfg: &Config) -> Option<Self> {
+        let url = cfg.ssri_url.as_ref()?.trim();
+        if url.is_empty() {
+            return None;
+        }
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(30))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Some(Self {
+            url: url.to_string(),
+            client,
+        })
+    }
+}
+
+#[async_trait]
+impl SsriProbeClient for HttpSsriProbeClient {
+    async fn fetch_methods(&self, tx_hash: &str, cell_index: i32) -> Result<Vec<String>> {
+        let body = json!({
+            "id": 1,
+            "jsonrpc": "2.0",
+            "method": "run_script_level_code",
+            "params": [
+                tx_hash,
+                cell_index,
+                [GET_METHODS_HEX, "0x0000000000000000", "0x0000000000000000"]
+            ]
+        });
+        let resp = self.client.post(&self.url).json(&body).send().await;
+        let Ok(resp) = resp else {
+            return Ok(Vec::new());
+        };
+        let Ok(val) = resp.json::<Value>().await else {
+            return Ok(Vec::new());
+        };
+        let Some(content) = val
+            .pointer("/result/content")
+            .and_then(|v| v.as_str())
+        else {
+            return Ok(Vec::new());
+        };
+        Ok(parse_ssri_methods_content(content))
+    }
+
+    async fn fetch_udt_fields(
+        &self,
+        tx_hash: &str,
+        cell_index: i32,
+        code_hash: &str,
+        hash_type: &str,
+        args: &str,
+    ) -> Result<SsriUdtInfo> {
+        let script = json!({
+            "code_hash": code_hash,
+            "hash_type": hash_type,
+            "args": args,
+        });
+        let batch = json!([
+            {"id": 1, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_NAME_HEX], script]},
+            {"id": 2, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_SYMBOL_HEX], script]},
+            {"id": 3, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_DECIMAL_HEX], script]},
+            {"id": 4, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_ICON_HEX], script]},
+        ]);
+        let resp = self
+            .client
+            .post(&self.url)
+            .json(&batch)
+            .send()
+            .await
+            .context("SSRI batch run_script_level_script failed")?;
+        let arr: Vec<Value> = resp.json().await.unwrap_or_default();
+        let mut info = SsriUdtInfo::default();
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let content = item
+                .pointer("/result/content")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let raw_hex = content.strip_prefix("0x").unwrap_or(content);
+            match id {
+                1 => {
+                    if let Ok(b) = hex::decode(raw_hex) {
+                        info.name = sanitize_string(String::from_utf8_lossy(&b).trim());
+                    }
+                }
+                2 => {
+                    if let Ok(b) = hex::decode(raw_hex) {
+                        info.symbol = sanitize_string(String::from_utf8_lossy(&b).trim());
+                    }
+                }
+                3 => {
+                    info.decimal = i32::from_str_radix(raw_hex, 16).unwrap_or(0);
+                }
+                4 => {
+                    if let Ok(b) = hex::decode(raw_hex) {
+                        info.icon = sanitize_string(String::from_utf8_lossy(&b).trim());
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(info)
+    }
+}
+
+/// Parse SSRI `GET_METHODS` hex content: first 4 bytes LE `u32` count, followed by `count * 8`-byte method hashes.
+pub fn parse_ssri_methods_content(content: &str) -> Vec<String> {
+    let raw = content.strip_prefix("0x").unwrap_or(content);
+    if raw.len() < 8 {
+        return Vec::new();
+    }
+    let Ok(len_bytes) = hex::decode(&raw[0..8]) else {
+        return Vec::new();
+    };
+    let count = u32::from_le_bytes(len_bytes.try_into().unwrap_or([0; 4])) as usize;
+    let mut out = Vec::with_capacity(count.min(64));
+    for i in 0..count {
+        let start = 8 + i * 16;
+        if start + 16 > raw.len() {
+            break;
+        }
+        out.push(raw[start..start + 16].to_lowercase());
+    }
+    out
+}
+
+/// Poll up to `batch_limit` contracts not yet recorded in `ssri_contracts`, probe SSRI RPC,
+/// insert `ssri_contracts`, and retroactively backfill UDT/cells if `is_udt`.
+pub async fn run_ssri_probe_step<C: SsriProbeClient>(
+    pool: &PgPool,
+    client: &C,
+    batch_limit: i64,
+) -> Result<usize> {
+    let rows = sqlx::query(
+        "SELECT c.id AS contract_id, c.type_hash, c.data_hash, c.hash_type, \
+                co.tx_hash, co.cell_index \
+         FROM contracts c \
+         LEFT JOIN ssri_contracts sc ON sc.contract_id = c.id \
+         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
+         WHERE sc.id IS NULL \
+         ORDER BY c.id ASC \
+         LIMIT $1",
+    )
+    .bind(batch_limit)
+    .fetch_all(pool)
+    .await?;
+
+    if rows.is_empty() {
+        return Ok(0);
+    }
+
+    let mut probed = 0usize;
+    for r in rows {
+        let contract_id: i64 = r.try_get("contract_id")?;
+        let type_hash: Option<Vec<u8>> = r.try_get("type_hash")?;
+        let data_hash: Option<Vec<u8>> = r.try_get("data_hash")?;
+        let hash_type_col: Option<String> = r.try_get("hash_type")?;
+        let tx_hash_raw: Vec<u8> = r.try_get("tx_hash")?;
+        let cell_index: i32 = r.try_get("cell_index")?;
+        let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_raw));
+
+        // Contract#code_hash_hash_type: type_hash -> (type_hash, "type"), else (data_hash, hash_type)
+        let (code_hash_hex, hash_type) = if let Some(th) = type_hash {
+            (decode_hex_bytea(&th), "type".to_string())
+        } else if let Some(dh) = data_hash {
+            (
+                decode_hex_bytea(&dh),
+                hash_type_col.unwrap_or_else(|| "data".to_string()),
+            )
+        } else {
+            continue;
+        };
+
+        let methods = client
+            .fetch_methods(&tx_hash_hex, cell_index)
+            .await
+            .unwrap_or_default();
+        let is_udt = methods.iter().any(|m| m == DECIMAL_METHOD_NO_PREFIX);
+
+        // Rails SsriContract stores code_hash as ASCII "0x..." bytes.
+        sqlx::query(
+            "INSERT INTO ssri_contracts \
+                (contract_id, methods, is_udt, code_hash, hash_type, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, NOW(), NOW()) \
+             ON CONFLICT (contract_id) DO NOTHING",
+        )
+        .bind(contract_id)
+        .bind(&methods)
+        .bind(is_udt)
+        .bind(code_hash_hex.as_bytes())
+        .bind(&hash_type)
+        .execute(pool)
+        .await?;
+
+        if is_udt {
+            backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
+                .await?;
+        }
+        probed += 1;
+    }
+
+    Ok(probed)
+}
+
+async fn backfill_ssri_udt<C: SsriProbeClient>(
+    pool: &PgPool,
+    client: &C,
+    deploy_tx_hash: &str,
+    deploy_cell_index: i32,
+    code_hash_hex: &str,
+    hash_type: &str,
+) -> Result<()> {
+    let Ok(code_hash_raw) = hex::decode(code_hash_hex.trim_start_matches("0x")) else {
+        return Ok(());
+    };
+    let scripts = sqlx::query(
+        "SELECT id, args, script_hash FROM type_scripts WHERE code_hash = $1 AND hash_type = $2",
+    )
+    .bind(&code_hash_raw)
+    .bind(hash_type)
+    .fetch_all(pool)
+    .await?;
+
+    for s in scripts {
+        let ts_id: i64 = s.try_get("id")?;
+        let args: String = s.try_get::<Option<String>, _>("args")?.unwrap_or_else(|| "0x".into());
+        let script_hash: String = s.try_get("script_hash")?;
+
+        let udt_exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM udts WHERE type_hash = $1)")
+                .bind(&script_hash)
+                .fetch_one(pool)
+                .await?;
+        if udt_exists {
+            continue;
+        }
+
+        let first_live = sqlx::query(
+            "SELECT co.ckb_transaction_id, co.block_timestamp::bigint AS bts, a.address_hash \
+             FROM cell_outputs co \
+             JOIN addresses a ON a.id = co.address_id \
+             WHERE co.status = 0 AND co.type_script_id = $1 \
+             ORDER BY co.block_timestamp ASC LIMIT 1",
+        )
+        .bind(ts_id)
+        .fetch_optional(pool)
+        .await?;
+        let Some(first_row) = first_live else {
+            continue;
+        };
+
+        let first_tx_id: i64 = first_row.try_get("ckb_transaction_id")?;
+        let first_bts: i64 = first_row.try_get("bts")?;
+        let issuer_addr_bytes: Vec<u8> = first_row.try_get("address_hash")?;
+
+        let udt_info = client
+            .fetch_udt_fields(deploy_tx_hash, deploy_cell_index, code_hash_hex, hash_type, &args)
+            .await
+            .unwrap_or_default();
+
+        let mut db_tx = pool.begin().await?;
+
+        // Tag first tx with "ssri"
+        sqlx::query(
+            "UPDATE ckb_transactions \
+             SET tags = CASE WHEN 'ssri' = ANY(tags) THEN tags ELSE array_append(tags, 'ssri') END, \
+                 updated_at = NOW() \
+             WHERE id = $1 AND tx_status = 2",
+        )
+        .bind(first_tx_id)
+        .execute(&mut *db_tx)
+        .await?;
+
+        let udt_id: i64 = sqlx::query_scalar(
+            "INSERT INTO udts \
+                (type_hash, udt_type, published, code_hash, hash_type, args, full_name, symbol, \
+                 decimal, icon_file, block_timestamp, issuer_address, created_at, updated_at) \
+             VALUES ($1, 8, true, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()) \
+             ON CONFLICT (type_hash) DO UPDATE SET updated_at = NOW() \
+             RETURNING id",
+        )
+        .bind(&script_hash)
+        .bind(&code_hash_raw)
+        .bind(hash_type)
+        .bind(&args)
+        .bind(&udt_info.name)
+        .bind(&udt_info.symbol)
+        .bind(udt_info.decimal)
+        .bind(&udt_info.icon)
+        .bind(first_bts)
+        .bind(&issuer_addr_bytes)
+        .fetch_one(&mut *db_tx)
+        .await?;
+
+        // Retroactively reclassify live cells for this type_script as cell_type = 20 ("ssri")
+        let live_cells = sqlx::query(
+            "SELECT co.id, co.ckb_transaction_id, co.address_id::bigint AS addr_id, cd.data \
+             FROM cell_outputs co \
+             LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+             WHERE co.status = 0 AND co.type_script_id = $1",
+        )
+        .bind(ts_id)
+        .fetch_all(&mut *db_tx)
+        .await?;
+
+        let mut addr_totals: HashMap<i64, u128> = HashMap::new();
+        for c in live_cells {
+            let cid: i64 = c.try_get("id")?;
+            let tx_id: i64 = c.try_get("ckb_transaction_id")?;
+            let addr_id: i64 = c.try_get("addr_id")?;
+            let data: Option<Vec<u8>> = c.try_get("data")?;
+            let amount: u128 = data
+                .as_deref()
+                .filter(|b| b.len() >= 16)
+                .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
+                .unwrap_or(0);
+            *addr_totals.entry(addr_id).or_insert(0) += amount;
+
+            sqlx::query(
+                "UPDATE cell_outputs SET cell_type = 20, udt_amount = $2, updated_at = NOW() \
+                 WHERE id = $1 AND status = 0",
+            )
+            .bind(cid)
+            .bind(BigDecimal::from(amount))
+            .execute(&mut *db_tx)
+            .await?;
+
+            sqlx::query(
+                "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $2) \
+                 ON CONFLICT (udt_id, ckb_transaction_id) DO NOTHING",
+            )
+            .bind(udt_id)
+            .bind(tx_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+
+        for (addr_id, total_amt) in addr_totals {
+            sqlx::query(
+                "INSERT INTO udt_accounts \
+                    (address_id, udt_type, full_name, symbol, decimal, published, code_hash, \
+                     type_hash, amount, udt_id, created_at, updated_at) \
+                 VALUES ($1, 8, $2, $3, $4, true, $5, $6, $7, $8, NOW(), NOW()) \
+                 ON CONFLICT (type_hash, address_id) DO UPDATE SET \
+                    amount = EXCLUDED.amount, updated_at = NOW()",
+            )
+            .bind(addr_id)
+            .bind(&udt_info.name)
+            .bind(&udt_info.symbol)
+            .bind(udt_info.decimal)
+            .bind(&code_hash_raw)
+            .bind(&script_hash)
+            .bind(BigDecimal::from(total_amt))
+            .bind(udt_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+
+        // Refresh udt totals
+        sqlx::query(
+            "UPDATE udts u SET \
+                total_amount = COALESCE((SELECT SUM(amount) FROM udt_accounts WHERE type_hash = u.type_hash), 0), \
+                addresses_count = (SELECT COUNT(*)::bigint FROM udt_accounts WHERE type_hash = u.type_hash), \
+                ckb_transactions_count = (SELECT COUNT(*)::bigint FROM udt_transactions WHERE udt_id = u.id), \
+                updated_at = NOW() \
+             WHERE u.id = $1",
+        )
+        .bind(udt_id)
+        .execute(&mut *db_tx)
+        .await?;
+
+        db_tx.commit().await?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ssri_get_methods_response() {
+        // 2 methods: 02000000 + 2f87f08056af234d + c78a67cec2fcc54f
+        let content = "0x020000002f87f08056af234dc78a67cec2fcc54f";
+        let methods = parse_ssri_methods_content(content);
+        assert_eq!(methods, vec!["2f87f08056af234d", "c78a67cec2fcc54f"]);
+    }
+}

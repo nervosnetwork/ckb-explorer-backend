@@ -1,0 +1,135 @@
+use anyhow::{Context, Result};
+use ckb_explorer_syncer::advisory_lock::ruby_lock_keys;
+use sqlx::{pool::PoolConnection, PgPool, Postgres};
+
+pub const BEIJING_OFFSET_SECS: i64 = 8 * 3600;
+
+/// Compute Beijing (UTC+8) `beginning_of_day` Unix timestamp (seconds), matching Rails `config.time_zone = "Beijing"`.
+pub fn beijing_beginning_of_day(unix_secs: i64) -> i64 {
+    let shifted = unix_secs + BEIJING_OFFSET_SECS;
+    let day = shifted.div_euclid(86_400);
+    day * 86_400 - BEIJING_OFFSET_SECS
+}
+
+/// Ensure the lightweight additive `sync_watermarks` metadata table exists.
+/// Zero impact on legacy Rails tables; lets Group A/B workers resume durably without Redis queues.
+pub async fn ensure_watermarks_table(pool: &PgPool) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS sync_watermarks ( \
+            task_name TEXT PRIMARY KEY, \
+            last_block_number BIGINT NOT NULL DEFAULT 0, \
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW() \
+         )",
+    )
+    .execute(pool)
+    .await
+    .context("failed to ensure sync_watermarks table")?;
+    Ok(())
+}
+
+pub async fn get_watermark(pool: &PgPool, task_name: &str) -> Result<Option<i64>> {
+    let val: Option<i64> =
+        sqlx::query_scalar("SELECT last_block_number FROM sync_watermarks WHERE task_name = $1")
+            .bind(task_name)
+            .fetch_optional(pool)
+            .await?;
+    Ok(val)
+}
+
+pub async fn get_watermark_with_updated_at(
+    pool: &PgPool,
+    task_name: &str,
+) -> Result<Option<(i64, chrono::DateTime<chrono::Utc>)>> {
+    let row: Option<(i64, chrono::DateTime<chrono::Utc>)> = sqlx::query_as(
+        "SELECT last_block_number, updated_at FROM sync_watermarks WHERE task_name = $1",
+    )
+    .bind(task_name)
+    .fetch_optional(pool)
+    .await?;
+    Ok(row)
+}
+
+pub async fn set_watermark(pool: &PgPool, task_name: &str, value: i64) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sync_watermarks (task_name, last_block_number, updated_at) \
+         VALUES ($1, $2, NOW()) \
+         ON CONFLICT (task_name) DO UPDATE SET \
+            last_block_number = EXCLUDED.last_block_number, \
+            updated_at = NOW()",
+    )
+    .bind(task_name)
+    .bind(value)
+    .execute(pool)
+    .await
+    .with_context(|| format!("failed to persist watermark for {task_name}"))?;
+    Ok(())
+}
+
+/// Non-blocking (`overlap: false`) per-task PostgreSQL session advisory lock.
+/// If another replica/instance already holds the lock for `task_name`, immediately returns `Ok(None)`.
+pub async fn try_with_task_lock<F, Fut, T>(
+    pool: &PgPool,
+    task_name: &str,
+    f: F,
+) -> Result<Option<T>>
+where
+    F: FnOnce(PoolConnection<Postgres>) -> Fut,
+    Fut: std::future::Future<Output = (PoolConnection<Postgres>, Result<T>)>,
+{
+    let lock_key = format!("rust_worker:{task_name}");
+    let (k1, k2) = ruby_lock_keys(&lock_key, None);
+    let mut conn = pool
+        .acquire()
+        .await
+        .context("failed to acquire DB connection for worker task lock")?;
+
+    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1, $2)")
+        .bind(k1)
+        .bind(k2)
+        .fetch_one(&mut *conn)
+        .await
+        .context("pg_try_advisory_lock failed")?;
+
+    if !acquired {
+        tracing::debug!(task = task_name, "skipping overlapping worker execution");
+        return Ok(None);
+    }
+
+    let (mut conn, res) = f(conn).await;
+
+    let _ = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
+        .bind(k1)
+        .bind(k2)
+        .fetch_one(&mut *conn)
+        .await;
+
+    match res {
+        Ok(v) => Ok(Some(v)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Decode a `bytea` column that may hold either ASCII `"0x..."` or 32 raw binary bytes into `"0x..."`.
+pub fn decode_hex_bytea(b: &[u8]) -> String {
+    if b.starts_with(b"0x") {
+        if let Ok(s) = std::str::from_utf8(b) {
+            return s.to_string();
+        }
+    }
+    format!("0x{}", hex::encode(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_beijing_day_boundary() {
+        // 2026-12-29 00:00:00 +08:00 == 2026-12-28 16:00:00 UTC
+        let ts_midday_bjt = 1798502400; // 2026-12-29 00:00:00 UTC = 08:00:00 BJT
+        let bod = beijing_beginning_of_day(ts_midday_bjt);
+        assert_eq!(bod, ts_midday_bjt - 8 * 3600);
+        // 1 second before midnight BJT (15:59:59 UTC) belongs to previous Beijing day
+        assert_eq!(beijing_beginning_of_day(bod - 1), bod - 86_400);
+    }
+}

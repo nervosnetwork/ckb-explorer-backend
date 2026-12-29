@@ -1,6 +1,8 @@
-# PoolSyncer Migration Guide (Ruby → Rust)
+# PoolSyncer Deployment & Migration Guide (Optional)
 
-This guide explains how to retire the legacy Ruby `poolsyncer` (`lib/websocket.rb`) and cut over to the Rust `poolsyncer` (`ckb-explorer-rust poolsyncer`) on Testnet and Mainnet.
+> **Production Note**: Legacy Ruby `poolsyncer` (`lib/websocket.rb`) was already decommissioned in production (`explorer-mainnet` and `explorer-testnet`). Deploying Rust `poolsyncer` is **optional** — enable it only if you want to re-enable mempool pending/rejected transaction indexing (`/api/v2/pending_transactions`, `/api/v1/address_pending_transactions`, and `confirmation_time` tracking).
+
+This guide explains how to deploy the Rust `poolsyncer` (`ckb-explorer-rust poolsyncer`) — and, if any legacy Ruby `poolsyncer` instance is still running in a custom environment, how to replace it cleanly.
 
 ---
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "crates/api", "crates/syncer", "tests/parity"]
+members = ["crates/core", "crates/api", "crates/syncer", "crates/worker", "tests/parity"]
 
 [workspace.package]
 edition = "2021"
@@ -50,6 +50,7 @@ version.workspace = true
 ckb-explorer-core = { path = "crates/core" }
 ckb-explorer-api = { path = "crates/api" }
 ckb-explorer-syncer = { path = "crates/syncer" }
+ckb-explorer-worker = { path = "crates/worker" }
 tokio.workspace = true
 anyhow.workspace = true
 

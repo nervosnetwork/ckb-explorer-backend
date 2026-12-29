@@ -1,0 +1,445 @@
+use crate::watermarks::{decode_hex_bytea, get_watermark_with_updated_at, set_watermark};
+use anyhow::{anyhow, Context, Result};
+use ckb_explorer_core::Config;
+use redis::AsyncCommands;
+use serde_json::{json, Value};
+use sqlx::{PgPool, Row};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+const WATERMARK_HOLDER_ALLOC: &str = "udt_holder_allocation";
+const IGNORED_CKB_ALERT_MSG: &str =
+    "CKB v0.105.* have bugs. Please upgrade to the latest version.";
+
+/// Recompute `udt_holder_allocations` for dirty published UDTs (every 10m).
+/// Reads dirty UDTs from BOTH PostgreSQL (`udts.updated_at >= last_run`) and (if `REDIS_URL` is configured)
+/// legacy Redis set `udt_holder_allocation` — eliminating Redis as a required dependency!
+pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Result<usize> {
+    let mut dirty_hashes: HashSet<String> = HashSet::new();
+
+    // 1. Discover dirty UDTs from PG since last run (or all published xudt/omiga on first run)
+    let last_run = get_watermark_with_updated_at(pool, WATERMARK_HOLDER_ALLOC).await?;
+    let pg_dirty: Vec<String> = if let Some((_, since)) = last_run {
+        sqlx::query_scalar(
+            "SELECT type_hash FROM udts \
+             WHERE udt_type IN (4, 5, 6) AND published = true AND updated_at >= $1",
+        )
+        .bind(since.naive_utc())
+        .fetch_all(pool)
+        .await?
+    } else {
+        sqlx::query_scalar(
+            "SELECT type_hash FROM udts \
+             WHERE udt_type IN (4, 5, 6) AND published = true",
+        )
+        .fetch_all(pool)
+        .await?
+    };
+    dirty_hashes.extend(pg_dirty);
+
+    // 2. Optionally drain legacy Redis set `udt_holder_allocation` if REDIS_URL is configured
+    let mut redis_members: Vec<String> = Vec::new();
+    let mut redis_conn = if let Some(url) = cfg.redis_url.as_deref().filter(|s| !s.is_empty()) {
+        match redis::Client::open(url) {
+            Ok(client) => client.get_multiplexed_async_connection().await.ok(),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    if let Some(conn) = &mut redis_conn {
+        if let Ok(members) = conn.smembers::<_, Vec<String>>("udt_holder_allocation").await {
+            for m in members {
+                dirty_hashes.insert(m.clone());
+                redis_members.push(m);
+            }
+        }
+    }
+
+    let mut updated = 0usize;
+    for type_hash in &dirty_hashes {
+        let Some(udt_id) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM udts WHERE type_hash = $1 AND published = true LIMIT 1",
+        )
+        .bind(type_hash)
+        .fetch_optional(pool)
+        .await?
+        else {
+            continue;
+        };
+
+        recompute_single_udt_holder_allocation(pool, udt_id).await?;
+        updated += 1;
+
+        if let Some(conn) = &mut redis_conn {
+            if redis_members.iter().any(|m| m == type_hash) {
+                let _: Result<(), _> = conn.srem("udt_holder_allocation", type_hash).await;
+            }
+        }
+    }
+
+    set_watermark(
+        pool,
+        WATERMARK_HOLDER_ALLOC,
+        chrono::Utc::now().timestamp(),
+    )
+    .await?;
+    Ok(updated)
+}
+
+pub async fn recompute_single_udt_holder_allocation(pool: &PgPool, udt_id: i64) -> Result<()> {
+    let mut db_tx = pool.begin().await?;
+
+    // 1. BTC holder count (`contract_id IS NULL`)
+    let btc_holders: i64 = sqlx::query_scalar(
+        "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
+         FROM udt_accounts ua \
+         JOIN bitcoin_address_mappings bam ON bam.ckb_address_id = ua.address_id \
+         WHERE ua.udt_id = $1 AND ua.amount > 0",
+    )
+    .bind(udt_id)
+    .fetch_one(&mut *db_tx)
+    .await?;
+
+    let btc_row_id: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM udt_holder_allocations WHERE udt_id = $1 AND contract_id IS NULL LIMIT 1",
+    )
+    .bind(udt_id)
+    .fetch_optional(&mut *db_tx)
+    .await?;
+
+    if let Some(rid) = btc_row_id {
+        sqlx::query(
+            "UPDATE udt_holder_allocations SET btc_holder_count = $2, updated_at = NOW() WHERE id = $1",
+        )
+        .bind(rid)
+        .bind(btc_holders as i32)
+        .execute(&mut *db_tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO udt_holder_allocations \
+                (udt_id, contract_id, ckb_holder_count, btc_holder_count, created_at, updated_at) \
+             VALUES ($1, NULL, 0, $2, NOW(), NOW())",
+        )
+        .bind(udt_id)
+        .bind(btc_holders as i32)
+        .execute(&mut *db_tx)
+        .await?;
+    }
+
+    // 2. CKB per-lock-contract holder counts (excluding BTC-mapped addresses)
+    let ckb_groups = sqlx::query(
+        "SELECT ls.code_hash, COUNT(DISTINCT ls.id)::bigint AS cnt \
+         FROM udt_accounts ua \
+         JOIN addresses a ON a.id = ua.address_id \
+         JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+         WHERE ua.udt_id = $1 AND ua.amount > 0 \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM bitcoin_address_mappings bam WHERE bam.ckb_address_id = ua.address_id \
+           ) \
+         GROUP BY ls.code_hash",
+    )
+    .bind(udt_id)
+    .fetch_all(&mut *db_tx)
+    .await?;
+
+    let mut new_contract_counts: HashMap<i64, i32> = HashMap::new();
+    for r in ckb_groups {
+        let code_hash_raw: Vec<u8> = r.try_get("code_hash")?;
+        let cnt: i64 = r.try_get("cnt")?;
+        let code_hash_hex = decode_hex_bytea(&code_hash_raw);
+        let contract_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM contracts \
+             WHERE type_hash = $1 AND is_lock_script = true LIMIT 1",
+        )
+        .bind(code_hash_hex.as_bytes())
+        .fetch_optional(&mut *db_tx)
+        .await?;
+        if let Some(cid) = contract_id {
+            new_contract_counts.insert(cid, cnt as i32);
+        }
+    }
+
+    // Remove stale contract rows for this udt_id
+    let keep_ids: Vec<i64> = new_contract_counts.keys().copied().collect();
+    if keep_ids.is_empty() {
+        sqlx::query(
+            "DELETE FROM udt_holder_allocations WHERE udt_id = $1 AND contract_id IS NOT NULL",
+        )
+        .bind(udt_id)
+        .execute(&mut *db_tx)
+        .await?;
+    } else {
+        sqlx::query(
+            "DELETE FROM udt_holder_allocations \
+             WHERE udt_id = $1 AND contract_id IS NOT NULL AND NOT (contract_id = ANY($2))",
+        )
+        .bind(udt_id)
+        .bind(&keep_ids)
+        .execute(&mut *db_tx)
+        .await?;
+    }
+
+    for (cid, cnt) in new_contract_counts {
+        let existing: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM udt_holder_allocations WHERE udt_id = $1 AND contract_id = $2 LIMIT 1",
+        )
+        .bind(udt_id)
+        .bind(cid)
+        .fetch_optional(&mut *db_tx)
+        .await?;
+        if let Some(rid) = existing {
+            sqlx::query(
+                "UPDATE udt_holder_allocations SET ckb_holder_count = $2, updated_at = NOW() WHERE id = $1",
+            )
+            .bind(rid)
+            .bind(cnt)
+            .execute(&mut *db_tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO udt_holder_allocations \
+                    (udt_id, contract_id, ckb_holder_count, btc_holder_count, created_at, updated_at) \
+                 VALUES ($1, $2, $3, 0, NOW(), NOW())",
+            )
+            .bind(udt_id)
+            .bind(cid)
+            .bind(cnt)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+    }
+
+    db_tx.commit().await?;
+    Ok(())
+}
+
+/// 30-minute `bitcoin_statistics` refresh (replaces `BitcoinStatistic.refresh`).
+pub async fn refresh_bitcoin_statistics(pool: &PgPool) -> Result<()> {
+    let now_secs = chrono::Utc::now().timestamp();
+    let end_secs = (now_secs / 60) * 60;
+    let start_secs = end_secs - 1800;
+    let ts_ms = end_secs * 1000;
+
+    let addr_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM bitcoin_addresses \
+         WHERE created_at BETWEEN to_timestamp($1) AND to_timestamp($2)",
+    )
+    .bind(start_secs as f64)
+    .bind(end_secs as f64)
+    .fetch_one(pool)
+    .await?;
+
+    let tx_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*)::bigint FROM bitcoin_transactions \
+         WHERE created_at BETWEEN to_timestamp($1) AND to_timestamp($2)",
+    )
+    .bind(start_secs as f64)
+    .bind(end_secs as f64)
+    .fetch_one(pool)
+    .await?;
+
+    let existing: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM bitcoin_statistics WHERE timestamp = $1 LIMIT 1",
+    )
+    .bind(ts_ms)
+    .fetch_optional(pool)
+    .await?;
+
+    if let Some(id) = existing {
+        sqlx::query(
+            "UPDATE bitcoin_statistics SET transactions_count = $2, addresses_count = $3 WHERE id = $1",
+        )
+        .bind(id)
+        .bind(tx_cnt as i32)
+        .bind(addr_cnt as i32)
+        .execute(pool)
+        .await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO bitcoin_statistics (timestamp, transactions_count, addresses_count) \
+             VALUES ($1, $2, $3)",
+        )
+        .bind(ts_ms)
+        .bind(tx_cnt as i32)
+        .bind(addr_cnt as i32)
+        .execute(pool)
+        .await?;
+    }
+    Ok(())
+}
+
+/// Hourly refresh of materialized views `average_block_time_by_hour` & `rolling_avg_block_time`
+/// (replaces `AverageBlockTimeGenerator`).
+pub async fn refresh_average_block_time_views(pool: &PgPool) -> Result<()> {
+    for view in ["average_block_time_by_hour", "rolling_avg_block_time"] {
+        let concurrent = format!("REFRESH MATERIALIZED VIEW CONCURRENTLY {view}");
+        if sqlx::query(&concurrent).execute(pool).await.is_err() {
+            // Fallback for unpopulated materialized view on fresh databases
+            let plain = format!("REFRESH MATERIALIZED VIEW {view}");
+            sqlx::query(&plain)
+                .execute(pool)
+                .await
+                .with_context(|| format!("failed to refresh materialized view {view}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// Hourly `statistic_infos` refresh: `blockchain_info` (from CKB RPC) and `transaction_fee_rates` (last 10k txs).
+pub async fn refresh_statistic_info_hourly(pool: &PgPool, cfg: &Config) -> Result<()> {
+    let blockchain_info = fetch_filtered_blockchain_info(&cfg.ckb_node_url).await.ok();
+
+    let fee_rows = sqlx::query(
+        "SELECT id, EXTRACT(EPOCH FROM created_at)::bigint AS ts, transaction_fee, bytes, confirmation_time \
+         FROM ckb_transactions \
+         WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND confirmation_time > 0 \
+         ORDER BY id DESC LIMIT 10000",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let fee_rates: Vec<Value> = fee_rows
+        .into_iter()
+        .filter_map(|r| {
+            let id: i64 = r.try_get("id").ok()?;
+            let ts: i64 = r.try_get("ts").ok()?;
+            let fee: i64 = r.try_get("transaction_fee").ok()?;
+            let bytes: i64 = r.try_get("bytes").ok()?;
+            let conf: i64 = r.try_get("confirmation_time").ok()?;
+            Some(json!({
+                "id": id,
+                "timestamp": ts,
+                "fee_rate": (fee as f64) / (bytes as f64),
+                "confirmation_time": conf,
+            }))
+        })
+        .collect();
+    let fee_rates_val = Value::Array(fee_rates);
+
+    let sid = ensure_statistic_info_row(pool).await?;
+    sqlx::query(
+        "UPDATE statistic_infos SET \
+            blockchain_info = COALESCE($2, blockchain_info), \
+            transaction_fee_rates = $3, \
+            updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(sid)
+    .bind(blockchain_info.as_deref())
+    .bind(&fee_rates_val)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// 4-hour `statistic_infos` refresh: `address_balance_ranking` (top 50) & `last_n_days_transaction_fee_rates` (20 days).
+pub async fn refresh_statistic_info_4h(pool: &PgPool) -> Result<()> {
+    let rank_rows = sqlx::query(
+        "SELECT address_hash, balance::text AS bal \
+         FROM addresses \
+         WHERE visible = true AND balance > 0 \
+         ORDER BY balance DESC LIMIT 50",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let ranking: Vec<Value> = rank_rows
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, r)| {
+            let addr_bytes: Vec<u8> = r.try_get("address_hash").ok()?;
+            let addr = String::from_utf8(addr_bytes).ok()?;
+            let bal: String = r.try_get("bal").ok()?;
+            Some(json!({
+                "address": addr,
+                "balance": bal,
+                "ranking": (idx + 1).to_string(),
+            }))
+        })
+        .collect();
+    let ranking_val = Value::Array(ranking);
+
+    let cutoff_ms = chrono::Utc::now().timestamp_millis() - 20 * 86_400 * 1000;
+    let daily_fee_rows = sqlx::query(
+        "SELECT (block_timestamp / 86400000)::integer AS day_idx, \
+                (SUM(transaction_fee / bytes) / COUNT(*))::text AS fee_rate \
+         FROM ckb_transactions \
+         WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND block_timestamp >= $1 \
+         GROUP BY 1 ORDER BY 1 ASC",
+    )
+    .bind(cutoff_ms)
+    .fetch_all(pool)
+    .await?;
+
+    let last_n_days: Vec<Value> = daily_fee_rows
+        .into_iter()
+        .filter_map(|r| {
+            let day_idx: i32 = r.try_get("day_idx").ok()?;
+            let fee_rate: String = r.try_get("fee_rate").ok()?;
+            let dt = chrono::DateTime::from_timestamp((day_idx as i64) * 86_400, 0)?;
+            Some(json!({
+                "date": dt.format("%Y-%m-%d").to_string(),
+                "fee_rate": fee_rate,
+            }))
+        })
+        .collect();
+    let last_n_val = Value::Array(last_n_days);
+
+    let sid = ensure_statistic_info_row(pool).await?;
+    sqlx::query(
+        "UPDATE statistic_infos SET \
+            address_balance_ranking = $2, \
+            last_n_days_transaction_fee_rates = $3, \
+            updated_at = NOW() \
+         WHERE id = $1",
+    )
+    .bind(sid)
+    .bind(&ranking_val)
+    .bind(&last_n_val)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+async fn ensure_statistic_info_row(pool: &PgPool) -> Result<i64> {
+    if let Some(id) =
+        sqlx::query_scalar::<_, i64>("SELECT id FROM statistic_infos ORDER BY id ASC LIMIT 1")
+            .fetch_optional(pool)
+            .await?
+    {
+        return Ok(id);
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO statistic_infos (created_at, updated_at) VALUES (NOW(), NOW()) RETURNING id",
+    )
+    .fetch_one(pool)
+    .await?;
+    Ok(id)
+}
+
+async fn fetch_filtered_blockchain_info(ckb_node_url: &str) -> Result<String> {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new());
+    let resp = client
+        .post(ckb_node_url)
+        .json(&json!({"id": 1, "jsonrpc": "2.0", "method": "get_blockchain_info", "params": []}))
+        .send()
+        .await?;
+    let val: Value = resp.json().await?;
+    let mut result = val
+        .get("result")
+        .cloned()
+        .ok_or_else(|| anyhow!("missing result in get_blockchain_info"))?;
+    if let Some(alerts) = result.get_mut("alerts").and_then(|v| v.as_array_mut()) {
+        alerts.retain(|a| {
+            a.get("message").and_then(|m| m.as_str()) != Some(IGNORED_CKB_ALERT_MSG)
+        });
+    }
+    Ok(serde_json::to_string(&result)?)
+}

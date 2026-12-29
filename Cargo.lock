@@ -400,6 +400,7 @@ dependencies = [
  "ckb-explorer-api",
  "ckb-explorer-core",
  "ckb-explorer-syncer",
+ "ckb-explorer-worker",
  "tokio",
 ]
 
@@ -425,6 +426,30 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
+name = "ckb-explorer-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "bigdecimal",
+ "chrono",
+ "ckb-explorer-core",
+ "ckb-explorer-syncer",
+ "ckb-jsonrpc-types",
+ "ckb-types",
+ "crc32fast",
+ "hex",
+ "redis",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]
