@@ -1213,8 +1213,8 @@ async fn pg_github_issues_regressions() {
         .iter()
         .filter_map(|x| x["name"].as_str().map(String::from))
         .collect();
-    assert!(names.contains(&"DepOnly".to_string()), "names={names:?}");
-    assert!(names.contains(&"RfcOnly".to_string()), "names={names:?}");
+    assert!(names.iter().any(|name| name == "DepOnly"), "names={names:?}");
+    assert!(names.iter().any(|name| name == "RfcOnly"), "names={names:?}");
 
     // #20: omiga_inscriptions excludes closed pre_udt_hash inscription without varchar=bytea SQL error
     let th_old = format!("0x{:064x}", 910010u64);
