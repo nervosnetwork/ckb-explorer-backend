@@ -1,8 +1,27 @@
-//! The read API and daily job use the same lock selection and cell accounting.
+//! Shared quantum adoption metrics and cache keys.
 use anyhow::{bail, Context, Result};
-use bigdecimal::BigDecimal;
+use bigdecimal::{BigDecimal, RoundingMode, Zero};
 use chrono::{FixedOffset, NaiveDate, Utc};
 use sqlx::PgConnection;
+
+pub fn current_cache_key(network: &str) -> String {
+    format!("quantum_stats/current/v3/{network}")
+}
+
+// Match BigDecimal#round(12).to_s("F"), including the decimal point for zero.
+pub fn ratio(capacity: &BigDecimal, supply: &BigDecimal) -> String {
+    if supply <= &BigDecimal::zero() {
+        return "0.0".into();
+    }
+    let mut value = (capacity / supply)
+        .with_scale_round(12, RoundingMode::HalfUp)
+        .normalized()
+        .to_plain_string();
+    if !value.contains('.') {
+        value.push_str(".0");
+    }
+    value
+}
 
 pub fn zone() -> FixedOffset {
     FixedOffset::east_opt(8 * 3600).unwrap()
@@ -81,4 +100,23 @@ pub async fn totals(
         query = query.bind(BigDecimal::from(cutoff));
     }
     Ok(query.fetch_one(conn).await?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ratio;
+
+    #[test]
+    fn ratio_is_a_plain_fraction_rounded_half_up() {
+        for (amount, supply, expected) in [
+            (2, 3_i64, "0.666666666667"),
+            (1, 2_000_000_000_000, "0.000000000001"),
+            (1, 3_000_000_000_000, "0.0"),
+            (1, 1, "1.0"),
+            (1, 0, "0.0"),
+            (1, -1, "0.0"),
+        ] {
+            assert_eq!(ratio(&amount.into(), &supply.into()), expected);
+        }
+    }
 }

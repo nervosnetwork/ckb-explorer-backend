@@ -28,12 +28,14 @@ DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
 # listens on $PORT (default 3000)
 ```
 
-Set `REDIS_URL` to a reachable Redis instance for the API. The quantum backfill only needs PostgreSQL.
+Set the same `REDIS_URL` for the API and worker. The quantum backfill only needs PostgreSQL.
 
 ## Quantum adoption
 
 Both networks expose current adoption at `/api/v2/quantum_stats`, daily snapshots at
 `/api/v2/quantum_stats/history` and address details at `/api/v2/quantum_stats/address/{address}`.
+The worker refreshes current adoption on startup and every 10 minutes. The API
+reads the cached result and returns 503 until it is available.
 See the [database setup and worker schedule](docs/deployment.md#quantum-adoption)
 before enabling historical queries. Each indexed network uses its own database.
 

@@ -178,7 +178,14 @@ It skips dates without a daily circulating supply or a fully indexed day. Each u
 database transaction and the date is unique. A cell spent exactly at midnight
 counts towards the previous day. A cell created at midnight counts from the new day.
 
-The existing worker checks quantum history every 30 minutes in `daily_snapshots`,
+Configure the worker and API with the same Redis database (`REDIS_URL`) and
+`CKB_NET_MODE`. Start the worker first. Its `quantum_current` task runs at startup
+and every 10 minutes, even without API traffic. It reads the indexed tip, supply
+and live cells in one PostgreSQL snapshot and publishes the JSON response to
+`ckb_explorer_rust:quantum_stats/current/v3/<network>`. Without `REDIS_URL` the
+worker skips this task and logs a warning.
+
+The worker checks quantum history every 30 minutes in `daily_snapshots`,
 after daily supply generation and fork repair. Run one worker per network.
 No separate timer is needed. The first run fills gaps from the earliest snapshot
 or the last 30 days, whichever covers more time. Later runs also recompute dates
@@ -189,8 +196,9 @@ force a rebuild even when the source supply has not changed.
 Verify the three GET endpoints under `/api/v2/quantum_stats` on each network.
 
 - The current response includes the indexed block number and a timestamp.
-  It uses a ten-minute Redis cache per network. A database with no blocks
-  returns 503 and the result is never cached.
+  The API only reads Redis. A failed refresh or an empty block table leaves
+  the last successful value in place until its 30-minute TTL expires. If the
+  key is missing or Redis cannot be read, the endpoint returns HTTP 503.
 - `/history?range=30d` returns ascending daily snapshots, cached for five
   minutes. The server cache key changes when backfills update the rows.
 - `/address/{address}` checks that network's address and reads live cells

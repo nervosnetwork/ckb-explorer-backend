@@ -413,7 +413,6 @@ async fn all_routes_against_seeded_pg() {
         "/api/v2/blocks/ckb_node_versions".into(),
         "/api/v2/blocks/by_epoch?epoch=0".into(),
         "/api/v2/statistics/transaction_fees".into(),
-        "/api/v2/quantum_stats".into(),
         "/api/v2/quantum_stats/history?range=30d".into(),
         "/api/v2/quantum_stats/address/ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc".into(),
         "/api/v2/statistics/contract_resource_distributed".into(),
@@ -440,6 +439,10 @@ async fn all_routes_against_seeded_pg() {
         let (s, body) = status_and_text(&app, v2("GET", uri, None, None)).await;
         check(uri, s, StatusCode::OK, &body);
     }
+    // This router has a NoopCache, even though PostgreSQL has a valid tip.
+    let uri = "/api/v2/quantum_stats";
+    let (s, body) = status_and_text(&app, v2("GET", uri, None, None)).await;
+    check(uri, s, StatusCode::SERVICE_UNAVAILABLE, &body);
     // V2 external POSTs (mocked)
     {
         let (s, body) = status_and_text(

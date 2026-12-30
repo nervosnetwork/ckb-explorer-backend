@@ -4,7 +4,11 @@ use axum::{
     Router,
 };
 use ckb_explorer_api::{build_router, state::AppState};
+use ckb_explorer_core::cache::CacheStore;
+use ckb_explorer_worker::quantum::refresh_current;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 // Vectors generated with the CKB Ruby SDK for the same 32-byte arguments.
@@ -115,8 +119,30 @@ async fn fixture() -> sqlx::PgPool {
     pool
 }
 
+#[derive(Default)]
+struct TestCache(Mutex<HashMap<String, String>>);
+
+#[async_trait::async_trait]
+impl CacheStore for TestCache {
+    async fn get(&self, key: &str) -> Option<String> {
+        self.0.lock().unwrap().get(key).cloned()
+    }
+
+    async fn set(&self, key: &str, value: &str, ttl_secs: u64) {
+        if key.starts_with("quantum_stats/current/") {
+            assert_eq!(ttl_secs, 30 * 60);
+        }
+        self.0.lock().unwrap().insert(key.into(), value.into());
+    }
+}
+
 fn router(pool: &sqlx::PgPool, network: &str) -> Router {
-    let mut state = AppState::for_tests(Some(pool.clone()));
+    cached_router(Some(pool.clone()), network, &Arc::new(TestCache::default()))
+}
+
+fn cached_router(pool: Option<sqlx::PgPool>, network: &str, cache: &Arc<TestCache>) -> Router {
+    let mut state = AppState::for_tests(pool);
+    state.cache = cache.clone();
     state.cfg.net_mode = network.into();
     build_router(state)
 }
@@ -128,9 +154,17 @@ const SEED: &str = include_str!("fixtures/quantum.sql");
 async fn indexed_totals_and_address_balances_match_rails() {
     use bech32::{ToBase32, Variant};
     let pool = fixture().await;
-    let main = router(&pool, "mainnet");
-    get(&main, "", StatusCode::SERVICE_UNAVAILABLE).await;
+    let cache = Arc::new(TestCache::default());
+    let main = cached_router(Some(pool.clone()), "mainnet", &cache);
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
     sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
+    // A populated database cannot satisfy a cold cache. Only the worker can fill it.
+    get(&main, "", StatusCode::SERVICE_UNAVAILABLE).await;
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
     let mut current = get(&main, "", StatusCode::OK).await;
     let time = current
         .as_object_mut()
@@ -187,10 +221,22 @@ async fn indexed_totals_and_address_balances_match_rails() {
     .execute(&pool)
     .await
     .unwrap();
+    assert_eq!(
+        get(&main, "", StatusCode::OK).await["sphincs_live_cells_count"],
+        3
+    );
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
     let with_zero = get(&main, "", StatusCode::OK).await;
     assert_eq!(with_zero["sphincs_addresses_count"], 1);
     assert_eq!(with_zero["sphincs_live_cells_count"], 4);
-    let test = router(&pool, "testnet");
+    let test = cached_router(Some(pool.clone()), "testnet", &cache);
+    get(&test, "", StatusCode::SERVICE_UNAVAILABLE).await;
+    refresh_current(&pool, "testnet", cache.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(get(&main, "", StatusCode::OK).await, with_zero);
     let stats = get(&test, "", StatusCode::OK).await;
     assert_eq!(stats["sphincs_capacity"], "9000000000");
     assert_eq!(stats["sphincs_live_cells_count"], 1);
@@ -208,10 +254,40 @@ async fn indexed_totals_and_address_balances_match_rails() {
 
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL with the Explorer schema"]
+async fn failed_refresh_preserves_the_last_snapshot_without_an_api_database() {
+    let pool = fixture().await;
+    sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
+    let cache = Arc::new(TestCache::default());
+    let app = cached_router(None, "mainnet", &cache);
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
+    let last = get(&app, "", StatusCode::OK).await;
+    sqlx::query("UPDATE blocks SET dao='invalid'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .is_err());
+    assert_eq!(get(&app, "", StatusCode::OK).await, last);
+    sqlx::query("DELETE FROM blocks")
+        .execute(&pool)
+        .await
+        .unwrap();
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
+    assert_eq!(get(&app, "", StatusCode::OK).await, last);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL with the Explorer schema"]
 async fn initial_sync_uses_tip_time_for_unreleased_supply() {
     let pool = fixture().await;
     sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
-    let app = router(&pool, "mainnet");
+    let cache = Arc::new(TestCache::default());
+    let app = cached_router(None, "mainnet", &cache);
     // MarketData#call with the same DAO header and bounty, no indexed vesting addresses.
     for (ms, expected) in [
         (1_575_158_400_000_i64, "3717935999999999999"),
@@ -227,6 +303,9 @@ async fn initial_sync_uses_tip_time_for_unreleased_supply() {
             .execute(&pool)
             .await
             .unwrap();
+        refresh_current(&pool, "mainnet", cache.as_ref())
+            .await
+            .unwrap();
         assert_eq!(
             get(&app, "", StatusCode::OK).await["circulating_supply"],
             expected,
@@ -236,12 +315,18 @@ async fn initial_sync_uses_tip_time_for_unreleased_supply() {
     sqlx::raw_sql("INSERT INTO addresses (lock_hash) VALUES ('0x298df4a8b44ee9746571fe5a23305412680b2da22b8545c9b29ceef50278d7cd');
         UPDATE blocks SET epoch=6844, length=1800, start_number=number-899;")
         .execute(&pool).await.unwrap();
+    refresh_current(&pool, "mainnet", cache.as_ref())
+        .await
+        .unwrap();
     assert_eq!(
         get(&app, "", StatusCode::OK).await["circulating_supply"],
         "4714400000000000000"
     );
     sqlx::query("UPDATE blocks SET number=number+1")
         .execute(&pool)
+        .await
+        .unwrap();
+    refresh_current(&pool, "mainnet", cache.as_ref())
         .await
         .unwrap();
     assert_eq!(

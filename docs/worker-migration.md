@@ -20,7 +20,7 @@ The Rust `worker` runs inside the **same Docker image** (`ghcr.io/nervosnetwork/
     5. **24h Sliding Windows & Contract Stats**: `sliding_windows_h24` (every 1h: `udts.h24_ckb_transactions_count`, `token_collections.h24_ckb_transactions_count`) + `contracts_stats` (every 6h: `contracts.{h24_ckb_transactions_count, addresses_count, referring_cells_count, total_referring_cells_capacity, ckb_transactions_count}`).
     6. **DAO Time-Accruing Metrics**: `dao_contracts.unclaimed_compensation` & `addresses.unclaimed_compensation` (every 1h), `addresses.average_deposit_time` (every 6h).
     7. **Daily Snapshots & Cross-Day Fork Repair** (checked every 30m, idempotent per Beijing UTC+8 day): `daily_statistics` (all 34 active columns + pending `forked_events` repair), [`quantum_statistics`](deployment.md#quantum-adoption), `udt_hourly_statistics`, `rgbpp_assets_statistics`.
-    8. **Materialized Views & Remaining Caches**: `udt_holder_allocations` (every 10m; PG-driven + optional Redis drain), `bitcoin_statistics` (every 30m), `average_block_time_by_hour` & `rolling_avg_block_time` materialized views (every 1h), `statistic_infos` (`blockchain_info` & `transaction_fee_rates` every 1h; `address_balance_ranking` & `last_n_days_transaction_fee_rates` every 4h).
+    8. **Materialized Views & Remaining Caches**: [`quantum_current`](deployment.md#quantum-adoption) (on startup and every 10m), `udt_holder_allocations` (every 10m; PG-driven + optional Redis drain), `bitcoin_statistics` (every 30m), `average_block_time_by_hour` & `rolling_avg_block_time` materialized views (every 1h), `statistic_infos` (`blockchain_info` & `transaction_fee_rates` every 1h; `address_balance_ranking` & `last_n_days_transaction_fee_rates` every 4h).
 
 ---
 
@@ -39,7 +39,7 @@ The Rust `worker` runs inside the **same Docker image** (`ghcr.io/nervosnetwork/
 | `COTA_AGGREGATOR_URL` | Optional | Enables CoTA block cursor loop |
 | `FIBER_NODE_URL` | Optional | Enables both Fiber Graph tasks (`fiber_graph_detect` + `update_fiber_channels`); omit to disable Fiber graph collection completely while keeping on-chain Fiber tx tags |
 | `SSRI_URL` | Optional | Enables SSRI contract probe & backfill |
-| `REDIS_URL` | Optional | Only used to drain legacy `udt_holder_allocation` Redis set during transition; safe to omit once Ruby is retired |
+| `REDIS_URL` | Required for current quantum statistics | Use the same Redis database as the API. Also used to drain the legacy `udt_holder_allocation` set. |
 | `DB_MAX_CONNECTIONS` | Optional | Work pool size (clamped to min `16`), plus a dedicated `16`-connection advisory-lock pool (up to `32` total PG connections by default) |
 
 ---

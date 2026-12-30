@@ -21,11 +21,11 @@ fn format_ratio(bd: BigDecimal) -> String {
         .to_plain_string()
 }
 
-const INITIAL_SUPPLY_SHANNONS: i128 = 3_360_000_000_000_000_000; // 33.6B CKB * 10^8
-const BURN_QUOTA_SHANNONS: i128 = 840_000_000_000_000_000; // 8.4B CKB * 10^8
+pub(super) const INITIAL_SUPPLY_SHANNONS: i128 = 3_360_000_000_000_000_000; // 33.6B CKB * 10^8
+pub(super) const BURN_QUOTA_SHANNONS: i128 = 840_000_000_000_000_000; // 8.4B CKB * 10^8
 const MAINNET_GENESIS_TS_MS: i64 = 1_573_852_190_812;
 const TESTNET_GENESIS_TS_MS: i64 = 1_589_276_230_000;
-const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
+pub(super) const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
 
 // UTC release timestamps (ms) matching Ruby `MarketData` vesting lock tranches.
 const TS_2020_05_01_MS: i64 = 1_588_291_200_000;
