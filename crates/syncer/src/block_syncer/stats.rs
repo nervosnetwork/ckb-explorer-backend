@@ -31,21 +31,29 @@ pub async fn maybe_upsert_epoch_statistic(
     }
 
     let summary = sqlx::query(
-        "SELECT \
-            (SELECT difficulty FROM blocks WHERE epoch = $1 ORDER BY number ASC LIMIT 1) AS difficulty, \
-            (SELECT timestamp FROM blocks WHERE epoch = $1 ORDER BY number ASC LIMIT 1) AS first_ts, \
-            (SELECT timestamp FROM blocks WHERE epoch = $1 ORDER BY number DESC LIMIT 1) AS last_ts, \
+        "WITH epoch_blocks AS MATERIALIZED ( \
+            SELECT number, timestamp, difficulty, uncles_count, block_size, cycles \
+            FROM blocks WHERE epoch = $1 \
+         ) \
+         SELECT \
+            MIN(number)::bigint AS min_number, \
+            MAX(number)::bigint AS max_number, \
+            (SELECT difficulty FROM epoch_blocks ORDER BY number ASC LIMIT 1) AS difficulty, \
+            (SELECT timestamp FROM epoch_blocks ORDER BY number ASC LIMIT 1) AS first_ts, \
+            (SELECT timestamp FROM epoch_blocks ORDER BY number DESC LIMIT 1) AS last_ts, \
             COALESCE(SUM(uncles_count), 0)::bigint AS total_uncles, \
-            (SELECT number FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_number, \
-            (SELECT block_size FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_size, \
-            (SELECT cycles FROM blocks WHERE epoch = $1 AND cycles IS NOT NULL ORDER BY cycles DESC, number ASC LIMIT 1) AS max_block_cycles \
-         FROM blocks WHERE epoch = $1",
+            (SELECT number FROM epoch_blocks WHERE block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_number, \
+            (SELECT block_size FROM epoch_blocks WHERE block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_size, \
+            (SELECT cycles FROM epoch_blocks WHERE cycles IS NOT NULL ORDER BY cycles DESC, number ASC LIMIT 1) AS max_block_cycles \
+         FROM epoch_blocks",
     )
     .bind(epoch_number)
     .fetch_one(&mut **db_tx)
     .await
     .context("failed to aggregate epoch_statistics from blocks")?;
 
+    let min_number: i64 = summary.try_get("min_number")?;
+    let max_number: i64 = summary.try_get("max_number")?;
     let difficulty: Option<BigDecimal> = summary.try_get("difficulty")?;
     let first_ts: i64 = summary.try_get("first_ts")?;
     let last_ts: i64 = summary.try_get("last_ts")?;
@@ -73,19 +81,48 @@ pub async fn maybe_upsert_epoch_statistic(
         "0".to_string()
     };
 
-    let tx_row = sqlx::query(
-        "SELECT \
-            (SELECT t.tx_hash FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC, t.id ASC LIMIT 1) AS largest_tx_hash, \
-            (SELECT t.bytes FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC, t.id ASC LIMIT 1) AS largest_tx_bytes, \
-            (SELECT t.cycles FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.cycles IS NOT NULL ORDER BY t.cycles DESC, t.id ASC LIMIT 1) AS max_tx_cycles",
-    )
-    .bind(epoch_number)
-    .fetch_one(&mut **db_tx)
-    .await
-    .context("failed to aggregate epoch_statistics from ckb_transactions")?;
+    // Materialize this single epoch's committed txs ONCE via `ckb_transactions_committed_block_number_idx`
+    // (range scan when contiguous, matching all real CKB epochs; fallback to block_id = ANY for sparse tests)
+    // instead of joining blocks inside 3 separate scalar subqueries (which scanned 500s+ on testnet).
+    let tx_row = if max_number.saturating_sub(min_number) + 1 == block_count {
+        sqlx::query(
+            "WITH epoch_txs AS MATERIALIZED ( \
+                SELECT id, tx_hash, bytes, cycles \
+                FROM ckb_transactions \
+                WHERE tx_status = 2 AND block_number BETWEEN $1 AND $2 \
+             ) \
+             SELECT \
+                (SELECT tx_hash FROM epoch_txs WHERE bytes IS NOT NULL ORDER BY bytes DESC, id ASC LIMIT 1) AS largest_tx_hash, \
+                (SELECT bytes FROM epoch_txs WHERE bytes IS NOT NULL ORDER BY bytes DESC, id ASC LIMIT 1) AS largest_tx_bytes, \
+                (SELECT cycles FROM epoch_txs WHERE cycles IS NOT NULL ORDER BY cycles DESC, id ASC LIMIT 1) AS max_tx_cycles",
+        )
+        .bind(min_number)
+        .bind(max_number)
+        .fetch_one(&mut **db_tx)
+        .await
+        .context("failed to aggregate epoch_statistics from ckb_transactions")?
+    } else {
+        let epoch_block_ids: Vec<i64> =
+            sqlx::query_scalar("SELECT id FROM blocks WHERE epoch = $1")
+                .bind(epoch_number)
+                .fetch_all(&mut **db_tx)
+                .await?;
+        sqlx::query(
+            "WITH epoch_txs AS MATERIALIZED ( \
+                SELECT id, tx_hash, bytes, cycles \
+                FROM ckb_transactions \
+                WHERE tx_status = 2 AND block_id = ANY($1) \
+             ) \
+             SELECT \
+                (SELECT tx_hash FROM epoch_txs WHERE bytes IS NOT NULL ORDER BY bytes DESC, id ASC LIMIT 1) AS largest_tx_hash, \
+                (SELECT bytes FROM epoch_txs WHERE bytes IS NOT NULL ORDER BY bytes DESC, id ASC LIMIT 1) AS largest_tx_bytes, \
+                (SELECT cycles FROM epoch_txs WHERE cycles IS NOT NULL ORDER BY cycles DESC, id ASC LIMIT 1) AS max_tx_cycles",
+        )
+        .bind(&epoch_block_ids)
+        .fetch_one(&mut **db_tx)
+        .await
+        .context("failed to aggregate epoch_statistics from ckb_transactions")?
+    };
 
     let largest_tx_hash_raw: Option<Vec<u8>> = tx_row.try_get("largest_tx_hash")?;
     let largest_tx_hash_ascii: Option<Vec<u8>> =
@@ -156,11 +193,21 @@ pub async fn refresh_light_statistic_infos(conn: &mut PgConnection, cfg: &Config
         return Ok(());
     };
 
-    // 1. transactions_last_24hrs
+    // 1. transactions_last_24hrs: anchor by `index_blocks_on_timestamp` DESC (1 lookup) then scan
+    //    the hot sequential tail on `index_blocks_on_number` (with 100-block jitter margin).
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
-    let tx_24h: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(ckb_transactions_count), 0)::bigint FROM blocks WHERE timestamp > $1",
+    let boundary_num: Option<i64> = sqlx::query_scalar(
+        "SELECT number FROM blocks WHERE timestamp <= $1 ORDER BY timestamp DESC LIMIT 1",
     )
+    .bind(cutoff_ms)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let lower_bound_num = boundary_num.map(|n| n.saturating_sub(100)).unwrap_or(0);
+    let tx_24h: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(ckb_transactions_count), 0)::bigint \
+         FROM blocks WHERE number >= $1 AND timestamp > $2",
+    )
+    .bind(lower_bound_num)
     .bind(cutoff_ms)
     .fetch_one(&mut *conn)
     .await?;

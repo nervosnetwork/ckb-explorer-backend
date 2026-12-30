@@ -335,13 +335,24 @@ pub async fn revert_tip_block(
 
     revert_contracts(&mut db_tx, &tip_tx_ids, &created_cells, &consumed_cells).await?;
     if !created_cell_ids.is_empty() {
-        sqlx::query(
-            "DELETE FROM cell_deps_out_points \
-             WHERE contract_cell_id = ANY($1) OR deployed_cell_output_id = ANY($1)",
-        )
-        .bind(&created_cell_ids)
-        .execute(&mut *db_tx)
-        .await?;
+        // Split into two index-backed DELETEs on `index_cell_deps_out_points_on_contract_cell_id_deployed_cell_id`
+        // (avoiding `OR deployed_cell_output_id = ANY($1)` which full-scanned `cell_deps_out_points` on reorgs).
+        // Any row referencing a cell created in this reverted block could only have been inserted via this
+        // block's `reverted_dep_contract_cell_ids`.
+        sqlx::query("DELETE FROM cell_deps_out_points WHERE contract_cell_id = ANY($1)")
+            .bind(&created_cell_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        if !reverted_dep_contract_cell_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM cell_deps_out_points \
+                 WHERE contract_cell_id = ANY($1) AND deployed_cell_output_id = ANY($2)",
+            )
+            .bind(&reverted_dep_contract_cell_ids)
+            .bind(&created_cell_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        }
         sqlx::query(
             "DELETE FROM ssri_contracts \
              WHERE contract_id IN ( \

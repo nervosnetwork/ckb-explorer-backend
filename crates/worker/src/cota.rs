@@ -167,21 +167,41 @@ pub async fn run_cota_step<C: CotaRpcClient>(
 
         // Quick DB check: query CoTA Aggregator if this block contains cota_registry (9) or cota_regular (10)
         // cells in EITHER outputs OR inputs.
-        let has_cota: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                SELECT 1 FROM cell_outputs co \
-                JOIN ckb_transactions ct ON ct.id = co.ckb_transaction_id \
-                WHERE ct.block_number = $1 AND ct.tx_status = 2 \
-                  AND co.status IN (0, 1) AND co.cell_type IN (9, 10) \
-             ) OR EXISTS( \
-                SELECT 1 FROM cell_inputs ci \
-                JOIN ckb_transactions ct ON ct.id = ci.ckb_transaction_id \
-                WHERE ct.block_number = $1 AND ct.tx_status = 2 AND ci.cell_type IN (9, 10) \
-             )",
+        // Fetch this block's tx_ids FIRST via `ckb_transactions_committed_block_number_idx` so PG can
+        // never reverse-plan an EXISTS join into a full `cell_inputs`/`cell_outputs` table scan.
+        let tx_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT id FROM ckb_transactions WHERE block_number = $1 AND tx_status = 2",
         )
         .bind(block_num)
-        .fetch_one(pool)
+        .fetch_all(pool)
         .await?;
+
+        let has_cota: bool = if tx_ids.is_empty() {
+            false
+        } else {
+            let has_out: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM cell_outputs \
+                    WHERE status IN (0, 1) AND ckb_transaction_id = ANY($1) AND cell_type IN (9, 10) \
+                 )",
+            )
+            .bind(&tx_ids)
+            .fetch_one(pool)
+            .await?;
+            if has_out {
+                true
+            } else {
+                sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM cell_inputs \
+                        WHERE ckb_transaction_id = ANY($1) AND cell_type IN (9, 10) \
+                     )",
+                )
+                .bind(&tx_ids)
+                .fetch_one(pool)
+                .await?
+            }
+        };
 
         if !has_cota {
             let mut db_tx = pool.begin().await?;

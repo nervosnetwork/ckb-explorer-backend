@@ -62,7 +62,12 @@ pub async fn apply_contracts(
     .context("failed to load cell_dependencies for contract analysis")?;
 
     let mut analyzed_dep_ids: Vec<(i64, bool)> = Vec::with_capacity(deps.len());
-    let mut newly_initialized_contract_ids: HashSet<i64> = HashSet::new();
+    // Track contracts needing full counter initialization (brand-new) vs referring-cell-only
+    // reinitialization (pre-existing contract whose lock/type role flipped; its `ckb_transactions_count`
+    // is already maintained and only needs this block's `+delta`, avoiding a 30s+ historical scan
+    // of `cell_dependencies` inside `"CkbSyncer"`).
+    let mut newly_created_contract_ids: HashSet<i64> = HashSet::new();
+    let mut role_flipped_contract_ids: HashSet<i64> = HashSet::new();
 
     for dep in &deps {
         let dep_id: i64 = dep.try_get("id")?;
@@ -85,12 +90,20 @@ pub async fn apply_contracts(
                     contract_cell_id,
                 )
                 .await?;
-                if let Some((cid, needs_reinit)) =
+                if let Some((cid, reinit)) =
                     discover_contract_if_referenced(db_tx, &cell, locks, types).await?
                 {
                     is_used = true;
-                    if needs_reinit {
-                        newly_initialized_contract_ids.insert(cid);
+                    match reinit {
+                        ContractReinitKind::New => {
+                            newly_created_contract_ids.insert(cid);
+                        }
+                        ContractReinitKind::RoleFlip => {
+                            if !newly_created_contract_ids.contains(&cid) {
+                                role_flipped_contract_ids.insert(cid);
+                            }
+                        }
+                        ContractReinitKind::None => {}
                     }
                 }
             }
@@ -126,12 +139,20 @@ pub async fn apply_contracts(
                         )
                         .await?;
                         if let Some(cell) = load_dep_cell_meta(db_tx, deployed_id).await? {
-                            if let Some((cid, needs_reinit)) =
+                            if let Some((cid, reinit)) =
                                 discover_contract_if_referenced(db_tx, &cell, locks, types).await?
                             {
                                 is_used = true;
-                                if needs_reinit {
-                                    newly_initialized_contract_ids.insert(cid);
+                                match reinit {
+                                    ContractReinitKind::New => {
+                                        newly_created_contract_ids.insert(cid);
+                                    }
+                                    ContractReinitKind::RoleFlip => {
+                                        if !newly_created_contract_ids.contains(&cid) {
+                                            role_flipped_contract_ids.insert(cid);
+                                        }
+                                    }
+                                    ContractReinitKind::None => {}
                                 }
                             }
                         }
@@ -152,18 +173,28 @@ pub async fn apply_contracts(
         .await?;
     }
 
-    // Initialize newly discovered or role-flipped contracts directly from exact current DB state
-    // (which already reflects this block's cell_outputs and cell_dependencies) so pre-existing
-    // cells never drive counters negative!
-    if !newly_initialized_contract_ids.is_empty() {
-        recompute_contract_counters_from_db(db_tx, &newly_initialized_contract_ids).await?;
+    // Initialize newly created contracts from DB (including ckb_transactions_count) and role-flipped
+    // pre-existing contracts (referring cells only; their ckb_transactions_count gets `+delta` below).
+    if !newly_created_contract_ids.is_empty() {
+        recompute_contract_counters_from_db(db_tx, &newly_created_contract_ids, true).await?;
+    }
+    if !role_flipped_contract_ids.is_empty() {
+        recompute_contract_counters_from_db(db_tx, &role_flipped_contract_ids, false).await?;
     }
 
-    // Apply symmetric `+delta` only to already-existing contracts whose role did not flip.
+    // Apply symmetric `+delta` to already-existing contracts (skipping brand-new ones completely,
+    // and zeroing only the referring-cell deltas for role-flipped ones whose referring counts were
+    // just set from current DB state).
     let mut deltas =
         compute_contract_counter_deltas(db_tx, tx_ids, created_cells, consumed_cells).await?;
-    for cid in &newly_initialized_contract_ids {
+    for cid in &newly_created_contract_ids {
         deltas.remove(cid);
+    }
+    for cid in &role_flipped_contract_ids {
+        if let Some(d) = deltas.get_mut(cid) {
+            d.referring_cells_count = 0;
+            d.total_referring_cells_capacity = 0;
+        }
     }
     apply_contract_counter_deltas(db_tx, &deltas, Direction::Forward).await?;
     Ok(())
@@ -580,7 +611,7 @@ pub async fn reconcile_reverted_preexisting_contracts(
     }
 
     if !flipped_ids.is_empty() {
-        recompute_contract_counters_from_db(db_tx, &flipped_ids).await?;
+        recompute_contract_counters_from_db(db_tx, &flipped_ids, false).await?;
     }
     Ok(())
 }
@@ -588,6 +619,7 @@ pub async fn reconcile_reverted_preexisting_contracts(
 async fn recompute_contract_counters_from_db(
     db_tx: &mut Transaction<'_, Postgres>,
     contract_ids: &HashSet<i64>,
+    recompute_tx_count: bool,
 ) -> Result<()> {
     let mut ids: Vec<i64> = contract_ids.iter().copied().collect();
     ids.sort_unstable();
@@ -650,34 +682,58 @@ async fn recompute_contract_counters_from_db(
             (0, BigDecimal::from(0u8))
         };
 
-        let tx_cnt: i64 = if let Some(did) = deployed_id {
-            sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT cd.ckb_transaction_id)::bigint \
-                 FROM cell_dependencies cd \
-                 JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
-                 WHERE cdop.deployed_cell_output_id = $1 AND cd.block_number IS NOT NULL",
-            )
-            .bind(did)
-            .fetch_one(&mut **db_tx)
-            .await?
-        } else {
-            0
-        };
+        if recompute_tx_count {
+            let tx_cnt: i64 = if let Some(did) = deployed_id {
+                let dep_cell_ids: Vec<i64> = sqlx::query_scalar(
+                    "SELECT contract_cell_id FROM cell_deps_out_points WHERE deployed_cell_output_id = $1",
+                )
+                .bind(did)
+                .fetch_all(&mut **db_tx)
+                .await?;
+                if dep_cell_ids.is_empty() {
+                    0
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT COUNT(DISTINCT ckb_transaction_id)::bigint \
+                         FROM cell_dependencies \
+                         WHERE contract_cell_id = ANY($1) AND block_number IS NOT NULL",
+                    )
+                    .bind(&dep_cell_ids)
+                    .fetch_one(&mut **db_tx)
+                    .await?
+                }
+            } else {
+                0
+            };
 
-        sqlx::query(
-            "UPDATE contracts SET \
-                referring_cells_count = $2, \
-                total_referring_cells_capacity = $3, \
-                ckb_transactions_count = $4, \
-                updated_at = NOW() \
-             WHERE id = $1",
-        )
-        .bind(cid)
-        .bind(BigDecimal::from(ref_cells))
-        .bind(&ref_cap)
-        .bind(BigDecimal::from(tx_cnt))
-        .execute(&mut **db_tx)
-        .await?;
+            sqlx::query(
+                "UPDATE contracts SET \
+                    referring_cells_count = $2, \
+                    total_referring_cells_capacity = $3, \
+                    ckb_transactions_count = $4, \
+                    updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(cid)
+            .bind(BigDecimal::from(ref_cells))
+            .bind(&ref_cap)
+            .bind(BigDecimal::from(tx_cnt))
+            .execute(&mut **db_tx)
+            .await?;
+        } else {
+            sqlx::query(
+                "UPDATE contracts SET \
+                    referring_cells_count = $2, \
+                    total_referring_cells_capacity = $3, \
+                    updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(cid)
+            .bind(BigDecimal::from(ref_cells))
+            .bind(&ref_cap)
+            .execute(&mut **db_tx)
+            .await?;
+        }
     }
     Ok(())
 }
@@ -705,12 +761,19 @@ async fn upsert_cell_deps_out_point(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ContractReinitKind {
+    None,
+    New,
+    RoleFlip,
+}
+
 async fn discover_contract_if_referenced(
     db_tx: &mut Transaction<'_, Postgres>,
     cell: &DepCellMeta,
     lock_scripts: Option<&HashMap<String, String>>,
     type_scripts: Option<&HashMap<String, String>>,
-) -> Result<Option<(i64, bool)>> {
+) -> Result<Option<(i64, ContractReinitKind)>> {
     let lock_by_data = cell
         .data_hash_hex
         .as_deref()
@@ -782,12 +845,16 @@ async fn discover_contract_if_referenced(
     .await
     .context("failed to upsert contract")?;
 
-    let needs_reinit = match prev_state {
-        None => true,
+    let reinit = match prev_state {
+        None => ContractReinitKind::New,
         Some((_, old_lock, old_type)) => {
-            (!old_lock && is_lock_script) || (!old_type && is_type_script && !old_lock)
+            if (!old_lock && is_lock_script) || (!old_type && is_type_script && !old_lock) {
+                ContractReinitKind::RoleFlip
+            } else {
+                ContractReinitKind::None
+            }
         }
     };
 
-    Ok(Some((cid, needs_reinit)))
+    Ok(Some((cid, reinit)))
 }

@@ -17,8 +17,47 @@ const WATERMARK_SSRI_PROBE: &str = "ssri_contract_probe";
 /// so failing contracts can never monopolize the `LIMIT batch_limit` probe window and starve newer contracts.
 static FAILED_PROBE_COOLDOWN: OnceLock<Mutex<HashMap<i64, (u32, Instant)>>> = OnceLock::new();
 
+/// Process-local exponential backoff cooldown for `type_scripts.script_hash` values whose
+/// `fetch_udt_fields` RPC returned an error (e.g. contract bug `code: 1004`), preventing
+/// every-30s repeated RPC failures and WARN log spam while still retrying automatically up to 1h.
+static FAILED_UDT_BACKFILL_COOLDOWN: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> =
+    OnceLock::new();
+
 fn cooldown_map() -> &'static Mutex<HashMap<i64, (u32, Instant)>> {
     FAILED_PROBE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn udt_backfill_cooldown_map() -> &'static Mutex<HashMap<String, (u32, Instant)>> {
+    FAILED_UDT_BACKFILL_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn is_udt_backfill_cooled_down(script_hash: &str) -> bool {
+    let now = Instant::now();
+    let mut map = udt_backfill_cooldown_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, until)| *until > now);
+    map.contains_key(script_hash)
+}
+
+fn record_udt_backfill_failure(script_hash: &str) -> u64 {
+    let mut map = udt_backfill_cooldown_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let attempts = map.get(script_hash).map(|(n, _)| *n + 1).unwrap_or(1);
+    let backoff_secs = (60u64 << attempts.saturating_sub(1).min(6)).min(3600);
+    map.insert(
+        script_hash.to_string(),
+        (attempts, Instant::now() + Duration::from_secs(backoff_secs)),
+    );
+    backoff_secs
+}
+
+fn clear_udt_backfill_failure(script_hash: &str) {
+    let mut map = udt_backfill_cooldown_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(script_hash);
 }
 
 fn active_cooldown_ids() -> Vec<i64> {
@@ -387,18 +426,22 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     }
 
     // Backfill ALL `is_udt = true` SSRI contracts (both newly probed and previously probed)
-    // for any `type_scripts` not yet recorded in `udts`. Runs even if individual probes failed.
+    // for any `type_scripts` not yet recorded in `udts`. Deduplicate by `(code_hash, hash_type)`
+    // (preferring newest `sc.id DESC`) so multiple deployments of the same code_hash don't double-probe.
     let known_udt_contracts = sqlx::query(
         "SELECT sc.code_hash, sc.hash_type, COALESCE(sc.methods, '{}') AS methods, \
                 co.tx_hash, co.cell_index \
          FROM ssri_contracts sc \
          JOIN contracts c ON c.id = sc.contract_id \
          JOIN cell_outputs co ON co.id = c.deployed_cell_output_id AND co.status IN (0, 1) \
-         WHERE sc.is_udt = true AND sc.code_hash IS NOT NULL AND sc.hash_type IS NOT NULL",
+         WHERE sc.is_udt = true AND sc.code_hash IS NOT NULL AND sc.hash_type IS NOT NULL \
+         ORDER BY sc.id DESC",
     )
     .fetch_all(pool)
     .await?;
 
+    let mut seen_code_hashes: std::collections::HashSet<(String, String)> =
+        std::collections::HashSet::new();
     for r in known_udt_contracts {
         let ch_bytes: Vec<u8> = r.try_get("code_hash")?;
         let hash_type: String = r.try_get("hash_type")?;
@@ -406,6 +449,9 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
         let tx_hash_raw: Vec<u8> = r.try_get("tx_hash")?;
         let cell_index: i32 = r.try_get("cell_index")?;
         let code_hash_hex = decode_hex_bytea(&ch_bytes);
+        if !seen_code_hashes.insert((code_hash_hex.clone(), hash_type.clone())) {
+            continue;
+        }
         let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_raw));
         if let Err(err) = backfill_ssri_udt(
             pool,
@@ -421,7 +467,7 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
             tracing::warn!(
                 code_hash = %code_hash_hex,
                 hash_type = %hash_type,
-                error = %err,
+                error = %format!("{err:#}"),
                 "SSRI backfill failed for contract; continuing with remaining contracts"
             );
         }
@@ -473,6 +519,10 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         let args: String = s.try_get::<Option<String>, _>("args")?.unwrap_or_else(|| "0x".into());
         let script_hash: String = s.try_get("script_hash")?;
 
+        if is_udt_backfill_cooled_down(&script_hash) {
+            continue;
+        }
+
         let first_live = sqlx::query(
             "SELECT co.ckb_transaction_id, COALESCE(co.block_timestamp, 0)::bigint AS bts, a.address_hash \
              FROM cell_outputs co \
@@ -502,12 +552,17 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
             )
             .await
         {
-            Ok(info) => info,
+            Ok(info) => {
+                clear_udt_backfill_failure(&script_hash);
+                info
+            }
             Err(err) => {
+                let backoff_secs = record_udt_backfill_failure(&script_hash);
                 tracing::warn!(
                     script_hash = %script_hash,
-                    error = %err,
-                    "SSRI fetch_udt_fields failed; skipping script so other scripts are not starved"
+                    backoff_secs,
+                    error = %format!("{err:#}"),
+                    "SSRI fetch_udt_fields failed; backing off script so other scripts are not starved"
                 );
                 continue;
             }

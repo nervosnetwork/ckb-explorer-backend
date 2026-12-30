@@ -26,7 +26,7 @@ Key compatibility guarantees and architectural improvements:
   9. `Charts::EpochStatistic` (computed immediately upon epoch completion + startup backfill)
   10. `StatisticInfo` light chain metrics (`transactions_last_24hrs`, `transactions_count_per_minute`, `average_block_time`, `hash_rate` refreshed every 10 blocks / 30s)
 
-> **Note during M2 → M3 transition**: Keep legacy Ruby `worker` / `scheduler` running only for the remaining Group A/B external/periodic tasks (Bitcoin/RGB++, CoTA, Fiber graph, SSRI probe, DailyStatistic, DAO unclaimed compensation) until Milestone 3 (`ckb-explorer-rust worker`) ships.
+> **Note**: Pair `ckb-explorer-rust blocksyncer` with `ckb-explorer-rust worker` (see [worker-migration.md](worker-migration.md)) to retire the remaining legacy Ruby `worker` and `scheduler` deployments (Bitcoin/RGB++, CoTA, Fiber graph, SSRI probe, DailyStatistic, DAO unclaimed compensation).
 
 ---
 

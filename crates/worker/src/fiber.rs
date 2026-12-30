@@ -52,7 +52,7 @@ impl FiberRpcClient for HttpFiberClient {
             .json(&body)
             .send()
             .await
-            .with_context(|| format!("Fiber RPC {method} failed"))?;
+            .with_context(|| format!("Fiber RPC {method} to {} failed", self.url))?;
         if !resp.status().is_success() {
             return Err(anyhow!(
                 "Fiber RPC {method} returned HTTP {}",

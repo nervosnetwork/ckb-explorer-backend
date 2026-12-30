@@ -6,7 +6,8 @@ use ckb_explorer_core::Config;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::{HashMap, HashSet};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 const WATERMARK_BITCOIN_DETECT: &str = "bitcoin_transaction_detect";
 const WATERMARK_VOUT_SPENT_CURSOR: &str = "bitcoin_vout_spent_cursor";
@@ -27,6 +28,7 @@ pub struct HttpBitcoinClient {
     signet_url: Option<String>,
     signet_auth: Option<(String, String)>,
     unisat_endpoints: Vec<(String, String)>,
+    unisat_host_cooldowns: Mutex<HashMap<String, Instant>>,
 }
 
 impl HttpBitcoinClient {
@@ -88,6 +90,7 @@ impl HttpBitcoinClient {
             signet_url,
             signet_auth,
             unisat_endpoints,
+            unisat_host_cooldowns: Mutex::new(HashMap::new()),
         })
     }
 
@@ -209,8 +212,24 @@ impl BitcoinClient for HttpBitcoinClient {
     }
 
     async fn get_tx_outs_spent_status(&self, txid: &str) -> Result<Option<Vec<Value>>> {
+        if self.unisat_endpoints.is_empty() {
+            return Ok(None);
+        }
         let sleep_ms = if self.is_mainnet { 400 } else { 200 };
+        let mut attempted_any = false;
         for (host, token) in &self.unisat_endpoints {
+            {
+                let now = Instant::now();
+                let mut map = self
+                    .unisat_host_cooldowns
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                map.retain(|_, until| *until > now);
+                if map.contains_key(host) {
+                    continue;
+                }
+            }
+            attempted_any = true;
             let mut all_outs = Vec::new();
             let mut cursor = 0usize;
             loop {
@@ -231,13 +250,42 @@ impl BitcoinClient for HttpBitcoinClient {
                         break;
                     }
                 };
-                if !resp.status().is_success() {
-                    tracing::warn!(
-                        host = %host,
-                        txid = %txid,
-                        status = %resp.status(),
-                        "Unisat returned non-2xx HTTP status"
-                    );
+                let status = resp.status();
+                if !status.is_success() {
+                    if status == reqwest::StatusCode::UNAUTHORIZED
+                        || status == reqwest::StatusCode::FORBIDDEN
+                    {
+                        let mut map = self
+                            .unisat_host_cooldowns
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.insert(host.clone(), Instant::now() + Duration::from_secs(3600));
+                        tracing::warn!(
+                            host = %host,
+                            txid = %txid,
+                            status = %status,
+                            "Unisat returned auth/forbidden HTTP status; cooling down host for 1h"
+                        );
+                    } else if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                        let mut map = self
+                            .unisat_host_cooldowns
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        map.insert(host.clone(), Instant::now() + Duration::from_secs(600));
+                        tracing::warn!(
+                            host = %host,
+                            txid = %txid,
+                            status = %status,
+                            "Unisat rate-limited (429); cooling down host for 10m"
+                        );
+                    } else {
+                        tracing::warn!(
+                            host = %host,
+                            txid = %txid,
+                            status = %status,
+                            "Unisat returned non-2xx HTTP status"
+                        );
+                    }
                     break;
                 }
                 let val = match resp.json::<Value>().await {
@@ -247,14 +295,27 @@ impl BitcoinClient for HttpBitcoinClient {
                         break;
                     }
                 };
-                if val.get("code").and_then(|v| v.as_i64()) != Some(0) {
-                    tracing::warn!(
-                        host = %host,
-                        txid = %txid,
-                        code = ?val.get("code"),
-                        msg = ?val.get("msg"),
-                        "Unisat returned non-zero code"
-                    );
+                let code = val.get("code").and_then(|v| v.as_i64());
+                if code != Some(0) {
+                    if code == Some(-1) && !self.is_mainnet {
+                        // On Testnet/Signet multi-endpoint fallback, `-1 ("get txo failed")` is expected
+                        // when querying a Testnet3 txid on Signet (or vice versa); avoid WARN log spam.
+                        tracing::debug!(
+                            host = %host,
+                            txid = %txid,
+                            code = ?code,
+                            msg = ?val.get("msg"),
+                            "Unisat txo not found on fallback network"
+                        );
+                    } else {
+                        tracing::warn!(
+                            host = %host,
+                            txid = %txid,
+                            code = ?code,
+                            msg = ?val.get("msg"),
+                            "Unisat returned non-zero code"
+                        );
+                    }
                     break;
                 }
                 let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
@@ -274,6 +335,11 @@ impl BitcoinClient for HttpBitcoinClient {
                 }
                 cursor += 1000;
             }
+        }
+        if !attempted_any {
+            return Err(anyhow!(
+                "all configured Unisat endpoints are currently in auth/rate-limit cooldown"
+            ));
         }
         Ok(None)
     }

@@ -398,13 +398,22 @@ pub async fn refresh_statistic_info_4h(pool: &PgPool) -> Result<()> {
     let ranking_val = Value::Array(ranking);
 
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 20 * 86_400 * 1000;
+    let boundary_num: Option<i64> = sqlx::query_scalar(
+        "SELECT number FROM blocks WHERE timestamp <= $1 ORDER BY timestamp DESC LIMIT 1",
+    )
+    .bind(cutoff_ms)
+    .fetch_optional(pool)
+    .await?;
+    let lower_block_num = boundary_num.map(|n| n.saturating_sub(100)).unwrap_or(0);
     let daily_fee_rows = sqlx::query(
         "SELECT (block_timestamp / 86400000)::integer AS day_idx, \
                 (SUM(transaction_fee / bytes) / COUNT(*))::text AS fee_rate \
          FROM ckb_transactions \
-         WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND block_timestamp >= $1 \
+         WHERE tx_status = 2 AND block_number >= $1 AND block_timestamp >= $2 \
+           AND bytes > 0 AND transaction_fee > 0 \
          GROUP BY 1 ORDER BY 1 ASC",
     )
+    .bind(lower_block_num)
     .bind(cutoff_ms)
     .fetch_all(pool)
     .await?;

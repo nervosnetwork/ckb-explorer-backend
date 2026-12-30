@@ -136,7 +136,7 @@ pub async fn run_worker() -> Result<()> {
                         }
                         Ok(_) => 3,
                         Err(err) => {
-                            tracing::warn!(error = %err, "bitcoin_detect failed");
+                            tracing::warn!(error = %format!("{err:#}"), "bitcoin_detect failed");
                             10
                         }
                     };
@@ -199,7 +199,7 @@ pub async fn run_worker() -> Result<()> {
                     Ok(Some(CotaStepOutcome::AggregatorLagging)) => 60,
                     Ok(_) => 5,
                     Err(err) => {
-                        tracing::warn!(error = %err, "cota_fetch failed");
+                        tracing::warn!(error = %format!("{err:#}"), "cota_fetch failed");
                         30
                     }
                 };
@@ -531,7 +531,7 @@ where
                     }
                     let res = try_with_task_lock(&lock_pool, task_name, &f).await;
                     if let Err(err) = res {
-                        tracing::error!(task = task_name, error = %err, "periodic worker task failed");
+                        tracing::error!(task = task_name, error = %format!("{err:#}"), "periodic worker task failed");
                     }
                 }
             }
