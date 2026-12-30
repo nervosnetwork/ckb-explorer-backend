@@ -37,7 +37,7 @@ The Rust `worker` runs inside the **same Docker image** (`ghcr.io/nervosnetwork/
 | `UNISAT_TESTNET_HOST` / `UNISAT_TESTNET_TOKEN` / `UNISAT_SIGNET_HOST` / `UNISAT_SIGNET_TOKEN` | Optional | Enables Testnet4 (`https://open-api-testnet4.unisat.io`) / Signet `BitcoinVoutSpentChecker` |
 | `BITCOIN_VOUT_SPENT_MIN_ID` | Optional | Default `0`. Floor for `BitcoinVoutSpentChecker` (`bitcoin_vouts.id > min_id`, including cursor wrap-around) so testnet can permanently skip retired Bitcoin Testnet3 vouts while preserving historical DB rows |
 | `COTA_AGGREGATOR_URL` | Optional | Enables CoTA block cursor loop |
-| `FIBER_NODE_URL` | Optional | Enables Fiber Graph sync |
+| `FIBER_NODE_URL` | Optional | Enables both Fiber Graph tasks (`fiber_graph_detect` + `update_fiber_channels`); omit to disable Fiber graph collection completely while keeping on-chain Fiber tx tags |
 | `SSRI_URL` | Optional | Enables SSRI contract probe & backfill |
 | `REDIS_URL` | Optional | Only used to drain legacy `udt_holder_allocation` Redis set during transition; safe to omit once Ruby is retired |
 | `DB_MAX_CONNECTIONS` | Optional | Work pool size (clamped to min `16`), plus a dedicated `16`-connection advisory-lock pool (up to `32` total PG connections by default) |

@@ -1,4 +1,4 @@
-use crate::watermarks::beijing_beginning_of_day;
+use crate::watermarks::{beijing_beginning_of_day, retry_on_deadlock};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
@@ -156,14 +156,21 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
     let mut active_outpoints: Vec<String> = Vec::with_capacity(channels.len());
 
     // 1. Upsert fiber_graph_nodes & fiber_udt_cfg_infos (reviving deleted_at = NULL).
+    //    Fiber v0.11+ renamed `node_id` -> `pubkey` (and `node_name` -> `alias`); support both.
     for node in &nodes {
-        let Some(node_id) = node.get("node_id").and_then(|v| v.as_str()) else {
+        let Some(node_id) = node
+            .get("node_id")
+            .or_else(|| node.get("pubkey"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
             continue;
         };
         active_node_ids.push(node_id.to_string());
 
         let node_name = node
             .get("node_name")
+            .or_else(|| node.get("alias"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let addresses: Vec<String> = node
@@ -339,13 +346,13 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
     }
 
     // 3. Soft-delete missing nodes (+ cascade fiber_udt_cfg_infos) and missing channels (paranoia semantics).
+    //    Safety guard: NEVER wipe all existing rows when the parsed active list is empty (protects against
+    //    RPC field renames, transient empty node snapshots, or misconfigured endpoints).
     if active_node_ids.is_empty() {
-        sqlx::query("UPDATE fiber_graph_nodes SET deleted_at = NOW() WHERE deleted_at IS NULL")
-            .execute(&mut *db_tx)
-            .await?;
-        sqlx::query("UPDATE fiber_udt_cfg_infos SET deleted_at = NOW() WHERE deleted_at IS NULL")
-            .execute(&mut *db_tx)
-            .await?;
+        tracing::warn!(
+            raw_nodes = nodes.len(),
+            "skipping fiber_graph_nodes soft-delete because active_node_ids is empty"
+        );
     } else {
         let deleted_node_ids: Vec<i64> = sqlx::query_scalar(
             "UPDATE fiber_graph_nodes SET deleted_at = NOW() \
@@ -367,9 +374,10 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
     }
 
     if active_outpoints.is_empty() {
-        sqlx::query("UPDATE fiber_graph_channels SET deleted_at = NOW() WHERE deleted_at IS NULL")
-            .execute(&mut *db_tx)
-            .await?;
+        tracing::warn!(
+            raw_channels = channels.len(),
+            "skipping fiber_graph_channels soft-delete because active_outpoints is empty"
+        );
     } else {
         sqlx::query(
             "UPDATE fiber_graph_channels SET deleted_at = NOW() \
@@ -387,57 +395,68 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
     Ok((active_node_ids.len(), active_outpoints.len()))
 }
 
-/// `UpdateFiberChannelWorker` replacement (every 1h):
+/// `UpdateFiberChannelWorker` replacement (every 1h, enabled only when `FIBER_NODE_URL` is set):
 /// Single SQL reconciliation marking `closed_transaction_id` on open channels (including soft-deleted)
-/// whose funding `cell_output` has been consumed, and upserting `fiber_account_books`.
+/// whose funding `cell_output` has been consumed, locking rows in deterministic `id ASC` order with
+/// deadlock retry.
 pub async fn run_update_fiber_channels(pool: &PgPool) -> Result<usize> {
-    let mut db_tx = pool.begin().await?;
-    let closed_rows = sqlx::query(
-        "UPDATE fiber_graph_channels fgc \
-         SET closed_transaction_id = co.consumed_by_id::bigint, updated_at = NOW() \
-         FROM cell_outputs co \
-         WHERE co.status = 1 \
-           AND fgc.cell_output_id = co.id \
-           AND fgc.closed_transaction_id IS NULL \
-           AND co.consumed_by_id IS NOT NULL \
-         RETURNING fgc.id AS channel_id, co.consumed_by_id::bigint AS tx_id, co.address_id::bigint AS addr_id",
-    )
-    .fetch_all(&mut *db_tx)
-    .await
-    .context("failed to reconcile closed fiber_graph_channels")?;
-
-    let count = closed_rows.len();
-    for r in closed_rows {
-        let ch_id: i64 = r.try_get("channel_id")?;
-        let tx_id: i64 = r.try_get("tx_id")?;
-        let addr_id: i64 = r.try_get("addr_id")?;
-        let inserted = sqlx::query(
-            "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
-             SELECT $1, $2, ab.address_id \
-             FROM account_books ab \
-             WHERE ab.ckb_transaction_id = $2 \
-             ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+    retry_on_deadlock(|| async {
+        let mut db_tx = pool.begin().await?;
+        let closed_rows = sqlx::query(
+            "WITH to_close AS ( \
+                SELECT fgc.id AS channel_id, \
+                       co.consumed_by_id::bigint AS tx_id, \
+                       co.address_id::bigint AS addr_id \
+                FROM fiber_graph_channels fgc \
+                JOIN cell_outputs co ON co.id = fgc.cell_output_id AND co.status = 1 \
+                WHERE fgc.closed_transaction_id IS NULL \
+                  AND co.consumed_by_id IS NOT NULL \
+                ORDER BY fgc.id ASC \
+             ) \
+             UPDATE fiber_graph_channels fgc \
+             SET closed_transaction_id = tc.tx_id, updated_at = NOW() \
+             FROM to_close tc \
+             WHERE fgc.id = tc.channel_id \
+             RETURNING fgc.id AS channel_id, tc.tx_id, tc.addr_id",
         )
-        .bind(ch_id)
-        .bind(tx_id)
-        .execute(&mut *db_tx)
-        .await?;
-        if inserted.rows_affected() == 0 {
-            sqlx::query(
+        .fetch_all(&mut *db_tx)
+        .await
+        .context("failed to reconcile closed fiber_graph_channels")?;
+
+        let count = closed_rows.len();
+        for r in closed_rows {
+            let ch_id: i64 = r.try_get("channel_id")?;
+            let tx_id: i64 = r.try_get("tx_id")?;
+            let addr_id: i64 = r.try_get("addr_id")?;
+            let inserted = sqlx::query(
                 "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
-                 VALUES ($1, $2, $3) \
+                 SELECT $1, $2, ab.address_id \
+                 FROM account_books ab \
+                 WHERE ab.ckb_transaction_id = $2 \
                  ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
             )
             .bind(ch_id)
             .bind(tx_id)
-            .bind(addr_id)
             .execute(&mut *db_tx)
             .await?;
+            if inserted.rows_affected() == 0 {
+                sqlx::query(
+                    "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+                )
+                .bind(ch_id)
+                .bind(tx_id)
+                .bind(addr_id)
+                .execute(&mut *db_tx)
+                .await?;
+            }
         }
-    }
 
-    db_tx.commit().await?;
-    Ok(count)
+        db_tx.commit().await?;
+        Ok(count)
+    })
+    .await
 }
 
 async fn find_udt_by_script(

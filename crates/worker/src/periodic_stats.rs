@@ -25,10 +25,26 @@ pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Resu
             .await?;
     let mut dirty_hashes: HashSet<String> = HashSet::new();
 
-    // 1. Discover dirty UDTs from PG since last run (including UDTs whose holders received new BTC address mappings)
+    // 1. Discover dirty UDTs from PG since last run (including UDTs whose holders received new BTC address mappings).
+    //    On first startup against an existing populated DB (e.g. cutover from Ruby where thousands of UDTs
+    //    already have `udt_holder_allocations` rows), look back 20 minutes instead of full-scanning all
+    //    historical UDTs so startup never triggers a multi-minute RDS read storm.
     let last_run = get_watermark_with_updated_at(pool, WATERMARK_HOLDER_ALLOC).await?;
-    let pg_dirty: Vec<String> = if let Some((last_ts, _)) = last_run {
-        let since_ts = last_ts.saturating_sub(60);
+    let effective_since_ts: Option<i64> = match last_run {
+        Some((last_ts, _)) => Some(last_ts.saturating_sub(60)),
+        None => {
+            let has_existing: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM udt_holder_allocations)")
+                    .fetch_one(pool)
+                    .await?;
+            if has_existing {
+                Some(run_started_pg_ts.saturating_sub(1200))
+            } else {
+                None
+            }
+        }
+    };
+    let pg_dirty: Vec<String> = if let Some(since_ts) = effective_since_ts {
         let since = chrono::DateTime::from_timestamp(since_ts, 0)
             .unwrap_or_else(chrono::Utc::now)
             .naive_utc();
@@ -103,17 +119,55 @@ pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Resu
 pub async fn recompute_single_udt_holder_allocation(pool: &PgPool, udt_id: i64) -> Result<()> {
     let mut db_tx = pool.begin().await?;
 
-    // 1. BTC holder count (`contract_id IS NULL`)
-    let btc_holders: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
-         FROM udt_accounts ua \
-         JOIN bitcoin_address_mappings bam ON bam.ckb_address_id = ua.address_id \
-         WHERE ua.udt_id = $1 AND ua.amount > 0",
+    // Compute BOTH BTC holder count and CKB per-lock-script holder counts in ONE query so
+    // `udt_accounts` and `bitcoin_address_mappings` (which lacks a leading `ckb_address_id` index)
+    // are each scanned at most once per UDT instead of twice.
+    let alloc_rows = sqlx::query(
+        "WITH holders AS MATERIALIZED ( \
+            SELECT DISTINCT address_id \
+            FROM udt_accounts \
+            WHERE udt_id = $1 AND amount > 0 \
+         ), \
+         btc_mapped AS MATERIALIZED ( \
+            SELECT bam.ckb_address_id, bam.bitcoin_address_id \
+            FROM bitcoin_address_mappings bam \
+            JOIN holders h ON h.address_id = bam.ckb_address_id \
+         ), \
+         btc_ckb_addrs AS MATERIALIZED ( \
+            SELECT DISTINCT ckb_address_id FROM btc_mapped \
+         ) \
+         SELECT NULL::bytea AS code_hash, \
+                COUNT(DISTINCT bitcoin_address_id)::bigint AS cnt, \
+                true AS is_btc \
+         FROM btc_mapped \
+         UNION ALL \
+         SELECT ls.code_hash, \
+                COUNT(DISTINCT ls.id)::bigint AS cnt, \
+                false AS is_btc \
+         FROM holders h \
+         LEFT JOIN btc_ckb_addrs bm ON bm.ckb_address_id = h.address_id \
+         JOIN addresses a ON a.id = h.address_id \
+         JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+         WHERE bm.ckb_address_id IS NULL \
+         GROUP BY ls.code_hash",
     )
     .bind(udt_id)
-    .fetch_one(&mut *db_tx)
+    .fetch_all(&mut *db_tx)
     .await?;
 
+    let mut btc_holders: i64 = 0;
+    let mut ckb_groups: Vec<(Vec<u8>, i64)> = Vec::new();
+    for r in alloc_rows {
+        let is_btc: bool = r.try_get("is_btc")?;
+        let cnt: i64 = r.try_get("cnt")?;
+        if is_btc {
+            btc_holders = cnt;
+        } else if let Some(ch) = r.try_get::<Option<Vec<u8>>, _>("code_hash")? {
+            ckb_groups.push((ch, cnt));
+        }
+    }
+
+    // 1. BTC holder count (`contract_id IS NULL`)
     let btc_row_id: Option<i64> = sqlx::query_scalar(
         "SELECT id FROM udt_holder_allocations WHERE udt_id = $1 AND contract_id IS NULL LIMIT 1",
     )
@@ -142,25 +196,8 @@ pub async fn recompute_single_udt_holder_allocation(pool: &PgPool, udt_id: i64) 
     }
 
     // 2. CKB per-lock-contract holder counts (excluding BTC-mapped addresses)
-    let ckb_groups = sqlx::query(
-        "SELECT ls.code_hash, COUNT(DISTINCT ls.id)::bigint AS cnt \
-         FROM udt_accounts ua \
-         JOIN addresses a ON a.id = ua.address_id \
-         JOIN lock_scripts ls ON ls.id = a.lock_script_id \
-         WHERE ua.udt_id = $1 AND ua.amount > 0 \
-           AND NOT EXISTS ( \
-               SELECT 1 FROM bitcoin_address_mappings bam WHERE bam.ckb_address_id = ua.address_id \
-           ) \
-         GROUP BY ls.code_hash",
-    )
-    .bind(udt_id)
-    .fetch_all(&mut *db_tx)
-    .await?;
-
     let mut new_contract_counts: HashMap<i64, i32> = HashMap::new();
-    for r in ckb_groups {
-        let code_hash_raw: Vec<u8> = r.try_get("code_hash")?;
-        let cnt: i64 = r.try_get("cnt")?;
+    for (code_hash_raw, cnt) in ckb_groups {
         let code_hash_hex = decode_hex_bytea(&code_hash_raw);
         let contract_id: Option<i64> = sqlx::query_scalar(
             "SELECT id FROM contracts \

@@ -31,7 +31,7 @@ use ckb_explorer_core::Config;
 use sqlx::{postgres::PgPoolOptions, Executor, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tracing_subscriber::EnvFilter;
 
 /// Entrypoint for `ckb-explorer-rust worker`.
@@ -107,6 +107,11 @@ pub async fn run_worker() -> Result<()> {
     });
 
     let mut handles = Vec::new();
+    // Serialize heavy Group B / Fiber DB aggregation tasks (concurrency = 1) so startup bursts and
+    // aligned periodic ticks never pile up concurrent multi-second scans against RDS ReadLatency.
+    // Lightweight real-time Group A loops (`bitcoin_detect`, `cota_fetch`, `ssri_contract_probe`)
+    // stay unblocked on their own schedule.
+    let heavy_db_sem = Arc::new(Semaphore::new(1));
 
     // --- Group A-1: Bitcoin / RGB++ block cursor (every 3s) + vout spent checker (every 2h) ---
     if let Some(btc_client) = HttpBitcoinClient::from_config(&cfg) {
@@ -154,10 +159,12 @@ pub async fn run_worker() -> Result<()> {
             let rx = shutdown_rx.clone();
             handles.push(spawn_periodic(
                 "bitcoin_vout_spent_checker",
-                Duration::from_secs(15),
+                "bitcoin_vout_spent_checker",
+                Duration::from_secs(60),
                 Duration::from_secs(2 * 3600),
                 rx,
                 lock_pool.clone(),
+                None,
                 move || {
                     let pool = pool.clone();
                     let cfg = cfg.clone();
@@ -212,45 +219,54 @@ pub async fn run_worker() -> Result<()> {
     }
 
     // --- Group A-3: Fiber Graph Detect (every 4h) + UpdateFiberChannel (every 1h) ---
+    // Both tasks are gated on `FIBER_NODE_URL` (unset = fully disabled) and share the single
+    // `rust_worker:fiber_graph` PG advisory lock + `heavy_db_sem` so they can never deadlock on
+    // `fiber_graph_channels`.
     if let Some(fiber_client) = HttpFiberClient::from_config(&cfg) {
         let fiber = Arc::new(fiber_client);
-        let p = pool.clone();
-        handles.push(spawn_periodic(
-            "fiber_graph_detect",
-            Duration::from_secs(20),
-            Duration::from_secs(4 * 3600),
-            shutdown_rx.clone(),
-            lock_pool.clone(),
-            move || {
-                let p = p.clone();
-                let fiber = Arc::clone(&fiber);
-                async move {
-                    let (nodes, chs) = run_fiber_graph_detect(&p, fiber.as_ref()).await?;
-                    tracing::info!(nodes, channels = chs, "fiber_graph_detect completed");
-                    Ok(())
-                }
-            },
-        ));
-    }
-    {
-        let p = pool.clone();
-        handles.push(spawn_periodic(
-            "update_fiber_channels",
-            Duration::from_secs(25),
-            Duration::from_secs(3600),
-            shutdown_rx.clone(),
-            lock_pool.clone(),
-            move || {
-                let p = p.clone();
-                async move {
-                    let n = run_update_fiber_channels(&p).await?;
-                    if n > 0 {
-                        tracing::info!(closed = n, "update_fiber_channels reconciled");
+        {
+            let p = pool.clone();
+            handles.push(spawn_periodic(
+                "fiber_graph_detect",
+                "fiber_graph",
+                Duration::from_secs(3 * 60),
+                Duration::from_secs(4 * 3600),
+                shutdown_rx.clone(),
+                lock_pool.clone(),
+                Some(Arc::clone(&heavy_db_sem)),
+                move || {
+                    let p = p.clone();
+                    let fiber = Arc::clone(&fiber);
+                    async move {
+                        let (nodes, chs) = run_fiber_graph_detect(&p, fiber.as_ref()).await?;
+                        tracing::info!(nodes, channels = chs, "fiber_graph_detect completed");
+                        Ok(())
                     }
-                    Ok(())
-                }
-            },
-        ));
+                },
+            ));
+        }
+        {
+            let p = pool.clone();
+            handles.push(spawn_periodic(
+                "update_fiber_channels",
+                "fiber_graph",
+                Duration::from_secs(9 * 60),
+                Duration::from_secs(3600),
+                shutdown_rx.clone(),
+                lock_pool.clone(),
+                Some(Arc::clone(&heavy_db_sem)),
+                move || {
+                    let p = p.clone();
+                    async move {
+                        let n = run_update_fiber_channels(&p).await?;
+                        if n > 0 {
+                            tracing::info!(closed = n, "update_fiber_channels reconciled");
+                        }
+                        Ok(())
+                    }
+                },
+            ));
+        }
     }
 
     // --- Group A-4: SSRI Contract Probe (every 30s) ---
@@ -259,10 +275,12 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "ssri_contract_probe",
-            Duration::from_secs(5),
+            "ssri_contract_probe",
+            Duration::from_secs(10),
             Duration::from_secs(30),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            None,
             move || {
                 let p = p.clone();
                 let ssri = Arc::clone(&ssri);
@@ -283,10 +301,12 @@ pub async fn run_worker() -> Result<()> {
         let c = cfg.clone();
         handles.push(spawn_periodic(
             "sliding_windows_h24",
-            Duration::from_secs(30),
+            "sliding_windows_h24",
+            Duration::from_secs(2 * 60),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let c = c.clone();
@@ -310,10 +330,12 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "contracts_stats",
-            Duration::from_secs(45),
+            "contracts_stats",
+            Duration::from_secs(10 * 60),
             Duration::from_secs(6 * 3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 async move {
@@ -331,10 +353,12 @@ pub async fn run_worker() -> Result<()> {
         let c = cfg.clone();
         handles.push(spawn_periodic(
             "dao_unclaimed_compensation",
-            Duration::from_secs(35),
+            "dao_unclaimed_compensation",
+            Duration::from_secs(4 * 60),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let c = c.clone();
@@ -355,10 +379,12 @@ pub async fn run_worker() -> Result<()> {
         let c = cfg.clone();
         handles.push(spawn_periodic(
             "dao_average_deposit_time",
-            Duration::from_secs(50),
+            "dao_average_deposit_time",
+            Duration::from_secs(12 * 60),
             Duration::from_secs(6 * 3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let c = c.clone();
@@ -377,10 +403,12 @@ pub async fn run_worker() -> Result<()> {
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "daily_snapshots",
-            Duration::from_secs(40),
+            "daily_snapshots",
+            Duration::from_secs(6 * 60),
             Duration::from_secs(1800),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -408,10 +436,12 @@ pub async fn run_worker() -> Result<()> {
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "udt_holder_allocations",
-            Duration::from_secs(10),
+            "udt_holder_allocations",
+            Duration::from_secs(45),
             Duration::from_secs(600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -432,10 +462,12 @@ pub async fn run_worker() -> Result<()> {
         let aligned_delay = Duration::from_secs(if rem == 0 { 0 } else { 1800 - rem });
         handles.push(spawn_periodic(
             "bitcoin_statistics",
+            "bitcoin_statistics",
             aligned_delay,
             Duration::from_secs(1800),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 async move {
@@ -450,10 +482,12 @@ pub async fn run_worker() -> Result<()> {
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "hourly_views_and_stats",
-            Duration::from_secs(55),
+            "hourly_views_and_stats",
+            Duration::from_secs(8 * 60),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -470,10 +504,12 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "statistic_info_4h",
-            Duration::from_secs(60),
+            "statistic_info_4h",
+            Duration::from_secs(14 * 60),
             Duration::from_secs(4 * 3600),
             shutdown_rx.clone(),
             lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
             move || {
                 let p = p.clone();
                 async move {
@@ -503,12 +539,15 @@ pub async fn run_worker() -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_periodic<F, Fut>(
     task_name: &'static str,
+    lock_name: &'static str,
     initial_delay: Duration,
     period: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
     lock_pool: PgPool,
+    heavy_sem: Option<Arc<Semaphore>>,
     f: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -529,7 +568,18 @@ where
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let res = try_with_task_lock(&lock_pool, task_name, &f).await;
+                    let _permit = if let Some(ref sem) = heavy_sem {
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break,
+                            p = sem.acquire() => match p {
+                                Ok(permit) => Some(permit),
+                                Err(_) => break,
+                            },
+                        }
+                    } else {
+                        None
+                    };
+                    let res = try_with_task_lock(&lock_pool, lock_name, &f).await;
                     if let Err(err) = res {
                         tracing::error!(task = task_name, error = %format!("{err:#}"), "periodic worker task failed");
                     }

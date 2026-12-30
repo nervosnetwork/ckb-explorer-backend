@@ -173,9 +173,10 @@ impl FiberRpcClient for MockFiberClient {
                     "udt_cfg_infos": []
                 })];
                 if !self.omit_second_node.load(Ordering::SeqCst) {
+                    // Use Fiber v0.11+ `pubkey` & `alias` field names to verify backward + v0.11 compatibility.
                     nodes.push(json!({
-                        "node_name": "node-beta",
-                        "node_id": "0x03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "alias": "node-beta",
+                        "pubkey": "0x03bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                         "addresses": ["/ip4/5.6.7.8/tcp/8228/p2p/QmPeerBeta"],
                         "timestamp": "0x18e00000000",
                         "chain_hash": "0x92b197aa1fba0f63633922c61c92375c9c074a93e85963554f5499fe1450d0e5",
@@ -721,6 +722,33 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .await
         .expect("fiber graph detect pass 1");
     assert_eq!((n_nodes, n_ch), (2, 1));
+
+    // Regression check: empty RPC snapshot / unparseable fields must NOT wipe existing nodes or channels!
+    struct EmptyFiberClient;
+    #[async_trait]
+    impl FiberRpcClient for EmptyFiberClient {
+        async fn call(&self, method: &str, _params: Value) -> Result<Value> {
+            match method {
+                "graph_nodes" => Ok(json!({ "nodes": [], "last_cursor": "0x" })),
+                "graph_channels" => Ok(json!({ "channels": [], "last_cursor": "0x" })),
+                _ => Ok(Value::Null),
+            }
+        }
+    }
+    let (e_nodes, e_ch) = run_fiber_graph_detect(&pool, &EmptyFiberClient)
+        .await
+        .expect("empty fiber snapshot must not error");
+    assert_eq!((e_nodes, e_ch), (0, 0));
+    let active_nodes_after_empty: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiber_graph_nodes WHERE deleted_at IS NULL",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        active_nodes_after_empty, 2,
+        "empty graph_nodes response must NOT soft-delete existing nodes"
+    );
     // Regression check (Pass-2 P0 #5): open channel must populate fiber_account_books for ALL open tx account_books!
     let open_fab_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fiber_account_books WHERE ckb_transaction_id = $1",

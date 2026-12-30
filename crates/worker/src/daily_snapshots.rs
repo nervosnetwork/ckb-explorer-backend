@@ -1,5 +1,7 @@
 use crate::dao_metrics::load_block_daos;
-use crate::watermarks::{beijing_beginning_of_day, decode_hex_bytea, BEIJING_OFFSET_SECS};
+use crate::watermarks::{
+    beijing_beginning_of_day, decode_hex_bytea, get_watermark, set_watermark, BEIJING_OFFSET_SECS,
+};
 use anyhow::{Context, Result};
 use bigdecimal::{BigDecimal, RoundingMode};
 use chrono::{DateTime, FixedOffset, Months};
@@ -598,17 +600,32 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
-    let last_ts: Option<i32> = sqlx::query_scalar(
-        "SELECT created_at_unixtimestamp FROM udt_hourly_statistics \
-         WHERE created_at_unixtimestamp IS NOT NULL \
-         ORDER BY created_at_unixtimestamp DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+    const WATERMARK_UDT_HOURLY: &str = "udt_hourly_statistics";
+    // `udt_hourly_statistics` has no standalone index on `created_at_unixtimestamp` (only `(udt_id, created_at_unixtimestamp)`),
+    // so sorting by `created_at_unixtimestamp DESC` full-scanned the table (~12.7s). Check `sync_watermarks`
+    // first, falling back to `ORDER BY id DESC LIMIT 1` (PK index lookup, <0.5ms) on first run.
+    let last_ts: Option<i64> = match get_watermark(pool, WATERMARK_UDT_HOURLY).await? {
+        Some(t) if t > 0 => Some(t),
+        _ => {
+            let db_ts: Option<i32> = sqlx::query_scalar(
+                "SELECT created_at_unixtimestamp FROM udt_hourly_statistics \
+                 WHERE created_at_unixtimestamp IS NOT NULL \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await?;
+            if let Some(t) = db_ts {
+                set_watermark(pool, WATERMARK_UDT_HOURLY, t as i64).await?;
+                Some(t as i64)
+            } else {
+                None
+            }
+        }
+    };
 
     let mut cursor = match last_ts {
-        Some(t) if (t as i64) >= yesterday_start => return Ok(0),
-        Some(t) => (t as i64) + 86_400,
+        Some(t) if t >= yesterday_start => return Ok(0),
+        Some(t) => t + 86_400,
         None => yesterday_start,
     };
 
@@ -681,6 +698,10 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
     .execute(pool)
     .await
     .context("failed to generate udt_hourly_statistics")?;
+
+    if let Some(&max_day) = missing_days.last() {
+        set_watermark(pool, WATERMARK_UDT_HOURLY, max_day as i64).await?;
+    }
 
     Ok(res.rows_affected() as usize)
 }
