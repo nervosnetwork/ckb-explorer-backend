@@ -338,13 +338,12 @@ pub fn parse_udt_amount(
             if output_data_bytes.is_empty() {
                 return Some("0".to_string());
             }
-            // Mirrors CkbUtils.parse_omiga_inscription_data: reverse all bytes and interpret big-endian.
-            let mut acc = bigdecimal::BigDecimal::from(0u8);
-            let base = bigdecimal::BigDecimal::from(256u16);
-            for &b in output_data_bytes.iter().rev() {
-                acc = acc * &base + bigdecimal::BigDecimal::from(b);
-            }
-            Some(acc.to_plain_string())
+            // Omiga inscription amount is a 16-byte LE u128 (like xUDT/sUDT). Bound to first
+            // 16 bytes so malformed/extended >=17-byte payloads never overflow numeric(40,0).
+            let len = output_data_bytes.len().min(16);
+            let mut buf = [0u8; 16];
+            buf[..len].copy_from_slice(&output_data_bytes[..len]);
+            Some(u128::from_le_bytes(buf).to_string())
         }
         CellType::MNftToken => {
             let args = type_args_hex?.strip_prefix("0x").unwrap_or(type_args_hex?);

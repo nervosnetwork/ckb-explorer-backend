@@ -3,9 +3,9 @@ use crate::block_syncer::dao::{apply_dao, compute_withdrawing_cell_interest, ens
 use crate::block_syncer::delta::{
     apply_address_deltas, apply_table_record_counts, AddressDelta, BlockSyncOutcome,
     ConsumedCellInfo, CreatedCellInfo, Direction, CELL_STATUS_DEAD, CELL_STATUS_LIVE,
-    CELL_STATUS_PENDING, MINING_STATUS_MINED, RECEIVED_TX_FEE_CALCULATED, RECEIVED_TX_FEE_PENDING,
-    REWARD_STATUS_ISSUED, REWARD_STATUS_PENDING, TX_STATUS_COMMITTED, TX_STATUS_PENDING,
-    TX_STATUS_PROPOSED,
+    CELL_STATUS_PENDING, CELL_STATUS_REJECTED, MINING_STATUS_MINED, RECEIVED_TX_FEE_CALCULATED,
+    RECEIVED_TX_FEE_PENDING, REWARD_STATUS_ISSUED, REWARD_STATUS_PENDING, TX_STATUS_COMMITTED,
+    TX_STATUS_PENDING, TX_STATUS_PROPOSED, TX_STATUS_REJECTED,
 };
 use crate::block_syncer::stats::maybe_upsert_epoch_statistic;
 use crate::block_syncer::tokens::apply_tokens;
@@ -435,13 +435,15 @@ pub async fn apply_block(
         omiga_hashes.extend(existing_omiga);
     }
 
-    // 5. Promote any matching `pending`/`proposed` transactions (capture pool timestamp, delete pending rows).
+    // 5. Promote any matching `pending`/`proposed`/`rejected` transactions (capture pool timestamp,
+    //    capture old pending/rejected cell IDs for child remapping, and delete unconfirmed rows).
     let tx_hashes_bytes: Vec<Vec<u8>> = block
         .transactions
         .iter()
         .map(|t| t.hash.as_bytes().to_vec())
         .collect();
-    let confirmation_times = promote_pending_transactions(&mut db_tx, &tx_hashes_bytes, timestamp).await?;
+    let (confirmation_times, promoted_old_cell_ids) =
+        promote_pending_transactions(&mut db_tx, &tx_hashes_bytes, timestamp).await?;
 
     // 6. Insert committed `ckb_transactions`.
     let mut tx_ids: Vec<i64> = Vec::with_capacity(block.transactions.len());
@@ -671,6 +673,51 @@ pub async fn apply_block(
         }
     }
 
+    // 7b. If any promoted pending/rejected parent transactions had still-pending child transactions
+    //     referencing their deleted unconfirmed `cell_outputs.id` (CPFP / chained mempool txs),
+    //     remap `cell_inputs.previous_cell_output_id` and `cell_dependencies.contract_cell_id` to
+    //     the newly inserted committed `cell_outputs.id`.
+    if !promoted_old_cell_ids.is_empty() {
+        for cell in &created_cells {
+            if let Some(old_ids) =
+                promoted_old_cell_ids.get(&(cell.tx_hash_bytes.clone(), cell.cell_index))
+            {
+                sqlx::query(
+                    "UPDATE cell_inputs \
+                     SET previous_cell_output_id = $1, updated_at = NOW() \
+                     WHERE previous_cell_output_id = ANY($2)",
+                )
+                .bind(cell.id)
+                .bind(old_ids)
+                .execute(&mut *db_tx)
+                .await?;
+                sqlx::query(
+                    "DELETE FROM cell_dependencies cd \
+                     WHERE cd.contract_cell_id = ANY($2) \
+                       AND EXISTS ( \
+                           SELECT 1 FROM cell_dependencies cd2 \
+                           WHERE cd2.ckb_transaction_id = cd.ckb_transaction_id \
+                             AND cd2.contract_cell_id = $1 \
+                             AND cd2.dep_type = cd.dep_type \
+                       )",
+                )
+                .bind(cell.id)
+                .bind(old_ids)
+                .execute(&mut *db_tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE cell_dependencies \
+                     SET contract_cell_id = $1 \
+                     WHERE contract_cell_id = ANY($2)",
+                )
+                .bind(cell.id)
+                .bind(old_ids)
+                .execute(&mut *db_tx)
+                .await?;
+            }
+        }
+    }
+
     // 8. Process `cell_inputs` & transition consumed `cell_outputs` live -> dead (handles intra-block spends!).
     let mut consumed_cells: Vec<ConsumedCellInfo> = Vec::new();
     for (tx_index, tx) in block.transactions.iter().enumerate() {
@@ -709,7 +756,7 @@ pub async fn apply_block(
                         ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
                         cd.data AS cell_data \
                  FROM cell_outputs co \
-                 LEFT JOIN blocks b ON b.id = co.block_id \
+                 LEFT JOIN blocks b ON b.id = co.block_id::bigint \
                  LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
                  LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
                  LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
@@ -1155,46 +1202,67 @@ async fn promote_pending_transactions(
     db_tx: &mut Transaction<'_, Postgres>,
     tx_hashes_bytes: &[Vec<u8>],
     block_timestamp_ms: i64,
-) -> Result<HashMap<Vec<u8>, i64>> {
+) -> Result<(HashMap<Vec<u8>, i64>, HashMap<(Vec<u8>, i32), Vec<i64>>)> {
     let mut conf_times = HashMap::new();
+    let mut old_cell_ids_by_outpoint: HashMap<(Vec<u8>, i32), Vec<i64>> = HashMap::new();
     if tx_hashes_bytes.is_empty() {
-        return Ok(conf_times);
+        return Ok((conf_times, old_cell_ids_by_outpoint));
     }
 
     let pending_rows = sqlx::query(
-        "SELECT id, tx_hash, confirmation_time \
+        "SELECT id, tx_hash, tx_status, confirmation_time \
          FROM ckb_transactions \
-         WHERE tx_status IN ($1, $2) AND tx_hash = ANY($3)",
+         WHERE tx_status IN ($1, $2, $3) AND tx_hash = ANY($4) \
+         ORDER BY tx_status ASC",
     )
     .bind(TX_STATUS_PENDING)
     .bind(TX_STATUS_PROPOSED)
+    .bind(TX_STATUS_REJECTED)
     .bind(tx_hashes_bytes)
     .fetch_all(&mut **db_tx)
     .await?;
 
     if pending_rows.is_empty() {
-        return Ok(conf_times);
+        return Ok((conf_times, old_cell_ids_by_outpoint));
     }
 
-    let mut pending_tx_ids: Vec<i64> = Vec::with_capacity(pending_rows.len());
+    let mut unconfirmed_tx_ids: Vec<i64> = Vec::with_capacity(pending_rows.len());
     for r in pending_rows {
         let id: i64 = r.try_get("id")?;
         let tx_hash: Vec<u8> = r.try_get("tx_hash")?;
         let pool_ts: Option<i64> = r.try_get("confirmation_time")?;
-        pending_tx_ids.push(id);
+        unconfirmed_tx_ids.push(id);
         if let Some(pts) = pool_ts {
-            conf_times.insert(tx_hash, (block_timestamp_ms - pts) / 1000);
+            conf_times
+                .entry(tx_hash)
+                .or_insert_with(|| (block_timestamp_ms - pts) / 1000);
         }
     }
 
-    // Delete pending child rows cleanly before inserting committed rows.
-    let pending_cell_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM cell_outputs WHERE status = $1 AND ckb_transaction_id = ANY($2)",
+    // Capture old pending/rejected cell_output IDs keyed by (tx_hash, cell_index) before deletion
+    // so any still-pending child transactions referencing them can be remapped after Step 7.
+    let cell_rows = sqlx::query(
+        "SELECT id, tx_hash, cell_index \
+         FROM cell_outputs \
+         WHERE status IN ($1, $2) AND ckb_transaction_id = ANY($3)",
     )
     .bind(CELL_STATUS_PENDING)
-    .bind(&pending_tx_ids)
+    .bind(CELL_STATUS_REJECTED)
+    .bind(&unconfirmed_tx_ids)
     .fetch_all(&mut **db_tx)
     .await?;
+
+    let mut pending_cell_ids: Vec<i64> = Vec::with_capacity(cell_rows.len());
+    for cr in cell_rows {
+        let cid: i64 = cr.try_get("id")?;
+        let th: Vec<u8> = cr.try_get("tx_hash")?;
+        let idx: i32 = cr.try_get("cell_index")?;
+        pending_cell_ids.push(cid);
+        old_cell_ids_by_outpoint
+            .entry((th, idx))
+            .or_default()
+            .push(cid);
+    }
 
     if !pending_cell_ids.is_empty() {
         sqlx::query("DELETE FROM cell_data WHERE cell_output_id = ANY($1)")
@@ -1202,39 +1270,47 @@ async fn promote_pending_transactions(
             .execute(&mut **db_tx)
             .await?;
     }
-    sqlx::query("DELETE FROM cell_outputs WHERE status = $1 AND ckb_transaction_id = ANY($2)")
-        .bind(CELL_STATUS_PENDING)
-        .bind(&pending_tx_ids)
-        .execute(&mut **db_tx)
-        .await?;
+    sqlx::query(
+        "DELETE FROM cell_outputs WHERE status IN ($1, $2) AND ckb_transaction_id = ANY($3)",
+    )
+    .bind(CELL_STATUS_PENDING)
+    .bind(CELL_STATUS_REJECTED)
+    .bind(&unconfirmed_tx_ids)
+    .execute(&mut **db_tx)
+    .await?;
     sqlx::query("DELETE FROM cell_inputs WHERE ckb_transaction_id = ANY($1)")
-        .bind(&pending_tx_ids)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
     sqlx::query("DELETE FROM witnesses WHERE ckb_transaction_id = ANY($1)")
-        .bind(&pending_tx_ids)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
     sqlx::query("DELETE FROM header_dependencies WHERE ckb_transaction_id = ANY($1)")
-        .bind(&pending_tx_ids)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
     sqlx::query("DELETE FROM cell_dependencies WHERE ckb_transaction_id = ANY($1)")
-        .bind(&pending_tx_ids)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
     sqlx::query("DELETE FROM account_books WHERE ckb_transaction_id = ANY($1)")
-        .bind(&pending_tx_ids)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
-    sqlx::query("DELETE FROM ckb_transactions WHERE tx_status IN ($1, $2) AND id = ANY($3)")
+    sqlx::query("DELETE FROM reject_reasons WHERE ckb_transaction_id = ANY($1)")
+        .bind(&unconfirmed_tx_ids)
+        .execute(&mut **db_tx)
+        .await?;
+    sqlx::query("DELETE FROM ckb_transactions WHERE tx_status IN ($1, $2, $3) AND id = ANY($4)")
         .bind(TX_STATUS_PENDING)
         .bind(TX_STATUS_PROPOSED)
-        .bind(&pending_tx_ids)
+        .bind(TX_STATUS_REJECTED)
+        .bind(&unconfirmed_tx_ids)
         .execute(&mut **db_tx)
         .await?;
 
-    Ok(conf_times)
+    Ok((conf_times, old_cell_ids_by_outpoint))
 }
 
 async fn upsert_lock_script(

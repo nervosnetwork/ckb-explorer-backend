@@ -1,4 +1,4 @@
-use crate::watermarks::{get_watermark, set_watermark};
+use crate::watermarks::{get_watermark, set_watermark, set_watermark_in_tx};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
@@ -194,8 +194,14 @@ impl BitcoinClient for HttpBitcoinClient {
                 if let Some(burl) = &self.bitcoin_url {
                     let found = self.call_batch_rpc(burl, None, &remaining).await?;
                     results.extend(found);
-                } else if let Some(err) = signet_err {
-                    return Err(err);
+                }
+                // If Signet RPC failed AND any txid in this chunk is still unfound after querying
+                // the primary URL (e.g. Testnet3 returned -5 for a Signet txid), propagate the
+                // Signet error so aged Signet RGB++ txs are NEVER silently skipped!
+                if let Some(err) = signet_err {
+                    if chunk.iter().any(|t| !results.contains_key(t)) {
+                        return Err(err);
+                    }
                 }
             }
         }
@@ -351,8 +357,12 @@ pub async fn run_bitcoin_detect_step<C: BitcoinClient>(
     let mut processed = 0usize;
 
     for block_num in (last_block + 1)..=end_block {
-        detect_bitcoin_in_block(pool, cfg, client, block_num).await?;
-        set_watermark(pool, WATERMARK_BITCOIN_DETECT, block_num).await?;
+        let committed = detect_bitcoin_in_block_inner(pool, cfg, client, block_num, true).await?;
+        if !committed {
+            // Block was reverted/replaced by a concurrent reorg mid-flight; stop this batch
+            // so the next tick picks up the rewound watermark cleanly.
+            break;
+        }
         processed += 1;
     }
 
@@ -379,6 +389,43 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
     client: &C,
     block_number: i64,
 ) -> Result<usize> {
+    let (_, imported) =
+        detect_bitcoin_in_block_with_count(pool, cfg, client, block_number, false).await?;
+    Ok(imported)
+}
+
+async fn detect_bitcoin_in_block_inner<C: BitcoinClient>(
+    pool: &PgPool,
+    cfg: &Config,
+    client: &C,
+    block_number: i64,
+    advance_watermark: bool,
+) -> Result<bool> {
+    let (committed, _) =
+        detect_bitcoin_in_block_with_count(pool, cfg, client, block_number, advance_watermark)
+            .await?;
+    Ok(committed)
+}
+
+async fn detect_bitcoin_in_block_with_count<C: BitcoinClient>(
+    pool: &PgPool,
+    cfg: &Config,
+    client: &C,
+    block_number: i64,
+    advance_watermark: bool,
+) -> Result<(bool, usize)> {
+    // Capture `(block_id, block_hash)` BEFORE external RPCs so our final commit transaction can
+    // lock the exact block row `FOR SHARE` and abort cleanly if a concurrent reorg reverted it.
+    let block_meta: Option<(i64, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, block_hash FROM blocks WHERE number = $1 LIMIT 1",
+    )
+    .bind(block_number)
+    .fetch_optional(pool)
+    .await?;
+    let Some((block_id, block_hash)) = block_meta else {
+        return Ok((false, 0));
+    };
+
     let rgbpp_bins: Vec<Vec<u8>> = cfg
         .rgbpp_code_hash
         .iter()
@@ -389,118 +436,130 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         .iter()
         .filter_map(|h| hex::decode(h.trim_start_matches("0x")).ok())
         .collect();
-    if rgbpp_bins.is_empty() && btc_time_bins.is_empty() {
-        return Ok(0);
-    }
-    let all_bins: Vec<Vec<u8>> = rgbpp_bins
-        .iter()
-        .chain(btc_time_bins.iter())
-        .cloned()
-        .collect();
 
-    let tx_ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM ckb_transactions WHERE block_number = $1 AND tx_status = 2",
-    )
-    .bind(block_number)
-    .fetch_all(pool)
-    .await?;
-    if tx_ids.is_empty() {
-        return Ok(0);
-    }
-
-    // Load both created outputs and consumed input cells for this block's txs matching RGB++ or
-    // BTC time lock scripts using two partition-pruned UNION branches (avoids OR scan on cell_outputs_dead).
-    let tx_ids_bd: Vec<BigDecimal> = tx_ids.iter().map(|&id| BigDecimal::from(id)).collect();
-    let rows = sqlx::query(
-        "SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
-                co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
-                co.status, ls.code_hash, ls.args \
-         FROM cell_outputs co \
-         JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-         WHERE co.status IN (0, 1) AND co.ckb_transaction_id = ANY($2) \
-           AND ls.hash_type = 'type' AND ls.code_hash = ANY($1) \
-         UNION \
-         SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
-                co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
-                co.status, ls.code_hash, ls.args \
-         FROM cell_outputs co \
-         JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-         WHERE co.status = 1 AND co.consumed_by_id = ANY($3) \
-           AND ls.hash_type = 'type' AND ls.code_hash = ANY($1)",
-    )
-    .bind(&all_bins)
-    .bind(&tx_ids)
-    .bind(&tx_ids_bd)
-    .fetch_all(pool)
-    .await?;
-
-    if rows.is_empty() {
-        return Ok(0);
-    }
+    let tx_ids: Vec<i64> = if rgbpp_bins.is_empty() && btc_time_bins.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT id FROM ckb_transactions WHERE block_number = $1 AND tx_status = 2",
+        )
+        .bind(block_number)
+        .fetch_all(pool)
+        .await?
+    };
 
     let mut new_candidates: Vec<CandidateLockCell> = Vec::new();
     let mut already_imported: Vec<CandidateLockCell> = Vec::new();
     let mut txids_to_fetch: HashSet<String> = HashSet::new();
 
-    for r in rows {
-        let cell_output_id: i64 = r.try_get("id")?;
-        let code_hash: Vec<u8> = r.try_get("code_hash")?;
-        let Some(args) = r.try_get::<Option<String>, _>("args")? else {
-            continue;
-        };
-        let status: i16 = r.try_get("status")?;
-
-        let (lock_type, out_index, txid) = if rgbpp_bins.contains(&code_hash) {
-            let Some((oi, t)) = parse_rgbpp_args(&args) else {
-                continue;
-            };
-            (0i32, oi, t)
-        } else if btc_time_bins.contains(&code_hash) {
-            let Some((_after, t)) = parse_btc_time_lock_args(&args) else {
-                continue;
-            };
-            (1i32, 0i32, t)
-        } else {
-            continue;
-        };
-
-        let cand = CandidateLockCell {
-            cell_output_id,
-            ckb_transaction_id: r.try_get("ckb_transaction_id")?,
-            consumed_by_id: r.try_get("consumed_by_id")?,
-            address_id: r.try_get("address_id")?,
-            block_timestamp: r.try_get("block_ts")?,
-            is_dead: status == 1,
-            lock_type,
-            out_index,
-            txid: txid.clone(),
-        };
-
-        let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                SELECT 1 FROM bitcoin_transfers bt \
-                JOIN bitcoin_transactions btx ON btx.id = bt.bitcoin_transaction_id \
-                WHERE bt.cell_output_id = $1 AND bt.lock_type = $2 AND btx.txid = $3 \
-             )",
+    if !tx_ids.is_empty() {
+        let all_bins: Vec<Vec<u8>> = rgbpp_bins
+            .iter()
+            .chain(btc_time_bins.iter())
+            .cloned()
+            .collect();
+        // Load both created outputs and consumed input cells for this block's txs matching RGB++ or
+        // BTC time lock scripts using two partition-pruned UNION branches (avoids OR scan on cell_outputs_dead).
+        let tx_ids_bd: Vec<BigDecimal> = tx_ids.iter().map(|&id| BigDecimal::from(id)).collect();
+        let rows = sqlx::query(
+            "SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
+                    co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
+                    co.status, ls.code_hash, ls.args \
+             FROM cell_outputs co \
+             JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+             WHERE co.status IN (0, 1) AND co.ckb_transaction_id = ANY($2) \
+               AND ls.hash_type = 'type' AND ls.code_hash = ANY($1) \
+             UNION \
+             SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
+                    co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
+                    co.status, ls.code_hash, ls.args \
+             FROM cell_outputs co \
+             JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+             WHERE co.status = 1 AND co.consumed_by_id = ANY($3) \
+               AND ls.hash_type = 'type' AND ls.code_hash = ANY($1)",
         )
-        .bind(cell_output_id)
-        .bind(lock_type)
-        .bind(txid.as_bytes())
-        .fetch_one(pool)
+        .bind(&all_bins)
+        .bind(&tx_ids)
+        .bind(&tx_ids_bd)
+        .fetch_all(pool)
         .await?;
 
-        if exists {
-            // Cell was already imported in an earlier block (e.g. cross-block RGB++ spend or btc_time unlock).
-            // Still need to link bitcoin_vins / spending btc_account_books / binding->normal / bitcoin_annotations!
-            already_imported.push(cand);
-        } else {
-            txids_to_fetch.insert(txid);
-            new_candidates.push(cand);
+        for r in rows {
+            let cell_output_id: i64 = r.try_get("id")?;
+            let code_hash: Vec<u8> = r.try_get("code_hash")?;
+            let Some(args) = r.try_get::<Option<String>, _>("args")? else {
+                continue;
+            };
+            let status: i16 = r.try_get("status")?;
+
+            let (lock_type, out_index, txid) = if rgbpp_bins.contains(&code_hash) {
+                let Some((oi, t)) = parse_rgbpp_args(&args) else {
+                    continue;
+                };
+                (0i32, oi, t)
+            } else if btc_time_bins.contains(&code_hash) {
+                let Some((_after, t)) = parse_btc_time_lock_args(&args) else {
+                    continue;
+                };
+                (1i32, 0i32, t)
+            } else {
+                continue;
+            };
+
+            let cand = CandidateLockCell {
+                cell_output_id,
+                ckb_transaction_id: r.try_get("ckb_transaction_id")?,
+                consumed_by_id: r.try_get("consumed_by_id")?,
+                address_id: r.try_get("address_id")?,
+                block_timestamp: r.try_get("block_ts")?,
+                is_dead: status == 1,
+                lock_type,
+                out_index,
+                txid: txid.clone(),
+            };
+
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM bitcoin_transfers bt \
+                    JOIN bitcoin_transactions btx ON btx.id = bt.bitcoin_transaction_id \
+                    WHERE bt.cell_output_id = $1 AND bt.lock_type = $2 AND btx.txid = $3 \
+                 )",
+            )
+            .bind(cell_output_id)
+            .bind(lock_type)
+            .bind(txid.as_bytes())
+            .fetch_one(pool)
+            .await?;
+
+            if exists {
+                // Cell was already imported in an earlier block (e.g. cross-block RGB++ spend or btc_time unlock).
+                // Still need to link bitcoin_vins / spending btc_account_books / binding->normal / bitcoin_annotations!
+                already_imported.push(cand);
+            } else {
+                txids_to_fetch.insert(txid);
+                new_candidates.push(cand);
+            }
         }
     }
 
     if new_candidates.is_empty() && already_imported.is_empty() {
-        return Ok(0);
+        if advance_watermark {
+            let mut db_tx = pool.begin().await?;
+            let still_canonical: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+            )
+            .bind(block_id)
+            .bind(block_number)
+            .bind(&block_hash)
+            .fetch_optional(&mut *db_tx)
+            .await?;
+            if still_canonical.is_none() {
+                return Ok((false, 0));
+            }
+            set_watermark_in_tx(&mut db_tx, WATERMARK_BITCOIN_DETECT, block_number).await?;
+            db_tx.commit().await?;
+        }
+        return Ok((true, 0));
     }
 
     let raw_txs = if txids_to_fetch.is_empty() {
@@ -518,6 +577,22 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
     let now_ms = chrono::Utc::now().timestamp_millis();
 
     let mut db_tx = pool.begin().await?;
+    let still_canonical: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+    )
+    .bind(block_id)
+    .bind(block_number)
+    .bind(&block_hash)
+    .fetch_optional(&mut *db_tx)
+    .await?;
+    if still_canonical.is_none() {
+        tracing::warn!(
+            block_number,
+            "block reverted while bitcoin_detect RPC was in flight; aborting commit cleanly"
+        );
+        return Ok((false, 0));
+    }
+
     let mut imported = 0usize;
 
     for cand in &new_candidates {
@@ -573,8 +648,12 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
     // Build `bitcoin_annotations` for every tx in this block that has RGB++ / BTC time inputs or outputs.
     build_bitcoin_annotations(&mut db_tx, &tx_ids).await?;
 
+    if advance_watermark {
+        set_watermark_in_tx(&mut db_tx, WATERMARK_BITCOIN_DETECT, block_number).await?;
+    }
+
     db_tx.commit().await?;
-    Ok(imported)
+    Ok((true, imported))
 }
 
 async fn reconcile_spent_rgbpp_cell(
@@ -1100,7 +1179,7 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
 
         // Reconcile binding status for all matching vouts
         let vout_rows = sqlx::query(
-            "SELECT bv.id, bv.status AS vout_status, co.status AS cell_status \
+            "SELECT bv.id, COALESCE(bv.status, 0) AS vout_status, co.status AS cell_status \
              FROM bitcoin_vouts bv \
              JOIN bitcoin_transactions btx ON btx.id = bv.bitcoin_transaction_id \
              LEFT JOIN cell_outputs co ON co.id = bv.cell_output_id AND co.status IN (0, 1) \

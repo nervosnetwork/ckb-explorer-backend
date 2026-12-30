@@ -725,7 +725,10 @@ pub async fn revert_udt_and_metadata_rows(
     }
 
     // 1. Revert `omiga_inscription_infos` touched by `OmigaInscriptionInfo` outputs in the reverted block.
-    let mut seen_omiga_ts: HashSet<i64> = HashSet::new();
+    //    Group ALL reverted `udt_hash`es by `type_script_id` first so same-block close + rebase
+    //    never misses deleting the rebased `udt_hash` regardless of PostgreSQL row scan order.
+    let mut omiga_by_ts: HashMap<i64, (&crate::tx_parser::ParsedScript, HashSet<String>)> =
+        HashMap::new();
     for cell in created_cells
         .iter()
         .filter(|c| c.cell_type == CellType::OmigaInscriptionInfo)
@@ -733,18 +736,23 @@ pub async fn revert_udt_and_metadata_rows(
         let (Some(ts_id), Some(ts)) = (cell.type_script_id, &cell.type_script) else {
             continue;
         };
-        let reverted_udt_hash = cell
+        let entry = omiga_by_ts
+            .entry(ts_id)
+            .or_insert_with(|| (ts, HashSet::new()));
+        if let Some(info) = cell
             .data_bytes
             .as_deref()
             .and_then(parse_omiga_inscription_info)
-            .map(|info| info.udt_hash);
-        if let Some(ref uh) = reverted_udt_hash {
-            candidate_udt_hashes.insert(uh.clone());
+        {
+            candidate_udt_hashes.insert(info.udt_hash.clone());
+            entry.1.insert(info.udt_hash);
         }
-        if !seen_omiga_ts.insert(ts_id) {
-            continue;
-        }
+    }
 
+    let mut sorted_omiga_ts: Vec<i64> = omiga_by_ts.keys().copied().collect();
+    sorted_omiga_ts.sort_unstable();
+    for ts_id in sorted_omiga_ts {
+        let (ts, reverted_hashes) = &omiga_by_ts[&ts_id];
         let prev_data: Option<Vec<u8>> = sqlx::query_scalar(
             "SELECT cd.data \
              FROM cell_outputs co \
@@ -769,13 +777,16 @@ pub async fn revert_udt_and_metadata_rows(
                 .bind(BigDecimal::from(prev_info.mint_limit))
                 .execute(&mut **db_tx)
                 .await?;
-                if let Some(ref rev_uh) = reverted_udt_hash {
-                    if rev_uh != &prev_info.udt_hash {
-                        sqlx::query("DELETE FROM omiga_inscription_infos WHERE udt_hash = $1")
-                            .bind(rev_uh)
-                            .execute(&mut **db_tx)
-                            .await?;
-                    }
+                let mut extra_hashes: Vec<&String> = reverted_hashes
+                    .iter()
+                    .filter(|h| h.as_str() != prev_info.udt_hash.as_str())
+                    .collect();
+                extra_hashes.sort();
+                for rev_uh in extra_hashes {
+                    sqlx::query("DELETE FROM omiga_inscription_infos WHERE udt_hash = $1")
+                        .bind(rev_uh)
+                        .execute(&mut **db_tx)
+                        .await?;
                 }
             }
         } else {
@@ -812,8 +823,14 @@ pub async fn revert_udt_and_metadata_rows(
     let mut sorted_udt_hashes: Vec<String> = candidate_udt_hashes.into_iter().collect();
     sorted_udt_hashes.sort();
     for th in sorted_udt_hashes {
+        // Drive via `type_scripts.script_hash` (UNIQUE B-tree) -> `cell_outputs.type_script_id`
+        // (indexed on BOTH live and dead partitions) so Reorg NEVER full-scans cell_outputs_dead!
         let has_cells: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM cell_outputs WHERE status IN (0, 1) AND type_hash = $1)",
+            "SELECT EXISTS( \
+                SELECT 1 FROM type_scripts ts \
+                JOIN cell_outputs co ON co.type_script_id = ts.id \
+                WHERE ts.script_hash = $1 AND co.status IN (0, 1) \
+             )",
         )
         .bind(&th)
         .fetch_one(&mut **db_tx)
@@ -837,11 +854,11 @@ pub async fn revert_udt_and_metadata_rows(
         } else if xudt_in_unique_tx.contains(&th) && !unique_code_bytes.is_empty() {
             let still_has_unique: bool = sqlx::query_scalar(
                 "SELECT EXISTS( \
-                    SELECT 1 FROM cell_outputs co1 \
-                    JOIN cell_outputs co2 ON co2.ckb_transaction_id = co1.ckb_transaction_id \
+                    SELECT 1 FROM type_scripts ts1 \
+                    JOIN cell_outputs co1 ON co1.type_script_id = ts1.id AND co1.status IN (0, 1) \
+                    JOIN cell_outputs co2 ON co2.ckb_transaction_id = co1.ckb_transaction_id AND co2.status IN (0, 1) \
                     JOIN type_scripts ts2 ON ts2.id = co2.type_script_id \
-                    WHERE co1.status IN (0, 1) AND co1.type_hash = $1 \
-                      AND co2.status IN (0, 1) AND ts2.code_hash = $2 \
+                    WHERE ts1.script_hash = $1 AND ts2.code_hash = $2 \
                  )",
             )
             .bind(&th)
@@ -987,15 +1004,31 @@ pub async fn revert_udt_and_metadata_rows(
             }
         } else {
             if cell.cell_type == CellType::Nrc721Factory {
-                sqlx::query(
-                    "DELETE FROM nrc_factory_cells \
-                     WHERE code_hash = $1 AND hash_type = $2 AND args = $3",
+                // Only delete `nrc_factory_cells` if no remaining `udts` row references it;
+                // otherwise keep the stub row (with NULL metadata) so `udts.nrc_factory_cell_id` never dangles.
+                let del_factory = sqlx::query(
+                    "DELETE FROM nrc_factory_cells nfc \
+                     WHERE nfc.code_hash = $1 AND nfc.hash_type = $2 AND nfc.args = $3 \
+                       AND NOT EXISTS (SELECT 1 FROM udts u WHERE u.nrc_factory_cell_id = nfc.id)",
                 )
                 .bind(ts.code_hash_hex.as_bytes())
                 .bind(&ts.hash_type)
                 .bind(&ts.args_hex)
                 .execute(&mut **db_tx)
                 .await?;
+                if del_factory.rows_affected() == 0 {
+                    sqlx::query(
+                        "UPDATE nrc_factory_cells \
+                         SET name = NULL, symbol = NULL, base_token_uri = NULL, extra_data = NULL, \
+                             updated_at = NOW() \
+                         WHERE code_hash = $1 AND hash_type = $2 AND args = $3",
+                    )
+                    .bind(ts.code_hash_hex.as_bytes())
+                    .bind(&ts.hash_type)
+                    .bind(&ts.args_hex)
+                    .execute(&mut **db_tx)
+                    .await?;
+                }
             }
             let deleted = sqlx::query(
                 "DELETE FROM token_collections tc \
@@ -1008,7 +1041,11 @@ pub async fn revert_udt_and_metadata_rows(
             .await?;
             if deleted.rows_affected() == 0 {
                 sqlx::query(
-                    "UPDATE token_collections SET cell_id = NULL, updated_at = NOW() WHERE sn = $1",
+                    "UPDATE token_collections \
+                     SET cell_id = NULL, creator_id = NULL, block_timestamp = NULL, \
+                         name = NULL, symbol = NULL, description = NULL, icon_url = NULL, \
+                         tags = '{}', updated_at = NOW() \
+                     WHERE sn = $1",
                 )
                 .bind(&ts.script_hash_hex)
                 .execute(&mut **db_tx)

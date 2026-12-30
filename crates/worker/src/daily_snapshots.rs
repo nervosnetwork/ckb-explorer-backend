@@ -104,7 +104,7 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
     //    Rebuilds BOTH affected `epoch_statistics` AND the contiguous range of `daily_statistics`
     //    from the earliest affected day through the latest generated day.
     let pending_forks = sqlx::query(
-        "SELECT id, epoch_number::bigint AS ep, block_timestamp::bigint AS bts \
+        "SELECT id, COALESCE(epoch_number, 0)::bigint AS ep, COALESCE(block_timestamp, 0)::bigint AS bts \
          FROM forked_events WHERE status = 0",
     )
     .fetch_all(pool)

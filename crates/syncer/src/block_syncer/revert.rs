@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use bigdecimal::BigDecimal;
 use ckb_explorer_core::Config;
 use sqlx::{PgConnection, Row};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Losslessly revert `tip` (the current local tip block) inside a single PostgreSQL transaction.
 /// Reconstructs exact forward deltas directly from PostgreSQL rows and projects them in
@@ -278,7 +278,14 @@ pub async fn revert_tip_block(
         .await?;
 
     // 6. Revert NervosDAO events (populates forward-signed dao_deposit/interest into `address_deltas`).
-    revert_dao(&mut db_tx, tip.id, &tip_tx_ids, &mut address_deltas).await?;
+    revert_dao(
+        &mut db_tx,
+        tip.id,
+        &tip_tx_ids,
+        &consumed_cells,
+        &mut address_deltas,
+    )
+    .await?;
 
     // 7. Apply exact `-delta` to `addresses` using the identical symmetric SQL helper!
     apply_address_deltas(&mut db_tx, &address_deltas, Direction::Backward).await?;
@@ -389,6 +396,18 @@ pub async fn revert_tip_block(
         .bind(&tip_tx_ids)
         .fetch_all(&mut *db_tx)
         .await?;
+        // Collect affected bitcoin_address_ids BEFORE deleting bitcoin_vouts so we can delete
+        // `btc_account_books` via `index_btc_account_books_on_bitcoin_address_id` (and skip
+        // completely on non-BTC blocks instead of full-scanning `btc_account_books`).
+        let affected_btc_addr_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT bitcoin_address_id FROM bitcoin_vouts \
+             WHERE (ckb_transaction_id = ANY($1) OR id = ANY($2)) \
+               AND bitcoin_address_id IS NOT NULL",
+        )
+        .bind(&tip_tx_ids)
+        .bind(&spent_vout_ids)
+        .fetch_all(&mut *db_tx)
+        .await?;
         if !spent_vout_ids.is_empty() {
             sqlx::query(
                 "UPDATE bitcoin_vouts SET status = 0, consumed_by_id = NULL, updated_at = NOW() \
@@ -414,10 +433,16 @@ pub async fn revert_tip_block(
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
-        sqlx::query("DELETE FROM btc_account_books WHERE ckb_transaction_id = ANY($1)")
+        if !affected_btc_addr_ids.is_empty() {
+            sqlx::query(
+                "DELETE FROM btc_account_books \
+                 WHERE bitcoin_address_id = ANY($1) AND ckb_transaction_id = ANY($2)",
+            )
+            .bind(&affected_btc_addr_ids)
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
+        }
     }
     sqlx::query("DELETE FROM uncle_blocks WHERE block_id = $1")
         .bind(tip.id)
@@ -473,10 +498,36 @@ pub async fn revert_tip_block(
 
     // 11. Reconcile pre-existing contracts (cleanup first-discovered rows / reverted role flips)
     //     and revert tokens AFTER cell resurrection so transferred/burned items restore from live cells!
+    let mut reverted_script_code_hashes: HashSet<Vec<u8>> = HashSet::new();
+    for c in &created_cells {
+        if let Ok(b) = hex::decode(c.lock_code_hash_hex.trim_start_matches("0x")) {
+            if b.len() == 32 {
+                reverted_script_code_hashes.insert(b);
+            }
+        }
+        if let Some(ts) = &c.type_script {
+            reverted_script_code_hashes.insert(ts.code_hash_bytes.clone());
+        }
+    }
+    for c in &consumed_cells {
+        if let Ok(b) = hex::decode(c.lock_code_hash_hex.trim_start_matches("0x")) {
+            if b.len() == 32 {
+                reverted_script_code_hashes.insert(b);
+            }
+        }
+        if let Some(tch) = &c.type_code_hash_hex {
+            if let Ok(b) = hex::decode(tch.trim_start_matches("0x")) {
+                if b.len() == 32 {
+                    reverted_script_code_hashes.insert(b);
+                }
+            }
+        }
+    }
     reconcile_reverted_preexisting_contracts(
         &mut db_tx,
         &preexisting_dep_contract_ids,
         &reverted_dep_contract_cell_ids,
+        &reverted_script_code_hashes,
     )
     .await?;
     revert_tokens(&mut db_tx, &tip_tx_ids).await?;

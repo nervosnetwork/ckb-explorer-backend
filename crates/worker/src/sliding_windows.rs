@@ -1,12 +1,14 @@
-use crate::watermarks::decode_hex_bytea;
+use crate::watermarks::{decode_hex_bytea, retry_on_deadlock};
 use anyhow::{Context, Result};
-use bigdecimal::BigDecimal;
+use ckb_explorer_core::Config;
+use ckb_explorer_syncer::codecs::{compute_token_collection_tags, compute_xudt_tags};
 use sqlx::{PgPool, Row};
 
-/// Refresh `udts.h24_ckb_transactions_count` in one set-based SQL update (replaces `UpdateH24CkbTransactionsCountOnUdtsWorker`).
+/// Refresh `udts.h24_ckb_transactions_count` in deterministic `id ASC` batches with `40P01` retry
+/// (replaces `UpdateH24CkbTransactionsCountOnUdtsWorker`).
 pub async fn refresh_udts_h24(pool: &PgPool) -> Result<u64> {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
-    let res = sqlx::query(
+    let changed: Vec<(i64, i64)> = sqlx::query_as(
         "WITH counts AS ( \
             SELECT ut.udt_id, COUNT(*)::bigint AS cnt \
             FROM udt_transactions ut \
@@ -14,26 +16,52 @@ pub async fn refresh_udts_h24(pool: &PgPool) -> Result<u64> {
             WHERE ct.tx_status = 2 AND ct.block_timestamp >= $1 \
             GROUP BY ut.udt_id \
          ) \
-         UPDATE udts u SET \
-            h24_ckb_transactions_count = COALESCE(c.cnt, 0), \
-            updated_at = NOW() \
-         FROM (SELECT u2.id, counts.cnt FROM udts u2 LEFT JOIN counts ON counts.udt_id = u2.id) c \
-         WHERE u.id = c.id \
-           AND COALESCE(u.h24_ckb_transactions_count, 0) IS DISTINCT FROM COALESCE(c.cnt, 0)",
+         SELECT u.id, COALESCE(counts.cnt, 0) AS new_cnt \
+         FROM udts u \
+         LEFT JOIN counts ON counts.udt_id = u.id \
+         WHERE COALESCE(u.h24_ckb_transactions_count, 0) IS DISTINCT FROM COALESCE(counts.cnt, 0) \
+         ORDER BY u.id ASC",
     )
     .bind(cutoff_ms)
-    .execute(pool)
+    .fetch_all(pool)
     .await
-    .context("failed to refresh udts.h24_ckb_transactions_count")?;
-    Ok(res.rows_affected())
+    .context("failed to compute udts.h24_ckb_transactions_count")?;
+
+    let mut total_updated = 0u64;
+    for chunk in changed.chunks(500) {
+        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+        let vals: Vec<i64> = chunk.iter().map(|(_, v)| *v).collect();
+        let n = retry_on_deadlock(|| {
+            let ids = &ids;
+            let vals = &vals;
+            async move {
+                let res = sqlx::query(
+                    "UPDATE udts u SET h24_ckb_transactions_count = v.cnt, updated_at = NOW() \
+                     FROM (SELECT id, cnt FROM UNNEST($1::bigint[], $2::bigint[]) AS t(id, cnt) ORDER BY id ASC) v \
+                     WHERE u.id = v.id \
+                       AND COALESCE(u.h24_ckb_transactions_count, 0) IS DISTINCT FROM v.cnt",
+                )
+                .bind(ids)
+                .bind(vals)
+                .execute(pool)
+                .await?;
+                Ok(res.rows_affected())
+            }
+        })
+        .await
+        .context("failed to refresh udts.h24_ckb_transactions_count")?;
+        total_updated += n;
+    }
+    Ok(total_updated)
 }
 
 /// Refresh `token_collections.h24_ckb_transactions_count` across the full 24h window
+/// in deterministic `id ASC` batches with `40P01` retry
 /// (replaces `UpdateH24CkbTransactionsCountOnCollectionsWorker` and fixes Ruby's bug that zeroed
 /// collections idle between 1h and 24h).
 pub async fn refresh_token_collections_h24(pool: &PgPool) -> Result<u64> {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
-    let res = sqlx::query(
+    let changed: Vec<(i64, i64)> = sqlx::query_as(
         "WITH counts AS ( \
             SELECT ti.collection_id, COUNT(DISTINCT tt.transaction_id)::bigint AS cnt \
             FROM token_transfers tt \
@@ -42,25 +70,134 @@ pub async fn refresh_token_collections_h24(pool: &PgPool) -> Result<u64> {
             WHERE ct.tx_status = 2 AND ct.block_timestamp >= $1 \
             GROUP BY ti.collection_id \
          ) \
-         UPDATE token_collections tc SET \
-            h24_ckb_transactions_count = COALESCE(c.cnt, 0), \
-            updated_at = NOW() \
-         FROM ( \
-            SELECT tc2.id, counts.cnt FROM token_collections tc2 \
-            LEFT JOIN counts ON counts.collection_id = tc2.id \
-         ) c \
-         WHERE tc.id = c.id \
-           AND COALESCE(tc.h24_ckb_transactions_count, 0) IS DISTINCT FROM COALESCE(c.cnt, 0)",
+         SELECT tc.id, COALESCE(counts.cnt, 0) AS new_cnt \
+         FROM token_collections tc \
+         LEFT JOIN counts ON counts.collection_id = tc.id \
+         WHERE COALESCE(tc.h24_ckb_transactions_count, 0) IS DISTINCT FROM COALESCE(counts.cnt, 0) \
+         ORDER BY tc.id ASC",
     )
     .bind(cutoff_ms)
-    .execute(pool)
+    .fetch_all(pool)
     .await
-    .context("failed to refresh token_collections.h24_ckb_transactions_count")?;
-    Ok(res.rows_affected())
+    .context("failed to compute token_collections.h24_ckb_transactions_count")?;
+
+    let mut total_updated = 0u64;
+    for chunk in changed.chunks(500) {
+        let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+        let vals: Vec<i64> = chunk.iter().map(|(_, v)| *v).collect();
+        let n = retry_on_deadlock(|| {
+            let ids = &ids;
+            let vals = &vals;
+            async move {
+                let res = sqlx::query(
+                    "UPDATE token_collections tc SET h24_ckb_transactions_count = v.cnt, updated_at = NOW() \
+                     FROM (SELECT id, cnt FROM UNNEST($1::bigint[], $2::bigint[]) AS t(id, cnt) ORDER BY id ASC) v \
+                     WHERE tc.id = v.id \
+                       AND COALESCE(tc.h24_ckb_transactions_count, 0) IS DISTINCT FROM v.cnt",
+                )
+                .bind(ids)
+                .bind(vals)
+                .execute(pool)
+                .await?;
+                Ok(res.rows_affected())
+            }
+        })
+        .await
+        .context("failed to refresh token_collections.h24_ckb_transactions_count")?;
+        total_updated += n;
+    }
+    Ok(total_updated)
 }
 
-/// Refresh `contracts.{h24_ckb_transactions_count, addresses_count, referring_cells_count, total_referring_cells_capacity, ckb_transactions_count}`
-/// for all live verified contracts (replaces `ContractStatisticWorker`).
+/// Lightweight hourly cutover sweep (matching legacy `XudtTagWorker` + `TokenCollectionTagWorker`,
+/// `LIMIT 100` each) so any published xUDT or `token_collection` created in the <1h window before
+/// Ruby retirement — or any legacy untagged CoTA collection — gets tagged promptly.
+pub async fn refresh_missing_tags(pool: &PgPool, cfg: &Config) -> Result<(usize, usize)> {
+    let untagged_udts = sqlx::query(
+        "SELECT u.id, u.type_hash, u.udt_type, u.symbol, u.args, u.issuer_address \
+         FROM udts u \
+         LEFT JOIN xudt_tags xt ON xt.udt_id = u.id \
+         WHERE u.udt_type IN (5, 6) AND u.published = true \
+           AND u.issuer_address IS NOT NULL AND xt.id IS NULL \
+         ORDER BY u.id ASC \
+         LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut tagged_udts = 0usize;
+    for r in untagged_udts {
+        let udt_id: i64 = r.try_get("id")?;
+        let type_hash: String = r.try_get("type_hash")?;
+        let udt_type: i32 = r.try_get("udt_type")?;
+        let symbol: Option<String> = r.try_get("symbol")?;
+        let args: String = r.try_get::<Option<String>, _>("args")?.unwrap_or_default();
+        let issuer_bytes: Option<Vec<u8>> = r.try_get("issuer_address")?;
+        let issuer_addr = issuer_bytes.and_then(|b| String::from_utf8(b).ok());
+        let tags = compute_xudt_tags(
+            symbol.as_deref(),
+            &args,
+            issuer_addr.as_deref(),
+            udt_type == 5,
+            cfg,
+        );
+        if let Ok(udt_id_i32) = i32::try_from(udt_id) {
+            sqlx::query(
+                "INSERT INTO xudt_tags (udt_id, udt_type_hash, tags, created_at, updated_at) \
+                 VALUES ($1, $2, $3, NOW(), NOW()) \
+                 ON CONFLICT (udt_id) DO UPDATE SET tags = EXCLUDED.tags, updated_at = NOW()",
+            )
+            .bind(udt_id_i32)
+            .bind(&type_hash)
+            .bind(&tags)
+            .execute(pool)
+            .await?;
+            tagged_udts += 1;
+        }
+    }
+
+    let untagged_colls = sqlx::query(
+        "SELECT tc.id, tc.name, a.address_hash \
+         FROM token_collections tc \
+         LEFT JOIN addresses a ON a.id = tc.creator_id \
+         WHERE COALESCE(cardinality(tc.tags), 0) = 0 \
+           AND tc.name IS NOT NULL AND tc.name != '' \
+         ORDER BY tc.id ASC \
+         LIMIT 100",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut tagged_colls = 0usize;
+    for r in untagged_colls {
+        let cid: i64 = r.try_get("id")?;
+        let name: String = r.try_get("name")?;
+        let creator_addr = r
+            .try_get::<Option<Vec<u8>>, _>("address_hash")?
+            .and_then(|b| String::from_utf8(b).ok());
+        let tags = compute_token_collection_tags(&name, creator_addr.as_deref(), cfg);
+        if !tags.is_empty() {
+            sqlx::query(
+                "UPDATE token_collections SET tags = $2, updated_at = NOW() \
+                 WHERE id = $1 AND COALESCE(cardinality(tags), 0) = 0",
+            )
+            .bind(cid)
+            .bind(&tags)
+            .execute(pool)
+            .await?;
+            tagged_colls += 1;
+        }
+    }
+
+    Ok((tagged_udts, tagged_colls))
+}
+
+/// Refresh `contracts.{h24_ckb_transactions_count, addresses_count}` for all live verified contracts
+/// (replaces the non-incremental portion of `ContractStatisticWorker`).
+///
+/// NOTE: `ckb_transactions_count`, `referring_cells_count`, and `total_referring_cells_capacity`
+/// are owned exclusively by `blocksyncer` (incrementally updated atomically on every apply/revert)
+/// so this periodic worker NEVER overwrites them with stale mid-query counts!
 pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
     let contracts = sqlx::query(
@@ -69,7 +206,8 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
                 COALESCE(c.is_type_script, false) AS is_type \
          FROM contracts c \
          JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
-         WHERE c.verified = true AND co.status = 0",
+         WHERE c.verified = true AND co.status = 0 \
+         ORDER BY c.id ASC",
     )
     .fetch_all(pool)
     .await
@@ -93,32 +231,24 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         .fetch_all(pool)
         .await?;
 
-        let (tx_count, h24_tx_count): (i64, i64) = if contract_cell_ids.is_empty() {
-            (0, 0)
+        let h24_tx_count: i64 = if contract_cell_ids.is_empty() {
+            0
         } else {
-            let total: i64 = sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT ckb_transaction_id)::bigint \
-                 FROM cell_dependencies WHERE contract_cell_id = ANY($1)",
-            )
-            .bind(&contract_cell_ids)
-            .fetch_one(pool)
-            .await?;
-
-            let h24: i64 = sqlx::query_scalar(
+            sqlx::query_scalar(
                 "SELECT COUNT(DISTINCT cd.ckb_transaction_id)::bigint \
                  FROM cell_dependencies cd \
                  JOIN ckb_transactions ct ON ct.id = cd.ckb_transaction_id \
                  WHERE cd.contract_cell_id = ANY($1) \
+                   AND cd.block_number IS NOT NULL \
                    AND ct.tx_status = 2 AND ct.block_timestamp >= $2",
             )
             .bind(&contract_cell_ids)
             .bind(cutoff_ms)
             .fetch_one(pool)
-            .await?;
-            (total, h24)
+            .await?
         };
 
-        // Referring live cells stats (matching Contract.referring_cells_query: if is_lock -> lock, elsif is_type -> type)
+        // Referring live cells distinct address count (matching Contract.referring_cells_query)
         let mut raw_hashes: Vec<Vec<u8>> = Vec::new();
         for h in [type_hash, data_hash].into_iter().flatten() {
             let hex_s = decode_hex_bytea(&h);
@@ -129,55 +259,47 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
             }
         }
 
-        let (ref_cells, ref_cap, addr_cnt): (i64, BigDecimal, i64) = if raw_hashes.is_empty() {
-            (0, BigDecimal::from(0u8), 0)
+        let addr_cnt: i64 = if raw_hashes.is_empty() {
+            0
         } else if is_lock {
-            let r = sqlx::query(
-                "SELECT COUNT(*)::bigint AS cnt, \
-                        COALESCE(SUM(co.capacity), 0)::numeric(30,0) AS cap, \
-                        COUNT(DISTINCT co.address_id)::bigint AS addrs \
+            sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT co.address_id)::bigint \
                  FROM cell_outputs co \
                  JOIN lock_scripts ls ON ls.id = co.lock_script_id \
                  WHERE co.status = 0 AND ls.code_hash = ANY($1)",
             )
             .bind(&raw_hashes)
             .fetch_one(pool)
-            .await?;
-            (r.try_get("cnt")?, r.try_get("cap")?, r.try_get("addrs")?)
+            .await?
         } else if is_type {
-            let r = sqlx::query(
-                "SELECT COUNT(*)::bigint AS cnt, \
-                        COALESCE(SUM(co.capacity), 0)::numeric(30,0) AS cap, \
-                        COUNT(DISTINCT co.address_id)::bigint AS addrs \
+            sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT co.address_id)::bigint \
                  FROM cell_outputs co \
                  JOIN type_scripts ts ON ts.id = co.type_script_id \
                  WHERE co.status = 0 AND ts.code_hash = ANY($1)",
             )
             .bind(&raw_hashes)
             .fetch_one(pool)
-            .await?;
-            (r.try_get("cnt")?, r.try_get("cap")?, r.try_get("addrs")?)
+            .await?
         } else {
-            (0, BigDecimal::from(0u8), 0)
+            0
         };
 
-        sqlx::query(
-            "UPDATE contracts SET \
-                ckb_transactions_count = $2, \
-                h24_ckb_transactions_count = $3, \
-                referring_cells_count = $4, \
-                total_referring_cells_capacity = $5, \
-                addresses_count = $6, \
-                updated_at = NOW() \
-             WHERE id = $1",
-        )
-        .bind(cid)
-        .bind(BigDecimal::from(tx_count))
-        .bind(h24_tx_count as i32)
-        .bind(BigDecimal::from(ref_cells))
-        .bind(&ref_cap)
-        .bind(addr_cnt as i32)
-        .execute(pool)
+        retry_on_deadlock(|| async {
+            sqlx::query(
+                "UPDATE contracts SET \
+                    h24_ckb_transactions_count = $2, \
+                    addresses_count = $3, \
+                    updated_at = NOW() \
+                 WHERE id = $1",
+            )
+            .bind(cid)
+            .bind(h24_tx_count as i32)
+            .bind(addr_cnt as i32)
+            .execute(pool)
+            .await
+            .map_err(anyhow::Error::from)
+        })
         .await?;
         updated += 1;
     }

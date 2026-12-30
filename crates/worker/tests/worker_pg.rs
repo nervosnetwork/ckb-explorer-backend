@@ -501,12 +501,25 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .await
     .unwrap();
 
+    // Seed canonical NervosDAO type script for live DAO cell lookup via `cell_outputs_live_type_script_id_idx`
+    let dao_ts_code = hex::decode(cfg.dao_type_hash.trim_start_matches("0x")).unwrap();
+    let dao_ts_id: i64 = sqlx::query_scalar(
+        "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ('0x', $1, 'type', $2, NOW(), NOW()) RETURNING id",
+    )
+    .bind(dao_ts_code.as_slice())
+    .bind(&cfg.dao_type_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     // Cell 2 of tx1: Live NervosDAO deposit (`cell_type = 1`, deposited at block 0 DAO)
     let dao_dep_cell_id: i64 = sqlx::query_scalar(
         "INSERT INTO cell_outputs \
             (capacity, ckb_transaction_id, status, address_id, block_id, tx_hash, cell_index, \
-             cell_type, block_timestamp, occupied_capacity, dao, lock_script_id, created_at, updated_at) \
-         VALUES (100000000000, $1, 0, $2, $3, $4, 2, 1, $5, 10200000000, $6, $7, NOW(), NOW()) \
+             cell_type, block_timestamp, occupied_capacity, dao, lock_script_id, type_script_id, \
+             type_hash, created_at, updated_at) \
+         VALUES (100000000000, $1, 0, $2, $3, $4, 2, 1, $5, 10200000000, $6, $7, $8, $9, NOW(), NOW()) \
          RETURNING id",
     )
     .bind(tx1_id)
@@ -516,6 +529,8 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .bind(BigDecimal::from(b0_ts_ms))
     .bind(&dao_b0)
     .bind(normal_ls_id)
+    .bind(dao_ts_id)
+    .bind(&cfg.dao_type_hash)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -757,8 +772,9 @@ async fn worker_all_8_groups_end_to_end_pg() {
     assert_eq!(c_h24, 1);
 
     // === 6. Group B-6: DAO Unclaimed Compensation + Average Deposit Time ===
-    // Regression check (P0 #14): seed a non-depositor address with stale non-zero unclaimed_compensation
-    // and verify refresh_unclaimed_compensation resets it to 0!
+    // Regression check (P0 #14 + Pass-5 P1 #12): seed a former depositor address with recent Phase-2
+    // withdrawal event & stale non-zero unclaimed_compensation, and verify refresh_unclaimed_compensation
+    // resets it to 0 WITHOUT full-scanning `addresses`!
     let stale_addr_id: i64 = sqlx::query_scalar(
         "INSERT INTO addresses (address_hash, lock_hash, is_depositor, unclaimed_compensation, visible, created_at, updated_at) \
          VALUES ($1, $2, false, 99999, true, NOW(), NOW()) RETURNING id",
@@ -768,7 +784,20 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    let (unclaimed, addrs_upd) = refresh_unclaimed_compensation(&pool)
+    sqlx::query(
+        "INSERT INTO dao_events \
+            (block_id, ckb_transaction_id, address_id, value, event_type, status, \
+             block_timestamp, cell_index, created_at, updated_at) \
+         VALUES ($1, $2, $3, 1000, 3, 1, $4, 0, NOW(), NOW())",
+    )
+    .bind(b1_id)
+    .bind(tx2_id)
+    .bind(stale_addr_id)
+    .bind(BigDecimal::from(recent_ts_ms))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (unclaimed, addrs_upd) = refresh_unclaimed_compensation(&pool, &cfg)
         .await
         .expect("refresh_unclaimed_compensation");
     assert_eq!(unclaimed, 4_490_000_000); // 5% of (1000 - 102) CKB

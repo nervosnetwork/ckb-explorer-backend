@@ -6,10 +6,12 @@ use std::collections::{HashMap, HashSet};
 pub const TX_STATUS_PENDING: i32 = 0;
 pub const TX_STATUS_PROPOSED: i32 = 1;
 pub const TX_STATUS_COMMITTED: i32 = 2;
+pub const TX_STATUS_REJECTED: i32 = 3;
 
 pub const CELL_STATUS_LIVE: i16 = 0;
 pub const CELL_STATUS_DEAD: i16 = 1;
 pub const CELL_STATUS_PENDING: i16 = 2;
+pub const CELL_STATUS_REJECTED: i16 = 3;
 
 pub const MINING_STATUS_MINED: i16 = 0;
 pub const MINING_STATUS_REVERTED: i16 = 2;

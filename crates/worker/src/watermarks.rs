@@ -65,6 +65,28 @@ pub async fn set_watermark(pool: &PgPool, task_name: &str, value: i64) -> Result
     Ok(())
 }
 
+/// Persist watermark inside an active PostgreSQL transaction so row writes, block-hash
+/// `FOR SHARE` checks, and watermark advancement commit atomically against concurrent reorgs.
+pub async fn set_watermark_in_tx(
+    db_tx: &mut sqlx::Transaction<'_, Postgres>,
+    task_name: &str,
+    value: i64,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO sync_watermarks (task_name, last_block_number, updated_at) \
+         VALUES ($1, $2, NOW()) \
+         ON CONFLICT (task_name) DO UPDATE SET \
+            last_block_number = EXCLUDED.last_block_number, \
+            updated_at = NOW()",
+    )
+    .bind(task_name)
+    .bind(value)
+    .execute(&mut **db_tx)
+    .await
+    .with_context(|| format!("failed to persist watermark for {task_name} in tx"))?;
+    Ok(())
+}
+
 /// Guard ensuring a PostgreSQL session advisory lock connection is NEVER returned to the pool
 /// still locked if the task panics or is cancelled/dropped before explicit unlock.
 struct AdvisoryLockGuard(Option<PoolConnection<Postgres>>);
@@ -156,6 +178,44 @@ pub fn decode_hex_bytea(b: &[u8]) -> String {
         }
     }
     format!("0x{}", hex::encode(b))
+}
+
+/// Retry a short PostgreSQL write operation up to 3 times if PostgreSQL reports deadlock (`40P01`).
+pub async fn retry_on_deadlock<F, Fut, T>(mut op: F) -> Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
+{
+    let mut attempt = 0u32;
+    loop {
+        match op().await {
+            Ok(v) => return Ok(v),
+            Err(err) => {
+                let is_deadlock = err
+                    .chain()
+                    .filter_map(|e| e.downcast_ref::<sqlx::Error>())
+                    .any(|se| {
+                        matches!(
+                            se,
+                            sqlx::Error::Database(db_err) if db_err.code().as_deref() == Some("40P01")
+                        )
+                    });
+                if is_deadlock && attempt < 3 {
+                    attempt += 1;
+                    let delay_ms = 100u64 << (attempt - 1);
+                    tracing::warn!(
+                        attempt,
+                        delay_ms,
+                        error = %err,
+                        "PostgreSQL deadlock (40P01) on periodic worker update; retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    continue;
+                }
+                return Err(err);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -1,13 +1,47 @@
-use crate::watermarks::decode_hex_bytea;
+use crate::watermarks::{decode_hex_bytea, get_watermark, set_watermark};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use ckb_explorer_core::Config;
+use ckb_explorer_syncer::advisory_lock::{with_advisory_lock, CKB_SYNCER_LOCK_NAME};
 use ckb_explorer_syncer::codecs::sanitize_bytes;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+const WATERMARK_SSRI_PROBE: &str = "ssri_contract_probe";
+
+/// Process-local exponential backoff cooldown for contract IDs whose SSRI probe failed with 5xx/timeout,
+/// so failing contracts can never monopolize the `LIMIT batch_limit` probe window and starve newer contracts.
+static FAILED_PROBE_COOLDOWN: OnceLock<Mutex<HashMap<i64, (u32, Instant)>>> = OnceLock::new();
+
+fn cooldown_map() -> &'static Mutex<HashMap<i64, (u32, Instant)>> {
+    FAILED_PROBE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn active_cooldown_ids() -> Vec<i64> {
+    let now = Instant::now();
+    let mut map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|_, (_, until)| *until > now);
+    map.keys().copied().collect()
+}
+
+fn record_probe_failure(contract_id: i64) {
+    let mut map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    let attempts = map.get(&contract_id).map(|(n, _)| *n + 1).unwrap_or(1);
+    let backoff_secs = (60u64 << attempts.saturating_sub(1).min(6)).min(3600);
+    map.insert(
+        contract_id,
+        (attempts, Instant::now() + Duration::from_secs(backoff_secs)),
+    );
+}
+
+fn clear_probe_failure(contract_id: i64) {
+    let mut map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    map.remove(&contract_id);
+}
 
 const GET_METHODS_HEX: &str = "0x58f02409de9de7b1";
 const UDT_NAME_HEX: &str = "0xc78a67cec2fcc54f";
@@ -231,30 +265,57 @@ pub fn parse_ssri_methods_content(content: &str) -> Vec<String> {
     out
 }
 
-/// Poll up to `batch_limit` contracts not yet recorded in `ssri_contracts`, probe SSRI RPC,
-/// insert `ssri_contracts`, and retroactively backfill UDT/cells if `is_udt`.
+/// Poll up to `batch_limit` contracts past the forward watermark not yet recorded in `ssri_contracts`,
+/// probe SSRI RPC, insert `ssri_contracts`, and retroactively backfill UDT/cells if `is_udt`.
+///
+/// On first run (e.g. Mainnet cutover from Ruby), initializes the forward watermark from
+/// `COALESCE((SELECT MAX(contract_id) FROM ssri_contracts), 0)` so thousands of legacy pre-SSRI
+/// contracts never head-of-line starve newly deployed SSRI contracts, while still starting at 0
+/// on fresh/test databases.
 pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     pool: &PgPool,
     client: &C,
     batch_limit: i64,
 ) -> Result<usize> {
+    let min_contract_id = match get_watermark(pool, WATERMARK_SSRI_PROBE).await? {
+        Some(n) => n,
+        None => {
+            let init: i64 = sqlx::query_scalar(
+                "SELECT COALESCE((SELECT MAX(contract_id) FROM ssri_contracts), 0)",
+            )
+            .fetch_one(pool)
+            .await?;
+            set_watermark(pool, WATERMARK_SSRI_PROBE, init).await?;
+            init
+        }
+    };
+
+    let skip_ids = active_cooldown_ids();
     let rows = sqlx::query(
         "SELECT c.id AS contract_id, c.type_hash, c.data_hash, c.hash_type, \
                 co.tx_hash, co.cell_index \
          FROM contracts c \
          LEFT JOIN ssri_contracts sc ON sc.contract_id = c.id \
          JOIN cell_outputs co ON co.id = c.deployed_cell_output_id AND co.status IN (0, 1) \
-         WHERE sc.id IS NULL AND (c.type_hash IS NOT NULL OR c.data_hash IS NOT NULL) \
+         WHERE c.id > $2 \
+           AND sc.id IS NULL \
+           AND (c.type_hash IS NOT NULL OR c.data_hash IS NOT NULL) \
+           AND NOT (c.id = ANY($3)) \
          ORDER BY c.id ASC \
          LIMIT $1",
     )
     .bind(batch_limit)
+    .bind(min_contract_id)
+    .bind(&skip_ids)
     .fetch_all(pool)
     .await?;
 
     let mut probed = 0usize;
     let mut probe_failures = 0usize;
     let mut last_probe_err: Option<anyhow::Error> = None;
+    let mut contiguous_watermark = min_contract_id;
+    let mut had_gap_in_batch = !skip_ids.is_empty();
+
     for r in &rows {
         let contract_id: i64 = r.try_get("contract_id")?;
         let type_hash: Option<Vec<u8>> = r.try_get("type_hash")?;
@@ -276,19 +337,24 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
             continue;
         };
 
-        // Do not insert `is_udt = false` on transport/5xx errors, AND continue past a single
-        // failing contract so one bad ELF never head-of-line starves newer contracts or backfill.
+        // Do not insert `is_udt = false` on transport/5xx errors, AND put failing contracts into
+        // exponential cooldown so bad ELFs never head-of-line starve newer contracts or backfill.
         let methods = match client.fetch_methods(&tx_hash_hex, cell_index).await {
-            Ok(m) => m,
+            Ok(m) => {
+                clear_probe_failure(contract_id);
+                m
+            }
             Err(err) => {
                 tracing::warn!(
                     contract_id,
                     tx_hash = %tx_hash_hex,
                     cell_index,
                     error = %err,
-                    "SSRI fetch_methods failed for contract; continuing with remaining contracts"
+                    "SSRI fetch_methods failed for contract; putting in cooldown and continuing"
                 );
+                record_probe_failure(contract_id);
                 probe_failures += 1;
+                had_gap_in_batch = true;
                 last_probe_err = Some(err);
                 continue;
             }
@@ -311,6 +377,13 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
         .await?;
 
         probed += 1;
+        if !had_gap_in_batch {
+            contiguous_watermark = contract_id;
+        }
+    }
+
+    if contiguous_watermark > min_contract_id {
+        set_watermark(pool, WATERMARK_SSRI_PROBE, contiguous_watermark).await?;
     }
 
     // Backfill ALL `is_udt = true` SSRI contracts (both newly probed and previously probed)
@@ -377,7 +450,8 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         return Ok(());
     };
     let scripts = sqlx::query(
-        "SELECT id, args, script_hash FROM type_scripts WHERE code_hash = $1 AND hash_type = $2",
+        "SELECT id, args, script_hash FROM type_scripts \
+         WHERE code_hash = $1 AND hash_type = $2 AND script_hash IS NOT NULL",
     )
     .bind(&code_hash_raw)
     .bind(hash_type)
@@ -399,11 +473,11 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         }
 
         let first_live = sqlx::query(
-            "SELECT co.ckb_transaction_id, co.block_timestamp::bigint AS bts, a.address_hash \
+            "SELECT co.ckb_transaction_id, COALESCE(co.block_timestamp, 0)::bigint AS bts, a.address_hash \
              FROM cell_outputs co \
              JOIN addresses a ON a.id = co.address_id::bigint \
              WHERE co.status = 0 AND co.type_script_id = $1 \
-             ORDER BY co.block_timestamp ASC LIMIT 1",
+             ORDER BY co.block_timestamp ASC NULLS LAST LIMIT 1",
         )
         .bind(ts_id)
         .fetch_optional(pool)
@@ -438,129 +512,160 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
             }
         };
 
-        let mut db_tx = pool.begin().await?;
+        // Acquire the global `"CkbSyncer"` advisory lock ONLY for the short DB-only backfill
+        // transaction (zero HTTP inside the lock!) so `cell_outputs` / `udt_accounts` / `udts`
+        // reclassification can NEVER deadlock or race with `blocksyncer` under READ COMMITTED.
+        let code_hash_raw_c = code_hash_raw.clone();
+        let hash_type_c = hash_type.to_string();
+        let args_c = args.clone();
+        let script_hash_c = script_hash.clone();
+        let issuer_addr_c = issuer_addr_bytes.clone();
+        with_advisory_lock(pool, CKB_SYNCER_LOCK_NAME, |mut conn| async move {
+            let outcome: Result<()> = async {
+                let mut db_tx = sqlx::Connection::begin(&mut *conn).await?;
 
-        // Tag first tx with "ssri"
-        sqlx::query(
-            "UPDATE ckb_transactions \
-             SET tags = CASE WHEN 'ssri' = ANY(tags) THEN tags ELSE array_append(tags, 'ssri') END, \
-                 updated_at = NOW() \
-             WHERE id = $1 AND tx_status = 2",
-        )
-        .bind(first_tx_id)
-        .execute(&mut *db_tx)
+                // Re-check inside `"CkbSyncer"` lock in case another pass already inserted it.
+                let already: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM udts WHERE type_hash = $1)",
+                )
+                .bind(&script_hash_c)
+                .fetch_one(&mut *db_tx)
+                .await?;
+                if already {
+                    return Ok(());
+                }
+
+                // Tag first tx with "ssri"
+                sqlx::query(
+                    "UPDATE ckb_transactions \
+                     SET tags = CASE WHEN 'ssri' = ANY(tags) THEN tags ELSE array_append(tags, 'ssri') END, \
+                         updated_at = NOW() \
+                     WHERE id = $1 AND tx_status = 2",
+                )
+                .bind(first_tx_id)
+                .execute(&mut *db_tx)
+                .await?;
+
+                let udt_id: i64 = sqlx::query_scalar(
+                    "INSERT INTO udts \
+                        (type_hash, udt_type, published, code_hash, hash_type, args, full_name, symbol, \
+                         decimal, icon_file, block_timestamp, issuer_address, created_at, updated_at) \
+                     VALUES ($1, 8, true, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()) \
+                     ON CONFLICT (type_hash) DO UPDATE SET updated_at = NOW() \
+                     RETURNING id",
+                )
+                .bind(&script_hash_c)
+                .bind(&code_hash_raw_c)
+                .bind(&hash_type_c)
+                .bind(&args_c)
+                .bind(&udt_info.name)
+                .bind(&udt_info.symbol)
+                .bind(udt_info.decimal)
+                .bind(&udt_info.icon)
+                .bind(first_bts)
+                .bind(&issuer_addr_c)
+                .fetch_one(&mut *db_tx)
+                .await?;
+
+                // Retroactively reclassify live cells in deterministic `id ASC` order.
+                let live_cells = sqlx::query(
+                    "SELECT co.id, co.ckb_transaction_id, co.address_id::bigint AS addr_id, cd.data \
+                     FROM cell_outputs co \
+                     LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+                     WHERE co.status = 0 AND co.type_script_id = $1 \
+                     ORDER BY co.id ASC",
+                )
+                .bind(ts_id)
+                .fetch_all(&mut *db_tx)
+                .await?;
+
+                let mut addr_totals: HashMap<i64, BigDecimal> = HashMap::new();
+                for c in live_cells {
+                    let cid: i64 = c.try_get("id")?;
+                    let tx_id: i64 = c.try_get("ckb_transaction_id")?;
+                    let addr_id: i64 = c.try_get("addr_id")?;
+                    let data: Option<Vec<u8>> = c.try_get("data")?;
+                    let amount: u128 = data
+                        .as_deref()
+                        .filter(|b| b.len() >= 16)
+                        .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
+                        .unwrap_or(0);
+                    let amount_bd = BigDecimal::from(amount);
+                    *addr_totals
+                        .entry(addr_id)
+                        .or_insert_with(|| BigDecimal::from(0u8)) += &amount_bd;
+
+                    sqlx::query(
+                        "UPDATE cell_outputs SET cell_type = 20, udt_amount = $2, updated_at = NOW() \
+                         WHERE id = $1 AND status = 0",
+                    )
+                    .bind(cid)
+                    .bind(&amount_bd)
+                    .execute(&mut *db_tx)
+                    .await?;
+
+                    sqlx::query(
+                        "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $2) \
+                         ON CONFLICT (udt_id, ckb_transaction_id) DO NOTHING",
+                    )
+                    .bind(udt_id)
+                    .bind(tx_id)
+                    .execute(&mut *db_tx)
+                    .await?;
+                }
+
+                let mut sorted_addrs: Vec<(i64, BigDecimal)> = addr_totals.into_iter().collect();
+                sorted_addrs.sort_by_key(|(aid, _)| *aid);
+
+                for (addr_id, total_amt) in sorted_addrs {
+                    sqlx::query(
+                        "INSERT INTO udt_accounts \
+                            (address_id, udt_type, full_name, symbol, decimal, published, code_hash, \
+                             type_hash, amount, udt_id, created_at, updated_at) \
+                         VALUES ($1, 8, $2, $3, $4, true, $5, $6, $7, $8, NOW(), NOW()) \
+                         ON CONFLICT (type_hash, address_id) DO UPDATE SET \
+                            udt_type = EXCLUDED.udt_type, \
+                            full_name = EXCLUDED.full_name, \
+                            symbol = EXCLUDED.symbol, \
+                            decimal = EXCLUDED.decimal, \
+                            published = EXCLUDED.published, \
+                            code_hash = EXCLUDED.code_hash, \
+                            udt_id = EXCLUDED.udt_id, \
+                            amount = EXCLUDED.amount, \
+                            updated_at = NOW()",
+                    )
+                    .bind(addr_id)
+                    .bind(&udt_info.name)
+                    .bind(&udt_info.symbol)
+                    .bind(udt_info.decimal)
+                    .bind(&code_hash_raw_c)
+                    .bind(&script_hash_c)
+                    .bind(&total_amt)
+                    .bind(udt_id)
+                    .execute(&mut *db_tx)
+                    .await?;
+                }
+
+                // Refresh udt totals
+                sqlx::query(
+                    "UPDATE udts u SET \
+                        total_amount = COALESCE((SELECT SUM(amount) FROM udt_accounts WHERE type_hash = u.type_hash), 0), \
+                        addresses_count = (SELECT COUNT(*)::bigint FROM udt_accounts WHERE type_hash = u.type_hash), \
+                        ckb_transactions_count = (SELECT COUNT(*)::bigint FROM udt_transactions WHERE udt_id = u.id), \
+                        updated_at = NOW() \
+                     WHERE u.id = $1",
+                )
+                .bind(udt_id)
+                .execute(&mut *db_tx)
+                .await?;
+
+                db_tx.commit().await?;
+                Ok(())
+            }
+            .await;
+            (conn, outcome)
+        })
         .await?;
-
-        let udt_id: i64 = sqlx::query_scalar(
-            "INSERT INTO udts \
-                (type_hash, udt_type, published, code_hash, hash_type, args, full_name, symbol, \
-                 decimal, icon_file, block_timestamp, issuer_address, created_at, updated_at) \
-             VALUES ($1, 8, true, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()) \
-             ON CONFLICT (type_hash) DO UPDATE SET updated_at = NOW() \
-             RETURNING id",
-        )
-        .bind(&script_hash)
-        .bind(&code_hash_raw)
-        .bind(hash_type)
-        .bind(&args)
-        .bind(&udt_info.name)
-        .bind(&udt_info.symbol)
-        .bind(udt_info.decimal)
-        .bind(&udt_info.icon)
-        .bind(first_bts)
-        .bind(&issuer_addr_bytes)
-        .fetch_one(&mut *db_tx)
-        .await?;
-
-        // Retroactively reclassify live cells for this type_script as cell_type = 20 ("ssri")
-        let live_cells = sqlx::query(
-            "SELECT co.id, co.ckb_transaction_id, co.address_id::bigint AS addr_id, cd.data \
-             FROM cell_outputs co \
-             LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-             WHERE co.status = 0 AND co.type_script_id = $1",
-        )
-        .bind(ts_id)
-        .fetch_all(&mut *db_tx)
-        .await?;
-
-        let mut addr_totals: HashMap<i64, BigDecimal> = HashMap::new();
-        for c in live_cells {
-            let cid: i64 = c.try_get("id")?;
-            let tx_id: i64 = c.try_get("ckb_transaction_id")?;
-            let addr_id: i64 = c.try_get("addr_id")?;
-            let data: Option<Vec<u8>> = c.try_get("data")?;
-            let amount: u128 = data
-                .as_deref()
-                .filter(|b| b.len() >= 16)
-                .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
-                .unwrap_or(0);
-            let amount_bd = BigDecimal::from(amount);
-            *addr_totals
-                .entry(addr_id)
-                .or_insert_with(|| BigDecimal::from(0u8)) += &amount_bd;
-
-            sqlx::query(
-                "UPDATE cell_outputs SET cell_type = 20, udt_amount = $2, updated_at = NOW() \
-                 WHERE id = $1 AND status = 0",
-            )
-            .bind(cid)
-            .bind(&amount_bd)
-            .execute(&mut *db_tx)
-            .await?;
-
-            sqlx::query(
-                "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $2) \
-                 ON CONFLICT (udt_id, ckb_transaction_id) DO NOTHING",
-            )
-            .bind(udt_id)
-            .bind(tx_id)
-            .execute(&mut *db_tx)
-            .await?;
-        }
-
-        for (addr_id, total_amt) in addr_totals {
-            sqlx::query(
-                "INSERT INTO udt_accounts \
-                    (address_id, udt_type, full_name, symbol, decimal, published, code_hash, \
-                     type_hash, amount, udt_id, created_at, updated_at) \
-                 VALUES ($1, 8, $2, $3, $4, true, $5, $6, $7, $8, NOW(), NOW()) \
-                 ON CONFLICT (type_hash, address_id) DO UPDATE SET \
-                    udt_type = EXCLUDED.udt_type, \
-                    full_name = EXCLUDED.full_name, \
-                    symbol = EXCLUDED.symbol, \
-                    decimal = EXCLUDED.decimal, \
-                    published = EXCLUDED.published, \
-                    code_hash = EXCLUDED.code_hash, \
-                    udt_id = EXCLUDED.udt_id, \
-                    amount = EXCLUDED.amount, \
-                    updated_at = NOW()",
-            )
-            .bind(addr_id)
-            .bind(&udt_info.name)
-            .bind(&udt_info.symbol)
-            .bind(udt_info.decimal)
-            .bind(&code_hash_raw)
-            .bind(&script_hash)
-            .bind(&total_amt)
-            .bind(udt_id)
-            .execute(&mut *db_tx)
-            .await?;
-        }
-
-        // Refresh udt totals
-        sqlx::query(
-            "UPDATE udts u SET \
-                total_amount = COALESCE((SELECT SUM(amount) FROM udt_accounts WHERE type_hash = u.type_hash), 0), \
-                addresses_count = (SELECT COUNT(*)::bigint FROM udt_accounts WHERE type_hash = u.type_hash), \
-                ckb_transactions_count = (SELECT COUNT(*)::bigint FROM udt_transactions WHERE udt_id = u.id), \
-                updated_at = NOW() \
-             WHERE u.id = $1",
-        )
-        .bind(udt_id)
-        .execute(&mut *db_tx)
-        .await?;
-
-        db_tx.commit().await?;
     }
     Ok(())
 }

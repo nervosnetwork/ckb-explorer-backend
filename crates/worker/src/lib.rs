@@ -22,7 +22,7 @@ use crate::periodic_stats::{
     refresh_statistic_info_hourly, refresh_udt_holder_allocations,
 };
 use crate::sliding_windows::{
-    refresh_contracts_stats, refresh_token_collections_h24, refresh_udts_h24,
+    refresh_contracts_stats, refresh_missing_tags, refresh_token_collections_h24, refresh_udts_h24,
 };
 use crate::ssri::{run_ssri_probe_step, HttpSsriProbeClient};
 use crate::watermarks::{ensure_watermarks_table, try_with_task_lock};
@@ -280,6 +280,7 @@ pub async fn run_worker() -> Result<()> {
     // --- Group B-5: Unified 24h sliding windows (every 1h) + contract stats (every 6h) ---
     {
         let p = pool.clone();
+        let c = cfg.clone();
         handles.push(spawn_periodic(
             "sliding_windows_h24",
             Duration::from_secs(30),
@@ -288,12 +289,16 @@ pub async fn run_worker() -> Result<()> {
             lock_pool.clone(),
             move || {
                 let p = p.clone();
+                let c = c.clone();
                 async move {
                     let u = refresh_udts_h24(&p).await?;
                     let tc = refresh_token_collections_h24(&p).await?;
+                    let (tu, tcol) = refresh_missing_tags(&p, &c).await?;
                     tracing::info!(
                         udts_updated = u,
                         collections_updated = tc,
+                        tagged_udts = tu,
+                        tagged_collections = tcol,
                         "sliding_windows_h24 completed"
                     );
                     Ok(())
@@ -323,6 +328,7 @@ pub async fn run_worker() -> Result<()> {
     // --- Group B-6: DAO unclaimed compensation (1h) + average deposit time (6h) ---
     {
         let p = pool.clone();
+        let c = cfg.clone();
         handles.push(spawn_periodic(
             "dao_unclaimed_compensation",
             Duration::from_secs(35),
@@ -331,8 +337,9 @@ pub async fn run_worker() -> Result<()> {
             lock_pool.clone(),
             move || {
                 let p = p.clone();
+                let c = c.clone();
                 async move {
-                    let (total, addrs) = refresh_unclaimed_compensation(&p).await?;
+                    let (total, addrs) = refresh_unclaimed_compensation(&p, &c).await?;
                     tracing::info!(
                         total_unclaimed = %total,
                         depositors_updated = addrs,

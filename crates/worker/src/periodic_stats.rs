@@ -466,11 +466,21 @@ async fn fetch_filtered_blockchain_info(ckb_node_url: &str) -> Result<String> {
         .json(&json!({"id": 1, "jsonrpc": "2.0", "method": "get_blockchain_info", "params": []}))
         .send()
         .await?;
+    if !resp.status().is_success() {
+        return Err(anyhow!(
+            "get_blockchain_info returned HTTP {}",
+            resp.status()
+        ));
+    }
     let val: Value = resp.json().await?;
+    if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
+        return Err(anyhow!("get_blockchain_info RPC error: {err}"));
+    }
     let mut result = val
         .get("result")
+        .filter(|v| v.is_object())
         .cloned()
-        .ok_or_else(|| anyhow!("missing result in get_blockchain_info"))?;
+        .ok_or_else(|| anyhow!("missing object result in get_blockchain_info"))?;
     if let Some(alerts) = result.get_mut("alerts").and_then(|v| v.as_array_mut()) {
         alerts.retain(|a| {
             a.get("message").and_then(|m| m.as_str()) != Some(IGNORED_CKB_ALERT_MSG)

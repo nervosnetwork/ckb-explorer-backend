@@ -248,9 +248,39 @@ pub async fn revert_tokens(
                     .bind(item_id)
                     .execute(&mut **db_tx)
                     .await?;
+            } else if type_script_id.is_none() {
+                // Off-chain / CoTA NFT (`type_script_id IS NULL`): restore owner & status from the
+                // latest remaining `token_transfers` row rather than erroneously marking it burnt!
+                let last_transfer = sqlx::query(
+                    "SELECT to_id, action FROM token_transfers \
+                     WHERE item_id = $1 \
+                     ORDER BY id DESC LIMIT 1",
+                )
+                .bind(checked_i32(item_id, "token_transfers.item_id")?)
+                .fetch_optional(&mut **db_tx)
+                .await?;
+                if let Some(lt) = last_transfer {
+                    let prev_owner: Option<i32> = lt.try_get("to_id")?;
+                    let prev_action: i32 = lt.try_get("action")?;
+                    let restored_status = if prev_action == TOKEN_TRANSFER_DESTRUCTION {
+                        TOKEN_ITEM_BURNT
+                    } else {
+                        TOKEN_ITEM_NORMAL
+                    };
+                    sqlx::query(
+                        "UPDATE token_items \
+                         SET owner_id = COALESCE($2, owner_id), status = $3, updated_at = NOW() \
+                         WHERE id = $1",
+                    )
+                    .bind(item_id)
+                    .bind(prev_owner)
+                    .bind(restored_status)
+                    .execute(&mut **db_tx)
+                    .await?;
+                }
             } else {
-                // Reverted a re-mint of a previously burnt item: restore `status = burnt` AND
-                // restore `cell_id`/`owner_id` from the latest remaining dead cell if present.
+                // Reverted a re-mint of a previously burnt on-chain item: restore `status = burnt`
+                // AND restore `cell_id`/`owner_id` from the latest remaining dead cell if present.
                 let prior_dead = if let Some(ts_id) = type_script_id {
                     sqlx::query(
                         "SELECT id, address_id::bigint AS addr_id \

@@ -263,10 +263,12 @@ pub async fn apply_dao(
     }
 
     // 3. Phase-2 interest events (consuming `nervos_dao_withdrawing` inputs)
+    let mut phase2_addr_ids: Vec<i64> = Vec::new();
     for cell in consumed_cells
         .iter()
         .filter(|c| c.cell_type == CellType::NervosDaoWithdrawing)
     {
+        phase2_addr_ids.push(cell.address_id);
         let interest = compute_withdrawing_cell_interest(db_tx, cell).await?;
         address_deltas.entry(cell.address_id).or_default().interest += interest as i128;
         claimed_delta += interest as i128;
@@ -386,6 +388,28 @@ pub async fn apply_dao(
     .await
     .context("failed to update dao_contracts")?;
 
+    // 5. Immediately zero `addresses.unclaimed_compensation` for Phase-2 withdrawers that now have
+    //    0 remaining live DAO cells, so hourly `dao_metrics` never needs a full Seq Scan of `addresses`.
+    if !phase2_addr_ids.is_empty() {
+        phase2_addr_ids.sort_unstable();
+        phase2_addr_ids.dedup();
+        for aid in phase2_addr_ids {
+            sqlx::query(
+                "UPDATE addresses SET unclaimed_compensation = 0, updated_at = NOW() \
+                 WHERE id = $1 \
+                   AND COALESCE(unclaimed_compensation, 0) != 0 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM cell_outputs \
+                       WHERE status = 0 AND address_id = $2 AND cell_type IN (1, 2) \
+                   )",
+            )
+            .bind(aid)
+            .bind(BigDecimal::from(aid))
+            .execute(&mut **db_tx)
+            .await?;
+        }
+    }
+
     Ok(())
 }
 
@@ -395,6 +419,7 @@ pub async fn revert_dao(
     db_tx: &mut Transaction<'_, Postgres>,
     tip_block_id: i64,
     tip_tx_ids: &[i64],
+    consumed_cells: &[ConsumedCellInfo],
     address_deltas: &mut HashMap<i64, AddressDelta>,
 ) -> Result<()> {
     let rows = sqlx::query(
@@ -443,13 +468,30 @@ pub async fn revert_dao(
     }
 
     // Clear consumed markers on prior deposit/withdraw events consumed by this block's txs.
+    // Scope by `prev_block_id`s from DAO `consumed_cells` so PG uses `index_dao_events_on_block_id`
+    // instead of a full Seq Scan on `dao_events`.
     if !tip_tx_ids.is_empty() {
+        let mut prev_block_ids: Vec<i64> = consumed_cells
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c.cell_type,
+                    CellType::NervosDaoDeposit | CellType::NervosDaoWithdrawing
+                )
+            })
+            .map(|c| c.prev_block_id)
+            .collect();
+        prev_block_ids.push(tip_block_id);
+        prev_block_ids.sort_unstable();
+        prev_block_ids.dedup();
+
         sqlx::query(
             "UPDATE dao_events \
              SET consumed_transaction_id = NULL, consumed_block_timestamp = NULL, updated_at = NOW() \
-             WHERE consumed_transaction_id = ANY($1)",
+             WHERE block_id = ANY($2) AND consumed_transaction_id = ANY($1)",
         )
         .bind(tip_tx_ids)
+        .bind(&prev_block_ids)
         .execute(&mut **db_tx)
         .await
         .context("failed to clear consumed_transaction_id on reverted dao_events")?;

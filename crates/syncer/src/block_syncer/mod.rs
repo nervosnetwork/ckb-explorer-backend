@@ -389,6 +389,13 @@ pub async fn run_block_syncer() -> Result<()> {
 
     let pool = PgPoolOptions::new()
         .max_connections(cfg.db_max_connections.max(4))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                sqlx::Executor::execute(conn, "SET TIME ZONE 'UTC'; SET statement_timeout = 0;")
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&db_url)
         .await
         .context("failed to connect blocksyncer to PostgreSQL")?;

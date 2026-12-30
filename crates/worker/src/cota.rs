@@ -1,9 +1,9 @@
-use crate::watermarks::{get_watermark, set_watermark};
+use crate::watermarks::{get_watermark, set_watermark, set_watermark_in_tx};
 use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use ckb_explorer_core::external::{address_to_lock_hash, bech32_decode, ckb2021_address, payload_script_for_hrp};
 use ckb_explorer_core::Config;
-use ckb_explorer_syncer::codecs::{hex_to_bigdecimal, sanitize_string};
+use ckb_explorer_syncer::codecs::{compute_token_collection_tags, hex_to_bigdecimal, sanitize_string};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::HashSet;
@@ -55,11 +55,20 @@ impl CotaRpcClient for HttpCotaClient {
             .send()
             .await
             .with_context(|| format!("CoTA RPC {method} failed"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "CoTA RPC {method} returned HTTP {}",
+                resp.status()
+            ));
+        }
         let val: Value = resp.json().await?;
         if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
             return Err(anyhow!("CoTA RPC {method} error: {err}"));
         }
-        Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        val.get("result")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .ok_or_else(|| anyhow!("CoTA RPC {method} response missing non-null 'result'"))
     }
 }
 
@@ -90,19 +99,25 @@ pub async fn run_cota_step<C: CotaRpcClient>(
     let last_block = match get_watermark(pool, WATERMARK_COTA_DETECT).await? {
         Some(n) => n,
         None => {
-            let init: i64 = sqlx::query_scalar(
-                "SELECT COALESCE( \
-                    (SELECT MAX(ct.block_number) FROM token_transfers tt \
+            let init = if let Ok(v) = std::env::var("COTA_START_BLOCK") {
+                v.trim().parse::<i64>().unwrap_or(tip).min(tip)
+            } else {
+                // Clamp first-run cutover lookback to at most 10,000 blocks behind tip so an idle
+                // CoTA history never triggers an unindexed full 4-table scan or a multi-hour catch-up.
+                let min_lookback = tip.saturating_sub(10_000);
+                let recent_max: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(ct.block_number) \
+                     FROM ckb_transactions ct \
+                     JOIN token_transfers tt ON tt.transaction_id = ct.id \
                      JOIN token_items ti ON ti.id = tt.item_id \
                      JOIN token_collections tc ON tc.id = ti.collection_id \
-                     JOIN ckb_transactions ct ON ct.id = tt.transaction_id AND ct.tx_status = 2 \
-                     WHERE tc.standard = 'cota'), \
-                    $1 \
-                 )",
-            )
-            .bind(tip)
-            .fetch_one(pool)
-            .await?;
+                     WHERE ct.tx_status = 2 AND ct.block_number >= $1 AND tc.standard = 'cota'",
+                )
+                .bind(min_lookback)
+                .fetch_one(pool)
+                .await?;
+                recent_max.unwrap_or(tip)
+            };
             set_watermark(pool, WATERMARK_COTA_DETECT, init).await?;
             init
         }
@@ -140,6 +155,16 @@ pub async fn run_cota_step<C: CotaRpcClient>(
     let mut processed = 0usize;
 
     for block_num in (last_block + 1)..=end_block {
+        let block_meta: Option<(i64, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, block_hash FROM blocks WHERE number = $1 LIMIT 1",
+        )
+        .bind(block_num)
+        .fetch_optional(pool)
+        .await?;
+        let Some((block_id, block_hash)) = block_meta else {
+            break;
+        };
+
         // Quick DB check: query CoTA Aggregator if this block contains cota_registry (9) or cota_regular (10)
         // cells in EITHER outputs OR inputs.
         let has_cota: bool = sqlx::query_scalar(
@@ -159,7 +184,20 @@ pub async fn run_cota_step<C: CotaRpcClient>(
         .await?;
 
         if !has_cota {
-            set_watermark(pool, WATERMARK_COTA_DETECT, block_num).await?;
+            let mut db_tx = pool.begin().await?;
+            let still_canonical: Option<i64> = sqlx::query_scalar(
+                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+            )
+            .bind(block_id)
+            .bind(block_num)
+            .bind(&block_hash)
+            .fetch_optional(&mut *db_tx)
+            .await?;
+            if still_canonical.is_none() {
+                break;
+            }
+            set_watermark_in_tx(&mut db_tx, WATERMARK_COTA_DETECT, block_num).await?;
+            db_tx.commit().await?;
             processed += 1;
             continue;
         }
@@ -179,12 +217,24 @@ pub async fn run_cota_step<C: CotaRpcClient>(
             return Ok(CotaStepOutcome::AggregatorLagging);
         }
 
-        if let Some(txs) = res.get("transactions").and_then(|v| v.as_array()) {
-            if !txs.is_empty() {
-                import_cota_transactions(pool, cfg, client, txs).await?;
-            }
+        let txs_slice = res
+            .get("transactions")
+            .and_then(|v| v.as_array())
+            .map(|v| v.as_slice())
+            .unwrap_or(&[]);
+        let committed = import_cota_transactions(
+            pool,
+            cfg,
+            client,
+            block_id,
+            block_num,
+            &block_hash,
+            txs_slice,
+        )
+        .await?;
+        if !committed {
+            break;
         }
-        set_watermark(pool, WATERMARK_COTA_DETECT, block_num).await?;
         processed += 1;
     }
 
@@ -319,12 +369,35 @@ async fn import_cota_transactions<C: CotaRpcClient>(
     pool: &PgPool,
     cfg: &Config,
     client: &C,
+    block_id: i64,
+    block_num: i64,
+    block_hash: &[u8],
     txs: &[Value],
-) -> Result<()> {
+) -> Result<bool> {
     // Pre-fetch all unknown CoTA collection metadata over HTTP BEFORE opening the PG write tx.
-    let prefetched = prefetch_unknown_cota_collections(pool, client, txs).await?;
+    let prefetched = if txs.is_empty() {
+        std::collections::HashMap::new()
+    } else {
+        prefetch_unknown_cota_collections(pool, client, txs).await?
+    };
 
     let mut db_tx = pool.begin().await?;
+    let still_canonical: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+    )
+    .bind(block_id)
+    .bind(block_num)
+    .bind(block_hash)
+    .fetch_optional(&mut *db_tx)
+    .await?;
+    if still_canonical.is_none() {
+        tracing::warn!(
+            block_number = block_num,
+            "block reverted while cota_fetch RPC was in flight; aborting commit cleanly"
+        );
+        return Ok(false);
+    }
+
     let mut touched_collections: HashSet<i64> = HashSet::new();
 
     for t in txs {
@@ -373,7 +446,8 @@ async fn import_cota_transactions<C: CotaRpcClient>(
         };
 
         let coll_id =
-            find_or_create_cota_collection(&mut db_tx, cota_id, prefetched.get(cota_id)).await?;
+            find_or_create_cota_collection(&mut db_tx, cfg, cota_id, prefetched.get(cota_id))
+                .await?;
         touched_collections.insert(coll_id);
 
         let coll_id_i32 = i32::try_from(coll_id).context("token_collections.id overflows i32")?;
@@ -438,12 +512,14 @@ async fn import_cota_transactions<C: CotaRpcClient>(
         .await?;
     }
 
+    set_watermark_in_tx(&mut db_tx, WATERMARK_COTA_DETECT, block_num).await?;
     db_tx.commit().await?;
-    Ok(())
+    Ok(true)
 }
 
 async fn find_or_create_cota_collection(
     db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
     cota_id: &str,
     meta: Option<&PrefetchedCotaCollection>,
 ) -> Result<i64> {
@@ -462,21 +538,36 @@ async fn find_or_create_cota_collection(
     let description = meta.and_then(|m| m.description.as_deref());
     let icon_url = meta.and_then(|m| m.icon_url.as_deref());
 
-    let creator_id: Option<i32> = if let Some(lh) = meta.and_then(|m| m.issuer_lock_hash.as_deref())
-    {
-        sqlx::query_scalar::<_, i64>("SELECT id FROM addresses WHERE lock_hash = $1 LIMIT 1")
+    let (creator_id, creator_addr): (Option<i32>, Option<String>) =
+        if let Some(lh) = meta.and_then(|m| m.issuer_lock_hash.as_deref()) {
+            let row = sqlx::query(
+                "SELECT id, address_hash FROM addresses WHERE lock_hash = $1 LIMIT 1",
+            )
             .bind(lh.as_bytes())
             .fetch_optional(&mut **db_tx)
-            .await?
-            .and_then(|id| {
-                i32::try_from(id)
+            .await?;
+            if let Some(r) = row {
+                let raw_id: i64 = r.try_get("id")?;
+                let cid = i32::try_from(raw_id)
                     .map_err(|_| {
-                        tracing::warn!(address_id = id, "cota creator_id overflows i32");
+                        tracing::warn!(address_id = raw_id, "cota creator_id overflows i32");
                     })
-                    .ok()
-            })
+                    .ok();
+                let addr = r
+                    .try_get::<Option<Vec<u8>>, _>("address_hash")?
+                    .and_then(|b| String::from_utf8(b).ok());
+                (cid, addr)
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
+    let tags: Vec<String> = if let Some(n) = name.filter(|s| !s.is_empty()) {
+        compute_token_collection_tags(n, creator_addr.as_deref(), cfg)
     } else {
-        None
+        Vec::new()
     };
 
     let mut cell_id: Option<i32> = None;
@@ -514,13 +605,15 @@ async fn find_or_create_cota_collection(
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO token_collections \
             (standard, sn, name, symbol, description, icon_url, creator_id, cell_id, type_script_id, \
-             items_count, holders_count, created_at, updated_at) \
-         VALUES ('cota', $1, $2, $3, $4, $5, $6, $7, $8, 0, 0, NOW(), NOW()) \
+             items_count, holders_count, tags, created_at, updated_at) \
+         VALUES ('cota', $1, $2, $3, $4, $5, $6, $7, $8, 0, 0, $9, NOW(), NOW()) \
          ON CONFLICT (sn) DO UPDATE SET \
             name = COALESCE(EXCLUDED.name, token_collections.name), \
             symbol = COALESCE(EXCLUDED.symbol, token_collections.symbol), \
             description = COALESCE(EXCLUDED.description, token_collections.description), \
             icon_url = COALESCE(EXCLUDED.icon_url, token_collections.icon_url), \
+            tags = CASE WHEN COALESCE(cardinality(token_collections.tags), 0) = 0 AND cardinality(EXCLUDED.tags) > 0 \
+                        THEN EXCLUDED.tags ELSE token_collections.tags END, \
             updated_at = NOW() \
          RETURNING id",
     )
@@ -532,6 +625,7 @@ async fn find_or_create_cota_collection(
     .bind(creator_id)
     .bind(cell_id)
     .bind(type_script_id)
+    .bind(&tags)
     .fetch_one(&mut **db_tx)
     .await?;
 
