@@ -3348,6 +3348,7 @@ async fn rgb_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     };
     let mut conds = vec!["ba.tags @> ARRAY['rgbpp']::varchar[]".to_string()];
     let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+    let mut ld_cache_key = "all".to_string();
     if let Some(ld) = q.get("leap_direction").filter(|v| !v.is_empty()) {
         let ld_int = match ld.as_str() {
             "in" => Some(0),
@@ -3358,37 +3359,59 @@ async fn rgb_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         if let Some(n) = ld_int {
             conds.push("ba.leap_direction = $1".to_string());
             params.push(int(n));
+            ld_cache_key = n.to_string();
         }
     }
     let sort_raw = q.get("sort").map(|x| x.as_str()).unwrap_or("number.desc");
-    let (sort_col, sort_dir) = {
+    let (sort_col, outer_sort_col, sort_dir) = {
         let mut it = sort_raw.splitn(2, '.');
-        let c = match it.next().unwrap_or("number") {
-            "time" => "t.block_timestamp",
-            "confirmation" => "t.block_number",
-            _ => "t.block_number",
+        let (c, oc) = match it.next().unwrap_or("number") {
+            "time" => ("t.block_timestamp", "p.block_timestamp"),
+            "confirmation" => ("t.block_number", "p.block_number"),
+            _ => ("t.block_number", "p.block_number"),
         };
         let d = match it.next() {
             Some(o) if o.eq_ignore_ascii_case("asc") => "ASC",
             _ => "DESC",
         };
-        (c, d)
+        (c, oc, d)
     };
     let where_sql = conds.join(" AND ");
     let offset = (page - 1).max(0) * per;
+    // Prune `ckb_transactions` to the committed partition (`tx_status = 2`, matching
+    // `BitcoinTransactionDetectWorker` which only annotates committed txs) and compute the
+    // correlated `bitcoin_transfers` / `bitcoin_vouts` / `bitcoin_vins` subqueries only on
+    // the final page rows.
     let list_sql = format!(
-        "SELECT t.id, t.tx_hash, t.block_id, t.block_number, t.block_timestamp, ba.leap_direction, ba.transfer_step, ba.tags, \
-         (SELECT convert_from(bt.txid, 'UTF8') FROM bitcoin_transfers btr JOIN bitcoin_transactions bt ON bt.id = btr.bitcoin_transaction_id WHERE btr.ckb_transaction_id = t.id ORDER BY btr.lock_type ASC LIMIT 1) AS rgb_txid, \
-         ((SELECT count(*) FROM bitcoin_vouts bv WHERE bv.ckb_transaction_id = t.id AND bv.op_return = false) - (SELECT count(*) FROM bitcoin_vins bvi WHERE bvi.ckb_transaction_id = t.id)) AS rgb_cell_changes \
-         FROM bitcoin_annotations ba JOIN ckb_transactions t ON t.id = ba.ckb_transaction_id WHERE {where_sql} ORDER BY {sort_col} {sort_dir}, t.id DESC LIMIT {per} OFFSET {offset}"
+        "WITH page_rows AS ( \
+            SELECT t.id, t.tx_hash, t.block_id, t.block_number, t.block_timestamp, ba.leap_direction, ba.transfer_step, ba.tags \
+            FROM bitcoin_annotations ba \
+            JOIN ckb_transactions t ON t.id = ba.ckb_transaction_id AND t.tx_status = 2 \
+            WHERE {where_sql} \
+            ORDER BY {sort_col} {sort_dir}, t.id DESC \
+            LIMIT {per} OFFSET {offset} \
+         ) \
+         SELECT p.id, p.tx_hash, p.block_id, p.block_number, p.block_timestamp, p.leap_direction, p.transfer_step, p.tags, \
+         (SELECT convert_from(bt.txid, 'UTF8') FROM bitcoin_transfers btr JOIN bitcoin_transactions bt ON bt.id = btr.bitcoin_transaction_id WHERE btr.ckb_transaction_id = p.id ORDER BY btr.lock_type ASC LIMIT 1) AS rgb_txid, \
+         ((SELECT count(*) FROM bitcoin_vouts bv WHERE bv.ckb_transaction_id = p.id AND bv.op_return = false) - (SELECT count(*) FROM bitcoin_vins bvi WHERE bvi.ckb_transaction_id = p.id)) AS rgb_cell_changes \
+         FROM page_rows p \
+         ORDER BY {outer_sort_col} {sort_dir}, p.id DESC"
     );
-    let cnt_sql = format!(
-        "SELECT count(*) AS c FROM bitcoin_annotations ba JOIN ckb_transactions t ON t.id = ba.ckb_transaction_id WHERE {where_sql}"
-    );
-    let (rows, total) = tokio::join!(
-        all_bound(&s, &list_sql, &params),
-        count_bound(&s, &cnt_sql, &params),
-    );
+    // Match Rails Kaminari `BitcoinAnnotation.where(...).count` without joining all 4
+    // `ckb_transactions` partitions, and cache for 15s in Redis.
+    let cnt_sql = format!("SELECT count(*) AS c FROM bitcoin_annotations ba WHERE {where_sql}");
+    let cnt_cache_key = format!("rust:v2:rgb_txs:count:{ld_cache_key}");
+    let cnt_fut = async {
+        if let Some(cached) = s.cache_get(&cnt_cache_key).await {
+            if let Ok(c) = cached.parse::<i64>() {
+                return c;
+            }
+        }
+        let c = count_bound(&s, &cnt_sql, &params).await;
+        s.cache_put(&cnt_cache_key, &c.to_string(), 15).await;
+        c
+    };
+    let (rows, total) = tokio::join!(all_bound(&s, &list_sql, &params), cnt_fut);
     let data: Vec<Value> = rows
         .iter()
         .map(|r| {
