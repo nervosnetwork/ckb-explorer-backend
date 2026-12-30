@@ -374,6 +374,151 @@ async fn load_dep_cell_meta(
     }))
 }
 
+/// Reconcile pre-existing contracts (deployed in earlier blocks) that were referenced by a reverted
+/// block's `cell_dependencies` AFTER the reverted block's `cell_dependencies` and `cell_outputs` have
+/// been deleted and consumed cells resurrected:
+///  1. If a contract now has 0 remaining `cell_dependencies` (it was first discovered in the reverted
+///     block), delete its `ssri_contracts`, `contracts`, and orphaned `cell_deps_out_points` rows.
+///  2. If a contract has both `is_lock_script` and `is_type_script`, verify via bounded `EXISTS` over
+///     remaining `cell_dependencies` whether both roles are still exercised; if a role flipped back to
+///     `false`, update the flags and recompute counters from exact live DB state.
+pub async fn reconcile_reverted_preexisting_contracts(
+    db_tx: &mut Transaction<'_, Postgres>,
+    contract_ids: &[i64],
+) -> Result<()> {
+    if contract_ids.is_empty() {
+        return Ok(());
+    }
+    let mut ids = contract_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+
+    let mut flipped_ids: HashSet<i64> = HashSet::new();
+
+    for cid in ids {
+        let Some(row) = sqlx::query(
+            "SELECT deployed_cell_output_id, type_hash, data_hash, \
+                    COALESCE(is_lock_script, false) AS is_lock, \
+                    COALESCE(is_type_script, false) AS is_type \
+             FROM contracts WHERE id = $1 LIMIT 1",
+        )
+        .bind(cid)
+        .fetch_optional(&mut **db_tx)
+        .await?
+        else {
+            continue;
+        };
+
+        let deployed_id: Option<i64> = row.try_get("deployed_cell_output_id")?;
+        let Some(did) = deployed_id else {
+            continue;
+        };
+
+        let still_referenced: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM cell_dependencies cd \
+                JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+                WHERE cdop.deployed_cell_output_id = $1 \
+             )",
+        )
+        .bind(did)
+        .fetch_one(&mut **db_tx)
+        .await?;
+
+        if !still_referenced {
+            sqlx::query("DELETE FROM ssri_contracts WHERE contract_id = $1")
+                .bind(cid)
+                .execute(&mut **db_tx)
+                .await?;
+            sqlx::query("DELETE FROM contracts WHERE id = $1")
+                .bind(cid)
+                .execute(&mut **db_tx)
+                .await?;
+            sqlx::query(
+                "DELETE FROM cell_deps_out_points cdop \
+                 WHERE cdop.deployed_cell_output_id = $1 \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM cell_dependencies cd WHERE cd.contract_cell_id = cdop.contract_cell_id \
+                   )",
+            )
+            .bind(did)
+            .execute(&mut **db_tx)
+            .await?;
+            continue;
+        }
+
+        let is_lock: bool = row.try_get("is_lock")?;
+        let is_type: bool = row.try_get("is_type")?;
+        if is_lock && is_type {
+            let th: Option<Vec<u8>> = row.try_get("type_hash")?;
+            let dh: Option<Vec<u8>> = row.try_get("data_hash")?;
+            let mut raw_hashes: Vec<Vec<u8>> = Vec::new();
+            for raw in [th, dh].into_iter().flatten() {
+                let hex_str = decode_hex_bytea(&raw);
+                if let Ok(bin) = hex::decode(hex_str.trim_start_matches("0x")) {
+                    if bin.len() == 32 && !raw_hashes.contains(&bin) {
+                        raw_hashes.push(bin);
+                    }
+                }
+            }
+            if !raw_hashes.is_empty() {
+                let still_lock: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM cell_dependencies cd \
+                        JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+                        JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
+                        JOIN cell_outputs co ON co.id = ci.previous_cell_output_id \
+                        JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+                        WHERE cdop.deployed_cell_output_id = $1 AND ls.code_hash = ANY($2) \
+                     )",
+                )
+                .bind(did)
+                .bind(&raw_hashes)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                let still_type: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM cell_dependencies cd \
+                        JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+                        JOIN cell_outputs co ON co.ckb_transaction_id = cd.ckb_transaction_id \
+                        JOIN type_scripts ts ON ts.id = co.type_script_id \
+                        WHERE cdop.deployed_cell_output_id = $1 AND ts.code_hash = ANY($2) \
+                     ) OR EXISTS( \
+                        SELECT 1 FROM cell_dependencies cd \
+                        JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+                        JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
+                        JOIN cell_outputs co ON co.id = ci.previous_cell_output_id \
+                        JOIN type_scripts ts ON ts.id = co.type_script_id \
+                        WHERE cdop.deployed_cell_output_id = $1 AND ts.code_hash = ANY($2) \
+                     )",
+                )
+                .bind(did)
+                .bind(&raw_hashes)
+                .fetch_one(&mut **db_tx)
+                .await?;
+
+                if still_lock != is_lock || still_type != is_type {
+                    sqlx::query(
+                        "UPDATE contracts SET is_lock_script = $2, is_type_script = $3, updated_at = NOW() \
+                         WHERE id = $1",
+                    )
+                    .bind(cid)
+                    .bind(still_lock)
+                    .bind(still_type)
+                    .execute(&mut **db_tx)
+                    .await?;
+                    flipped_ids.insert(cid);
+                }
+            }
+        }
+    }
+
+    if !flipped_ids.is_empty() {
+        recompute_contract_counters_from_db(db_tx, &flipped_ids).await?;
+    }
+    Ok(())
+}
+
 async fn recompute_contract_counters_from_db(
     db_tx: &mut Transaction<'_, Postgres>,
     contract_ids: &HashSet<i64>,

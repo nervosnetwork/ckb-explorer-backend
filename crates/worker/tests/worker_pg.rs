@@ -234,6 +234,7 @@ impl SsriProbeClient for MockSsriClient {
         _code_hash: &str,
         _hash_type: &str,
         _args: &str,
+        _declared_methods: &[String],
     ) -> Result<SsriUdtInfo> {
         Ok(SsriUdtInfo {
             name: "SSRI Token".to_string(),

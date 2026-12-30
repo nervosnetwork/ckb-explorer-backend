@@ -80,19 +80,20 @@ where
 
     let (mut conn, result) = f(conn).await;
 
-    if let Err(err) = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
+    let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
         .bind(k1)
         .bind(k2)
         .fetch_one(&mut *conn)
-        .await
-    {
+        .await;
+    if !matches!(unlocked, Ok(true)) {
         tracing::warn!(
             lock_name,
             key1 = k1,
             key2 = k2,
-            error = %err,
-            "pg_advisory_unlock failed; connection will be dropped/closed on return"
+            result = ?unlocked,
+            "pg_advisory_unlock failed or returned false; detaching and closing PG session"
         );
+        let _ = sqlx::Connection::close(conn.detach()).await;
     }
 
     result

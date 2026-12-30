@@ -114,19 +114,26 @@ where
     let mut guard = AdvisoryLockGuard(Some(conn));
     let res = f().await;
 
-    if let Some(mut conn) = guard.0.take() {
+    // Keep `guard` armed across `pg_advisory_unlock` so cancellation mid-unlock still detaches
+    // and closes the PG session instead of returning a locked connection to `lock_pool`.
+    if let Some(conn_ref) = guard.0.as_mut() {
         let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
             .bind(k1)
             .bind(k2)
-            .fetch_one(&mut *conn)
+            .fetch_one(&mut **conn_ref)
             .await;
-        if !matches!(unlocked, Ok(true)) {
+        if matches!(unlocked, Ok(true)) {
+            // Safe to return unlocked connection to pool.
+            let _ = guard.0.take();
+        } else {
             tracing::warn!(
                 task = task_name,
                 result = ?unlocked,
                 "pg_advisory_unlock failed or returned false; closing PG session to release lock"
             );
-            let _ = conn.close().await;
+            if let Some(conn) = guard.0.take() {
+                let _ = sqlx::Connection::close(conn.detach()).await;
+            }
         }
     }
 

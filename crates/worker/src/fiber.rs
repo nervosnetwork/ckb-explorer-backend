@@ -383,7 +383,8 @@ pub async fn run_update_fiber_channels(pool: &PgPool) -> Result<usize> {
         "UPDATE fiber_graph_channels fgc \
          SET closed_transaction_id = co.consumed_by_id::bigint, updated_at = NOW() \
          FROM cell_outputs co \
-         WHERE fgc.cell_output_id = co.id \
+         WHERE co.status = 1 \
+           AND fgc.cell_output_id = co.id \
            AND fgc.closed_transaction_id IS NULL \
            AND co.consumed_by_id IS NOT NULL \
          RETURNING fgc.id AS channel_id, co.consumed_by_id::bigint AS tx_id, co.address_id::bigint AS addr_id",
@@ -397,16 +398,29 @@ pub async fn run_update_fiber_channels(pool: &PgPool) -> Result<usize> {
         let ch_id: i64 = r.try_get("channel_id")?;
         let tx_id: i64 = r.try_get("tx_id")?;
         let addr_id: i64 = r.try_get("addr_id")?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
-             VALUES ($1, $2, $3) \
+             SELECT $1, $2, ab.address_id \
+             FROM account_books ab \
+             WHERE ab.ckb_transaction_id = $2 \
              ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
         )
         .bind(ch_id)
         .bind(tx_id)
-        .bind(addr_id)
         .execute(&mut *db_tx)
         .await?;
+        if inserted.rows_affected() == 0 {
+            sqlx::query(
+                "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+            )
+            .bind(ch_id)
+            .bind(tx_id)
+            .bind(addr_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
     }
 
     db_tx.commit().await?;

@@ -1,4 +1,4 @@
-use crate::block_syncer::contracts::revert_contracts;
+use crate::block_syncer::contracts::{reconcile_reverted_preexisting_contracts, revert_contracts};
 use crate::block_syncer::dao::revert_dao;
 use crate::block_syncer::delta::{
     apply_address_deltas, apply_table_record_counts, AddressDelta, BlockSyncOutcome,
@@ -278,9 +278,26 @@ pub async fn revert_tip_block(
     // 7. Apply exact `-delta` to `addresses` using the identical symmetric SQL helper!
     apply_address_deltas(&mut db_tx, &address_deltas, Direction::Backward).await?;
 
-    // 8. Revert `contracts` counters BEFORE deleting `cell_dependencies` and `cell_outputs`,
-    //    then remove any `cell_deps_out_points` / `contracts` / `ssri_contracts` deployed in this block
-    //    so reorg never leaks zombie rows pointing to deleted `cell_outputs.id`.
+    // 8. Revert `contracts` counters BEFORE deleting `cell_dependencies` and `cell_outputs`.
+    //    Capture pre-existing contracts referenced by this block's cell_dependencies so we can
+    //    clean up first-discovered rows or reverted role-flips once cell_dependencies are deleted.
+    let preexisting_dep_contract_ids: Vec<i64> = if tip_tx_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT c.id \
+             FROM cell_dependencies cd \
+             JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+             JOIN contracts c ON c.deployed_cell_output_id = cdop.deployed_cell_output_id \
+             WHERE cd.ckb_transaction_id = ANY($1) \
+               AND NOT (c.deployed_cell_output_id = ANY($2))",
+        )
+        .bind(&tip_tx_ids)
+        .bind(&created_cell_ids)
+        .fetch_all(&mut *db_tx)
+        .await?
+    };
+
     revert_contracts(&mut db_tx, &tip_tx_ids, &created_cells, &consumed_cells).await?;
     if !created_cell_ids.is_empty() {
         sqlx::query(
@@ -436,7 +453,9 @@ pub async fn revert_tip_block(
         .await?;
     }
 
-    // 11. Revert tokens (AFTER cell resurrection so transferred/burned items restore from live cells!).
+    // 11. Reconcile pre-existing contracts (cleanup first-discovered rows / reverted role flips)
+    //     and revert tokens AFTER cell resurrection so transferred/burned items restore from live cells!
+    reconcile_reverted_preexisting_contracts(&mut db_tx, &preexisting_dep_contract_ids).await?;
     revert_tokens(&mut db_tx, &tip_tx_ids).await?;
 
     // 12. Revert `udt_accounts` & `udts` aggregate totals symmetrically.

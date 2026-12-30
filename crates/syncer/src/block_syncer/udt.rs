@@ -244,7 +244,9 @@ pub async fn ensure_udts_for_block(
             .await?;
         }
 
-        if !seen_type_hashes.insert(target_type_hash.clone()) {
+        let has_unique_for_xudt = matches!(cell.cell_type, CellType::Xudt | CellType::XudtCompatible)
+            && unique_cells_by_tx.contains_key(&cell.ckb_transaction_id);
+        if !seen_type_hashes.insert(target_type_hash.clone()) && !has_unique_for_xudt {
             continue;
         }
 
@@ -255,15 +257,26 @@ pub async fn ensure_udts_for_block(
         .fetch_optional(&mut **db_tx)
         .await?;
         if let Some((uid, is_published, existing_issuer)) = existing_row {
-            // If an orphaned block created an unpublished xUDT and the replacement block includes a
-            // `unique_cell`, upgrade its metadata and inline-tag it cleanly.
-            if !is_published && matches!(cell.cell_type, CellType::Xudt | CellType::XudtCompatible) {
+            // If an unpublished xUDT (from an earlier tx in the same block or an orphaned block) now
+            // sees a `unique_cell`, upgrade `udts`, existing `udt_accounts`, and `xudt_tags`.
+            if !is_published && has_unique_for_xudt {
                 if let Some(unique_datas) = unique_cells_by_tx.get(&cell.ckb_transaction_id) {
                     if let Some(u) = unique_datas.iter().find_map(|d| parse_unique_cell(d)) {
                         sqlx::query(
                             "UPDATE udts SET full_name = $2, symbol = $3, decimal = $4, \
                                 published = true, updated_at = NOW() \
                              WHERE id = $1",
+                        )
+                        .bind(uid)
+                        .bind(&u.name)
+                        .bind(&u.symbol)
+                        .bind(u.decimal)
+                        .execute(&mut **db_tx)
+                        .await?;
+                        sqlx::query(
+                            "UPDATE udt_accounts SET full_name = $2, symbol = $3, decimal = $4, \
+                                published = true, updated_at = NOW() \
+                             WHERE udt_id = $1",
                         )
                         .bind(uid)
                         .bind(&u.name)

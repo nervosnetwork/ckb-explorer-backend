@@ -14,7 +14,10 @@ const UDT_NAME_HEX: &str = "0xc78a67cec2fcc54f";
 const UDT_SYMBOL_HEX: &str = "0x35fa711c8c918aad";
 const UDT_DECIMAL_HEX: &str = "0x2f87f08056af234d";
 const UDT_ICON_HEX: &str = "0xa306f89e40893737";
+const NAME_METHOD_NO_PREFIX: &str = "c78a67cec2fcc54f";
+const SYMBOL_METHOD_NO_PREFIX: &str = "35fa711c8c918aad";
 const DECIMAL_METHOD_NO_PREFIX: &str = "2f87f08056af234d";
+const ICON_METHOD_NO_PREFIX: &str = "a306f89e40893737";
 
 #[derive(Debug, Clone, Default)]
 pub struct SsriUdtInfo {
@@ -35,6 +38,7 @@ pub trait SsriProbeClient: Send + Sync {
         code_hash: &str,
         hash_type: &str,
         args: &str,
+        declared_methods: &[String],
     ) -> Result<SsriUdtInfo>;
 }
 
@@ -110,18 +114,39 @@ impl SsriProbeClient for HttpSsriProbeClient {
         code_hash: &str,
         hash_type: &str,
         args: &str,
+        declared_methods: &[String],
     ) -> Result<SsriUdtInfo> {
         let script = json!({
             "code_hash": code_hash,
             "hash_type": hash_type,
             "args": args,
         });
-        let batch = json!([
-            {"id": 1, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_NAME_HEX], script]},
-            {"id": 2, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_SYMBOL_HEX], script]},
-            {"id": 3, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_DECIMAL_HEX], script]},
-            {"id": 4, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_ICON_HEX], script]},
-        ]);
+        let has_declared = |method_no_prefix: &str| -> bool {
+            declared_methods.is_empty()
+                || declared_methods.iter().any(|m| {
+                    m.trim_start_matches("0x")
+                        .eq_ignore_ascii_case(method_no_prefix)
+                })
+        };
+
+        let mut batch: Vec<Value> = Vec::with_capacity(4);
+        let mut expected_mask = 0u8;
+        if has_declared(NAME_METHOD_NO_PREFIX) {
+            batch.push(json!({"id": 1, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_NAME_HEX], script]}));
+            expected_mask |= 1;
+        }
+        if has_declared(SYMBOL_METHOD_NO_PREFIX) {
+            batch.push(json!({"id": 2, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_SYMBOL_HEX], script]}));
+            expected_mask |= 2;
+        }
+        // UDT.decimals is always required for `is_udt = true` contracts.
+        batch.push(json!({"id": 3, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_DECIMAL_HEX], script]}));
+        expected_mask |= 4;
+        if has_declared(ICON_METHOD_NO_PREFIX) {
+            batch.push(json!({"id": 4, "jsonrpc": "2.0", "method": "run_script_level_script", "params": [tx_hash, cell_index, [UDT_ICON_HEX], script]}));
+            expected_mask |= 8;
+        }
+
         let resp = self
             .client
             .post(&self.url)
@@ -176,9 +201,9 @@ impl SsriProbeClient for HttpSsriProbeClient {
                 _ => {}
             }
         }
-        if seen_mask != 0b1111 {
+        if seen_mask != expected_mask {
             return Err(anyhow!(
-                "SSRI batch run_script_level_script incomplete response (mask={seen_mask:#b})"
+                "SSRI batch run_script_level_script incomplete response (seen={seen_mask:#b}, expected={expected_mask:#b})"
             ));
         }
         Ok(info)
@@ -274,7 +299,8 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     // Backfill ALL `is_udt = true` SSRI contracts (both newly probed and previously probed)
     // for any `type_scripts` not yet recorded in `udts`.
     let known_udt_contracts = sqlx::query(
-        "SELECT sc.code_hash, sc.hash_type, co.tx_hash, co.cell_index \
+        "SELECT sc.code_hash, sc.hash_type, COALESCE(sc.methods, '{}') AS methods, \
+                co.tx_hash, co.cell_index \
          FROM ssri_contracts sc \
          JOIN contracts c ON c.id = sc.contract_id \
          JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
@@ -286,13 +312,21 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     for r in known_udt_contracts {
         let ch_bytes: Vec<u8> = r.try_get("code_hash")?;
         let hash_type: String = r.try_get("hash_type")?;
+        let declared_methods: Vec<String> = r.try_get("methods")?;
         let tx_hash_raw: Vec<u8> = r.try_get("tx_hash")?;
         let cell_index: i32 = r.try_get("cell_index")?;
         let code_hash_hex = decode_hex_bytea(&ch_bytes);
         let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_raw));
-        if let Err(err) =
-            backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
-                .await
+        if let Err(err) = backfill_ssri_udt(
+            pool,
+            client,
+            &tx_hash_hex,
+            cell_index,
+            &code_hash_hex,
+            &hash_type,
+            &declared_methods,
+        )
+        .await
         {
             tracing::warn!(
                 code_hash = %code_hash_hex,
@@ -306,6 +340,7 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     Ok(probed)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn backfill_ssri_udt<C: SsriProbeClient>(
     pool: &PgPool,
     client: &C,
@@ -313,6 +348,7 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
     deploy_cell_index: i32,
     code_hash_hex: &str,
     hash_type: &str,
+    declared_methods: &[String],
 ) -> Result<()> {
     let Ok(code_hash_raw) = hex::decode(code_hash_hex.trim_start_matches("0x")) else {
         return Ok(());
@@ -342,7 +378,7 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         let first_live = sqlx::query(
             "SELECT co.ckb_transaction_id, co.block_timestamp::bigint AS bts, a.address_hash \
              FROM cell_outputs co \
-             JOIN addresses a ON a.id = co.address_id \
+             JOIN addresses a ON a.id = co.address_id::bigint \
              WHERE co.status = 0 AND co.type_script_id = $1 \
              ORDER BY co.block_timestamp ASC LIMIT 1",
         )
@@ -358,7 +394,14 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         let issuer_addr_bytes: Vec<u8> = first_row.try_get("address_hash")?;
 
         let udt_info = match client
-            .fetch_udt_fields(deploy_tx_hash, deploy_cell_index, code_hash_hex, hash_type, &args)
+            .fetch_udt_fields(
+                deploy_tx_hash,
+                deploy_cell_index,
+                code_hash_hex,
+                hash_type,
+                &args,
+                declared_methods,
+            )
             .await
         {
             Ok(info) => info,

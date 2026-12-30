@@ -475,6 +475,10 @@ pub async fn run_worker() -> Result<()> {
         ));
     }
 
+    // Wait for SIGINT/SIGTERM before starting the graceful shutdown drain deadline!
+    let mut main_shutdown_rx = shutdown_rx;
+    let _ = main_shutdown_rx.wait_for(|&v| v).await;
+
     // Wait up to 20s for in-flight tasks to finish cleanly, then abort stragglers
     // (dropping AdvisoryLockGuard detaches and closes any held PG lock sessions safely).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);

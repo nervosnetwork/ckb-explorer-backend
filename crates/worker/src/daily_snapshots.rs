@@ -378,16 +378,18 @@ pub async fn generate_daily_statistic_for_day(
         BigDecimal::from(0u8)
     };
 
-    // 5. Live/dead cells count & occupied_capacity
+    // 5. Live/dead cells count & occupied_capacity (strictly committed partitions: status IN (0, 1)!)
     let created_cells_today: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM cell_outputs WHERE block_timestamp BETWEEN $1 AND $2",
+        "SELECT COUNT(*)::bigint FROM cell_outputs \
+         WHERE status IN (0, 1) AND block_timestamp BETWEEN $1 AND $2",
     )
     .bind(BigDecimal::from(started_at_ms))
     .bind(BigDecimal::from(ended_at_ms))
     .fetch_one(pool)
     .await?;
     let dead_cells_today: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM cell_outputs WHERE consumed_block_timestamp BETWEEN $1 AND $2",
+        "SELECT COUNT(*)::bigint FROM cell_outputs \
+         WHERE status = 1 AND consumed_block_timestamp BETWEEN $1 AND $2",
     )
     .bind(BigDecimal::from(started_at_ms))
     .bind(BigDecimal::from(ended_at_ms))
@@ -397,9 +399,12 @@ pub async fn generate_daily_statistic_for_day(
     let dead_cells_count = yday.dead_cells_count + dead_cells_today;
 
     let occupied_capacity_str: String = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(occupied_capacity), 0)::text FROM cell_outputs \
-         WHERE block_timestamp <= $1 \
-           AND (consumed_block_timestamp > $1 OR consumed_block_timestamp = 0 OR consumed_block_timestamp IS NULL)",
+        "SELECT ( \
+            COALESCE((SELECT SUM(occupied_capacity) FROM cell_outputs \
+                      WHERE status = 0 AND block_timestamp <= $1), 0) + \
+            COALESCE((SELECT SUM(occupied_capacity) FROM cell_outputs \
+                      WHERE status = 1 AND block_timestamp <= $1 AND consumed_block_timestamp > $1), 0) \
+         )::text",
     )
     .bind(BigDecimal::from(ended_at_ms))
     .fetch_one(pool)
@@ -596,7 +601,7 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
 
     let res = sqlx::query(
         "WITH target_udts AS ( \
-            SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
+            SELECT id, type_hash FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
          ), \
          tx_stats AS ( \
             SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
@@ -609,14 +614,16 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
             SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
             FROM udt_transactions ut \
             JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id AND co.status = 1 \
+            JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id \
+                 AND co.status = 1 AND co.type_hash = tu.type_hash \
             GROUP BY ut.udt_id \
          ), \
          out_amts AS ( \
             SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
             FROM udt_transactions ut \
             JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id AND co.status IN (0, 1) \
+            JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id \
+                 AND co.status IN (0, 1) AND co.type_hash = tu.type_hash \
             GROUP BY ut.udt_id \
          ), \
          holders AS ( \
