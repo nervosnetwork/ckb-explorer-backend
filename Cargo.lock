@@ -442,6 +442,7 @@ dependencies = [
  "ckb-jsonrpc-types",
  "ckb-types",
  "crc32fast",
+ "futures-util",
  "hex",
  "redis",
  "reqwest",

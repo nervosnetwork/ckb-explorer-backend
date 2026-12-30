@@ -208,7 +208,21 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
             Err(err) => tracing::warn!(error = %err, "startup epoch_statistics backfill failed"),
         }
 
-        let mut prefetch_queue: VecDeque<(u64, tokio::task::JoinHandle<Result<Option<BlockView>>>)> =
+        struct AbortOnDrop<T>(Option<tokio::task::JoinHandle<T>>);
+        impl<T> AbortOnDrop<T> {
+            fn into_inner(mut self) -> tokio::task::JoinHandle<T> {
+                self.0.take().expect("AbortOnDrop already taken")
+            }
+        }
+        impl<T> Drop for AbortOnDrop<T> {
+            fn drop(&mut self) {
+                if let Some(h) = self.0.take() {
+                    h.abort();
+                }
+            }
+        }
+
+        let mut prefetch_queue: VecDeque<(u64, AbortOnDrop<Result<Option<BlockView>>>)> =
             VecDeque::new();
 
         loop {
@@ -293,7 +307,9 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
             while prefetch_queue.len() < PREFETCH_WINDOW && next_to_prefetch <= tip_number {
                 let rpc = Arc::clone(&self.rpc);
                 let h = next_to_prefetch;
-                let handle = tokio::spawn(async move { rpc.get_block_by_number(h).await });
+                let handle = AbortOnDrop(Some(tokio::spawn(async move {
+                    rpc.get_block_by_number(h).await
+                })));
                 prefetch_queue.push_back((h, handle));
                 next_to_prefetch += 1;
             }
@@ -301,7 +317,7 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
             let Some((expected_h, handle)) = prefetch_queue.pop_front() else {
                 continue;
             };
-            let target_block = match handle.await {
+            let target_block = match handle.into_inner().await {
                 Ok(Ok(Some(b))) => b,
                 Ok(Ok(None)) => {
                     tracing::warn!(height = expected_h, "CKB node returned null block; retrying");

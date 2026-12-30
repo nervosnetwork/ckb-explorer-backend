@@ -757,12 +757,12 @@ pub async fn apply_block(
                         COALESCE(co.dao, b.dao, '') AS dao, \
                         ls.code_hash AS lock_code_hash, COALESCE(ls.hash_type, 'type') AS lock_hash_type, \
                         ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
-                        cd.data AS cell_data \
+                        substring(cd.data FROM 1 FOR 8) AS cell_data \
                  FROM cell_outputs co \
                  LEFT JOIN blocks b ON b.id = co.block_id::bigint \
                  LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
                  LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
-                 LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+                 LEFT JOIN cell_data cd ON cd.cell_output_id = co.id AND co.cell_type = 2 \
                  WHERE co.tx_hash = $1 AND co.cell_index = $2 AND co.status = $3 \
                  LIMIT 1",
             )

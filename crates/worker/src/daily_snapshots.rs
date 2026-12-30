@@ -7,6 +7,7 @@ use ckb_explorer_core::external::address_to_lock_hash;
 use ckb_explorer_core::Config;
 use ckb_explorer_syncer::block_syncer::stats::maybe_upsert_epoch_statistic;
 use ckb_explorer_syncer::codecs::{calc_dao_interest, parse_dao_header};
+use futures_util::TryStreamExt;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
@@ -802,6 +803,9 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
             (2, 1, ckb_holders),
         ];
 
+        // Persist all 6 daily metrics atomically in a single transaction so a SIGKILL or transient
+        // DB error mid-loop can never leave a partial day that `MAX(created_at_unixtimestamp)` skips.
+        let mut db_tx = pool.begin().await?;
         for (indicator, network, val) in metrics {
             sqlx::query(
                 "INSERT INTO rgbpp_assets_statistics \
@@ -814,9 +818,10 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
             .bind(network)
             .bind(BigDecimal::from(val))
             .bind(target_ts as i32)
-            .execute(pool)
+            .execute(&mut *db_tx)
             .await?;
         }
+        db_tx.commit().await?;
         total_inserted += 6;
         cursor += 86_400;
     }
@@ -943,8 +948,8 @@ async fn compute_day_dao_unclaimed_and_avg_time(
 ) -> Result<(i128, i128, String)> {
     let ended_bd = BigDecimal::from(ended_at_ms);
 
-    // Unmade deposit cells as of ended_at_ms (partition-pruned to committed live/dead cells).
-    let unmade_rows = sqlx::query(
+    // Stream unmade deposit cells as of ended_at_ms in O(1) Rust RAM (partition-pruned to committed live/dead cells).
+    let mut unmade_stream = sqlx::query(
         "SELECT co.capacity::bigint AS cap, \
                 COALESCE(co.occupied_capacity, 0)::bigint AS occ, \
                 COALESCE(co.block_timestamp, 0)::bigint AS bts, \
@@ -957,14 +962,13 @@ async fn compute_day_dao_unclaimed_and_avg_time(
            AND (de.consumed_block_timestamp > $1 OR de.consumed_block_timestamp IS NULL)",
     )
     .bind(&ended_bd)
-    .fetch_all(pool)
-    .await?;
+    .fetch(pool);
 
     let mut unmade_interest: i128 = 0;
     let mut weighted_ms: i128 = 0;
     let mut total_cap: i128 = 0;
 
-    for r in unmade_rows {
+    while let Some(r) = unmade_stream.try_next().await? {
         let cap: i64 = r.try_get("cap")?;
         let occ: i64 = r.try_get("occ")?;
         let bts: i64 = r.try_get("bts")?;
@@ -975,6 +979,7 @@ async fn compute_day_dao_unclaimed_and_avg_time(
         total_cap += cap as i128;
         weighted_ms += (cap as i128) * ((ended_at_ms - bts).max(0) as i128);
     }
+    drop(unmade_stream);
 
     // Phase-1 withdrawing cells as of ended_at_ms: split into UNION ALL of two index-friendly
     // branches (`cell_output_id IS NOT NULL` via PK vs legacy `cell_output_id IS NULL` via

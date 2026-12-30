@@ -449,9 +449,19 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
     let Ok(code_hash_raw) = hex::decode(code_hash_hex.trim_start_matches("0x")) else {
         return Ok(());
     };
+    // Push anti-join & live-cell existence directly into SQL so already-backfilled or burned
+    // SSRI tokens never cause every-30s N+1 round trips in Rust.
     let scripts = sqlx::query(
-        "SELECT id, args, script_hash FROM type_scripts \
-         WHERE code_hash = $1 AND hash_type = $2 AND script_hash IS NOT NULL",
+        "SELECT ts.id, ts.args, ts.script_hash \
+         FROM type_scripts ts \
+         LEFT JOIN udts u ON u.type_hash = ts.script_hash \
+         WHERE ts.code_hash = $1 AND ts.hash_type = $2 \
+           AND ts.script_hash IS NOT NULL \
+           AND u.id IS NULL \
+           AND EXISTS ( \
+               SELECT 1 FROM cell_outputs co \
+               WHERE co.status = 0 AND co.type_script_id = ts.id \
+           )",
     )
     .bind(&code_hash_raw)
     .bind(hash_type)
@@ -462,15 +472,6 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         let ts_id: i64 = s.try_get("id")?;
         let args: String = s.try_get::<Option<String>, _>("args")?.unwrap_or_else(|| "0x".into());
         let script_hash: String = s.try_get("script_hash")?;
-
-        let udt_exists: bool =
-            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM udts WHERE type_hash = $1)")
-                .bind(&script_hash)
-                .fetch_one(pool)
-                .await?;
-        if udt_exists {
-            continue;
-        }
 
         let first_live = sqlx::query(
             "SELECT co.ckb_transaction_id, COALESCE(co.block_timestamp, 0)::bigint AS bts, a.address_hash \
@@ -567,62 +568,94 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
                 .fetch_one(&mut *db_tx)
                 .await?;
 
-                // Retroactively reclassify live cells in deterministic `id ASC` order.
-                let live_cells = sqlx::query(
-                    "SELECT co.id, co.ckb_transaction_id, co.address_id::bigint AS addr_id, cd.data \
-                     FROM cell_outputs co \
-                     LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-                     WHERE co.status = 0 AND co.type_script_id = $1 \
-                     ORDER BY co.id ASC",
-                )
-                .bind(ts_id)
-                .fetch_all(&mut *db_tx)
-                .await?;
-
+                // Retroactively reclassify live cells in bounded keyset chunks (1000 rows/chunk),
+                // selecting ONLY the first 16 bytes of `cell_data.data` and issuing bulk UNNEST
+                // writes so large SSRI tokens never OOM the 512Mi pod or stall `"CkbSyncer"`.
                 let mut addr_totals: HashMap<i64, BigDecimal> = HashMap::new();
-                for c in live_cells {
-                    let cid: i64 = c.try_get("id")?;
-                    let tx_id: i64 = c.try_get("ckb_transaction_id")?;
-                    let addr_id: i64 = c.try_get("addr_id")?;
-                    let data: Option<Vec<u8>> = c.try_get("data")?;
-                    let amount: u128 = data
-                        .as_deref()
-                        .filter(|b| b.len() >= 16)
-                        .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
-                        .unwrap_or(0);
-                    let amount_bd = BigDecimal::from(amount);
-                    *addr_totals
-                        .entry(addr_id)
-                        .or_insert_with(|| BigDecimal::from(0u8)) += &amount_bd;
+                let mut last_cell_id: i64 = 0;
+                loop {
+                    let live_cells = sqlx::query(
+                        "SELECT co.id, co.ckb_transaction_id, co.address_id::bigint AS addr_id, \
+                                substring(cd.data FROM 1 FOR 16) AS data \
+                         FROM cell_outputs co \
+                         LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+                         WHERE co.status = 0 AND co.type_script_id = $1 AND co.id > $2 \
+                         ORDER BY co.id ASC \
+                         LIMIT 1000",
+                    )
+                    .bind(ts_id)
+                    .bind(last_cell_id)
+                    .fetch_all(&mut *db_tx)
+                    .await?;
+
+                    if live_cells.is_empty() {
+                        break;
+                    }
+
+                    let mut cell_ids: Vec<i64> = Vec::with_capacity(live_cells.len());
+                    let mut cell_amounts: Vec<BigDecimal> = Vec::with_capacity(live_cells.len());
+                    let mut tx_ids: Vec<i64> = Vec::with_capacity(live_cells.len());
+
+                    for c in &live_cells {
+                        let cid: i64 = c.try_get("id")?;
+                        let tx_id: i64 = c.try_get("ckb_transaction_id")?;
+                        let addr_id: i64 = c.try_get("addr_id")?;
+                        let data: Option<Vec<u8>> = c.try_get("data")?;
+                        let amount: u128 = data
+                            .as_deref()
+                            .filter(|b| b.len() >= 16)
+                            .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
+                            .unwrap_or(0);
+                        let amount_bd = BigDecimal::from(amount);
+                        *addr_totals
+                            .entry(addr_id)
+                            .or_insert_with(|| BigDecimal::from(0u8)) += &amount_bd;
+                        last_cell_id = cid;
+                        cell_ids.push(cid);
+                        cell_amounts.push(amount_bd);
+                        tx_ids.push(tx_id);
+                    }
 
                     sqlx::query(
-                        "UPDATE cell_outputs SET cell_type = 20, udt_amount = $2, updated_at = NOW() \
-                         WHERE id = $1 AND status = 0",
+                        "UPDATE cell_outputs co \
+                         SET cell_type = 20, udt_amount = v.amt, updated_at = NOW() \
+                         FROM UNNEST($1::bigint[], $2::numeric[]) AS v(id, amt) \
+                         WHERE co.id = v.id AND co.status = 0",
                     )
-                    .bind(cid)
-                    .bind(&amount_bd)
+                    .bind(&cell_ids)
+                    .bind(&cell_amounts)
                     .execute(&mut *db_tx)
                     .await?;
 
+                    tx_ids.sort_unstable();
+                    tx_ids.dedup();
                     sqlx::query(
-                        "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $2) \
+                        "INSERT INTO udt_transactions (udt_id, ckb_transaction_id) \
+                         SELECT $1, tx_id FROM UNNEST($2::bigint[]) AS tx_id \
                          ON CONFLICT (udt_id, ckb_transaction_id) DO NOTHING",
                     )
                     .bind(udt_id)
-                    .bind(tx_id)
+                    .bind(&tx_ids)
                     .execute(&mut *db_tx)
                     .await?;
+
+                    if live_cells.len() < 1000 {
+                        break;
+                    }
                 }
 
                 let mut sorted_addrs: Vec<(i64, BigDecimal)> = addr_totals.into_iter().collect();
                 sorted_addrs.sort_by_key(|(aid, _)| *aid);
 
-                for (addr_id, total_amt) in sorted_addrs {
+                for chunk in sorted_addrs.chunks(500) {
+                    let a_ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+                    let a_amts: Vec<BigDecimal> = chunk.iter().map(|(_, amt)| amt.clone()).collect();
                     sqlx::query(
                         "INSERT INTO udt_accounts \
                             (address_id, udt_type, full_name, symbol, decimal, published, code_hash, \
                              type_hash, amount, udt_id, created_at, updated_at) \
-                         VALUES ($1, 8, $2, $3, $4, true, $5, $6, $7, $8, NOW(), NOW()) \
+                         SELECT v.addr_id, 8, $3, $4, $5, true, $6, $7, v.amt, $8, NOW(), NOW() \
+                         FROM UNNEST($1::bigint[], $2::numeric[]) AS v(addr_id, amt) \
                          ON CONFLICT (type_hash, address_id) DO UPDATE SET \
                             udt_type = EXCLUDED.udt_type, \
                             full_name = EXCLUDED.full_name, \
@@ -634,13 +667,13 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
                             amount = EXCLUDED.amount, \
                             updated_at = NOW()",
                     )
-                    .bind(addr_id)
+                    .bind(&a_ids)
+                    .bind(&a_amts)
                     .bind(&udt_info.name)
                     .bind(&udt_info.symbol)
                     .bind(udt_info.decimal)
                     .bind(&code_hash_raw_c)
                     .bind(&script_hash_c)
-                    .bind(&total_amt)
                     .bind(udt_id)
                     .execute(&mut *db_tx)
                     .await?;

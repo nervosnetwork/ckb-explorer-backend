@@ -21,5 +21,6 @@ chrono.workspace = true
 bigdecimal.workspace = true
 hex.workspace = true
 crc32fast.workspace = true
+futures-util.workspace = true
 ckb-types.workspace = true
 ckb-jsonrpc-types.workspace = true

@@ -3,6 +3,7 @@ use anyhow::{Context, Result};
 use bigdecimal::BigDecimal;
 use ckb_explorer_core::Config;
 use ckb_explorer_syncer::codecs::{calc_dao_interest, parse_dao_header};
+use futures_util::TryStreamExt;
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
 
@@ -51,8 +52,9 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
     let mut total_phase1: i128 = 0;
 
     if !dao_ts_ids.is_empty() {
-        // 1. Live `nervos_dao_deposit` cells (cell_type = 1, status = 0) via `cell_outputs_live_type_script_id_idx`
-        let deposit_rows = sqlx::query(
+        // 1. Stream live `nervos_dao_deposit` cells (cell_type = 1, status = 0) in O(1) Rust RAM
+        //    via `cell_outputs_live_type_script_id_idx`.
+        let mut deposit_stream = sqlx::query(
             "SELECT co.address_id::bigint AS addr_id, \
                     co.capacity::bigint AS capacity, \
                     COALESCE(co.occupied_capacity, 0)::bigint AS occupied_capacity, \
@@ -62,11 +64,13 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
              WHERE co.status = 0 AND co.type_script_id = ANY($1) AND co.cell_type = 1",
         )
         .bind(&dao_ts_ids)
-        .fetch_all(pool)
-        .await
-        .context("failed to scan live nervos_dao_deposit cells")?;
+        .fetch(pool);
 
-        for r in deposit_rows {
+        while let Some(r) = deposit_stream
+            .try_next()
+            .await
+            .context("failed to scan live nervos_dao_deposit cells")?
+        {
             let addr_id: i64 = r.try_get("addr_id")?;
             let cap: i64 = r.try_get("capacity")?;
             let occ: i64 = r.try_get("occupied_capacity")?;
@@ -77,6 +81,7 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
                 *per_addr.entry(addr_id).or_insert(0) += interest;
             }
         }
+        drop(deposit_stream);
 
         // 2. Live `nervos_dao_withdrawing` cells (cell_type = 2, status = 0) via `cell_outputs_live_type_script_id_idx`
         let withdrawing_rows = sqlx::query(
