@@ -846,7 +846,8 @@ async fn worker_all_8_groups_end_to_end_pg() {
         eld[0][0]
     );
 
-    // Seed a pending cross-day forked_event and verify run_daily_statistics_and_fork_repair processes it
+    // Seed a pending cross-day forked_event: BEFORE a block from today exists, the sync-completeness
+    // guard MUST defer daily_statistics repair and leave status = 0 so truncated chain state is never persisted!
     sqlx::query(
         "INSERT INTO forked_events (block_number, epoch_number, block_timestamp, status, created_at, updated_at) \
          VALUES (0, 0, $1, 0, NOW(), NOW())",
@@ -857,13 +858,16 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .unwrap();
     let _ = run_daily_statistics_and_fork_repair(&pool, &cfg)
         .await
-        .expect("daily stats + fork repair");
-    let pending_forks: i64 =
+        .expect("daily stats + fork repair (deferred while incomplete)");
+    let pending_forks_before: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM forked_events WHERE status = 0")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(pending_forks, 0, "pending forked_events must be marked processed (1)");
+    assert_eq!(
+        pending_forks_before, 1,
+        "pending forked_events must stay status=0 until BlockSyncer catches up past latest_day_ts"
+    );
 
     // Regression check (Pass-2 P0 #7): BEFORE a block from today exists, catch-up MUST refuse to persist partial-day snapshots!
     assert_eq!(
@@ -892,6 +896,20 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .fetch_one(&pool)
     .await
     .unwrap();
+
+    // Now that yesterday is complete, forked_events repair MUST run and mark status = 1!
+    let _ = run_daily_statistics_and_fork_repair(&pool, &cfg)
+        .await
+        .expect("daily stats + fork repair (after today block synced)");
+    let pending_forks_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM forked_events WHERE status = 0")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending_forks_after, 0,
+        "pending forked_events must be marked processed (1) once chain catches up"
+    );
 
     let _ = run_udt_hourly_statistics(&pool)
         .await

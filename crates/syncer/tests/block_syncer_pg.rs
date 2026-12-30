@@ -96,27 +96,86 @@ impl CkbSyncRpc for MockCkbRpc {
     }
 
     async fn get_block_cycles(&self, block_hash: &str) -> Result<Option<Vec<u64>>> {
-        Ok(self.cycles.lock().unwrap().get(block_hash).cloned())
+        if let Some(c) = self.cycles.lock().unwrap().get(block_hash).cloned() {
+            return Ok(Some(c));
+        }
+        // Fallback for synthetic blocks that didn't explicitly register cycles:
+        // return 0 cycles per non-cellbase tx so strict RPC null checks pass.
+        let blocks = self.blocks.lock().unwrap();
+        for b in blocks.values() {
+            let h = format!("0x{}", hex::encode(b.header.hash.as_bytes()));
+            if h == block_hash {
+                let n = b.transactions.len().saturating_sub(1);
+                return Ok(Some(vec![0; n]));
+            }
+        }
+        Ok(None)
     }
 
     async fn get_block_economic_state(
         &self,
         block_hash: &str,
     ) -> Result<Option<BlockEconomicState>> {
-        Ok(self
+        if let Some(es) = self
             .economic_states
             .lock()
             .unwrap()
             .get(block_hash)
-            .cloned())
+            .cloned()
+        {
+            return Ok(Some(es));
+        }
+        // Fallback for synthetic blocks that didn't explicitly register economic state.
+        let blocks = self.blocks.lock().unwrap();
+        for b in blocks.values() {
+            let h = format!("0x{}", hex::encode(b.header.hash.as_bytes()));
+            if h == block_hash {
+                return Ok(Some(BlockEconomicState {
+                    issuance: BlockIssuance {
+                        primary: 0u64.into(),
+                        secondary: 0u64.into(),
+                    },
+                    miner_reward: MinerReward {
+                        primary: 0u64.into(),
+                        secondary: 0u64.into(),
+                        committed: 0u64.into(),
+                        proposal: 0u64.into(),
+                    },
+                    txs_fee: 0u64.into(),
+                    finalized_at: H256::default(),
+                }));
+            }
+        }
+        Ok(None)
     }
 
     async fn get_block_median_time(&self, block_hash: &str) -> Result<Option<u64>> {
-        Ok(self.median_times.lock().unwrap().get(block_hash).copied())
+        if let Some(ts) = self.median_times.lock().unwrap().get(block_hash).copied() {
+            return Ok(Some(ts));
+        }
+        let blocks = self.blocks.lock().unwrap();
+        for b in blocks.values() {
+            let h = format!("0x{}", hex::encode(b.header.hash.as_bytes()));
+            if h == block_hash {
+                return Ok(Some(u64::from(b.header.inner.timestamp)));
+            }
+        }
+        Ok(None)
     }
 
     async fn get_epoch_by_number(&self, epoch_number: u64) -> Result<Option<EpochView>> {
-        Ok(self.epochs.lock().unwrap().get(&epoch_number).cloned())
+        if let Some(ev) = self.epochs.lock().unwrap().get(&epoch_number).cloned() {
+            return Ok(Some(ev));
+        }
+        if epoch_number == 0 {
+            return Ok(Some(EpochView {
+                number: 0u64.into(),
+                start_number: 0u64.into(),
+                length: 1000u64.into(),
+                compact_target: 0x2001_0000u32.into(),
+            }));
+        }
+        Ok(None)
     }
 }
 
@@ -371,10 +430,13 @@ async fn snapshot_db_state(pool: &PgPool) -> Result<serde_json::Value> {
         ),
         (
             "contracts",
-            "SELECT deployed_cell_output_id, is_lock_script, is_type_script, \
-                    referring_cells_count::text, total_referring_cells_capacity::text, \
-                    ckb_transactions_count::text \
-             FROM contracts ORDER BY deployed_cell_output_id",
+            "SELECT encode(co.tx_hash, 'hex') AS deployed_tx_hash, co.cell_index AS deployed_cell_index, \
+                    c.is_lock_script, c.is_type_script, \
+                    c.referring_cells_count::text, c.total_referring_cells_capacity::text, \
+                    c.ckb_transactions_count::text \
+             FROM contracts c \
+             JOIN cell_outputs co ON co.id = c.deployed_cell_output_id AND co.status IN (0, 1) \
+             ORDER BY deployed_tx_hash, deployed_cell_index",
         ),
         (
             "mining_infos",

@@ -7,7 +7,7 @@ use crate::block_syncer::delta::{
 };
 use crate::block_syncer::stats::delete_epoch_statistic;
 use crate::block_syncer::tokens::revert_tokens;
-use crate::block_syncer::udt::sync_udt_accounts_and_totals;
+use crate::block_syncer::udt::{revert_udt_and_metadata_rows, sync_udt_accounts_and_totals};
 use crate::cell_classifier::CellType;
 use crate::codecs::{base_reward, decode_hex_bytea};
 use crate::tx_parser::ParsedScript;
@@ -56,6 +56,8 @@ pub async fn revert_tip_block(
     }
 
     // 2. Reconstruct all created cells (`cell_outputs WHERE block_id = tip.id`).
+    //    Also join `cell_data` only for `OmigaInscriptionInfo` cells so reorg cleanup knows
+    //    the exact `udt_hash` created by a reverted inscription info output.
     let created_rows = sqlx::query(
         "SELECT co.id, co.ckb_transaction_id, co.tx_hash, co.cell_index, \
                 co.capacity::bigint AS capacity, \
@@ -64,13 +66,16 @@ pub async fn revert_tip_block(
                 co.lock_script_id, co.type_script_id, co.type_hash, co.data_hash, \
                 COALESCE(co.dao, '') AS dao, co.udt_amount, \
                 ls.code_hash AS lock_code_hash, COALESCE(ls.hash_type, 'type') AS lock_hash_type, \
-                ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args \
+                ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
+                cd.data AS omiga_data \
          FROM cell_outputs co \
          LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
          LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
+         LEFT JOIN cell_data cd ON cd.cell_output_id = co.id AND co.cell_type = $2 \
          WHERE co.block_id = $1",
     )
     .bind(BigDecimal::from(tip.id))
+    .bind(CellType::OmigaInscriptionInfo as i32)
     .fetch_all(&mut *db_tx)
     .await
     .context("failed to load tip created cells")?;
@@ -144,7 +149,7 @@ pub async fn revert_tip_block(
             type_script,
             udt_amount: r.try_get("udt_amount")?,
             data_hash_hex,
-            data_bytes: None,
+            data_bytes: r.try_get("omiga_data")?,
             block_id: tip.id,
             block_timestamp: tip.timestamp,
             dao: r.try_get("dao")?,
@@ -294,6 +299,19 @@ pub async fn revert_tip_block(
         )
         .bind(&tip_tx_ids)
         .bind(&created_cell_ids)
+        .fetch_all(&mut *db_tx)
+        .await?
+    };
+
+    let reverted_dep_contract_cell_ids: Vec<i64> = if tip_tx_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT DISTINCT contract_cell_id \
+             FROM cell_dependencies \
+             WHERE ckb_transaction_id = ANY($1)",
+        )
+        .bind(&tip_tx_ids)
         .fetch_all(&mut *db_tx)
         .await?
     };
@@ -455,10 +473,15 @@ pub async fn revert_tip_block(
 
     // 11. Reconcile pre-existing contracts (cleanup first-discovered rows / reverted role flips)
     //     and revert tokens AFTER cell resurrection so transferred/burned items restore from live cells!
-    reconcile_reverted_preexisting_contracts(&mut db_tx, &preexisting_dep_contract_ids).await?;
+    reconcile_reverted_preexisting_contracts(
+        &mut db_tx,
+        &preexisting_dep_contract_ids,
+        &reverted_dep_contract_cell_ids,
+    )
+    .await?;
     revert_tokens(&mut db_tx, &tip_tx_ids).await?;
 
-    // 12. Revert `udt_accounts` & `udts` aggregate totals symmetrically.
+    // 12. Revert `udt_accounts`, `udts` aggregate totals, and newly-created/upgraded metadata rows.
     sync_udt_accounts_and_totals(
         &mut db_tx,
         &created_cells,
@@ -466,6 +489,7 @@ pub async fn revert_tip_block(
         Direction::Backward,
     )
     .await?;
+    revert_udt_and_metadata_rows(&mut db_tx, cfg, &created_cells).await?;
 
     // 13. Delete committed `ckb_transactions` for tip block.
     sqlx::query("DELETE FROM ckb_transactions WHERE block_id = $1")

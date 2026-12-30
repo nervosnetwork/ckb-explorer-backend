@@ -93,9 +93,10 @@ pub async fn import_pending_entries(
 
     let committed_rows = sqlx::query(
         "SELECT id, tx_hash, block_timestamp, confirmation_time \
-         FROM ckb_transactions_committed \
-         WHERE tx_hash = ANY($1)",
+         FROM ckb_transactions \
+         WHERE tx_status = $1 AND tx_hash = ANY($2)",
     )
+    .bind(TX_STATUS_COMMITTED)
     .bind(&all_tx_hashes_bytes)
     .fetch_all(&mut *conn)
     .await
@@ -168,11 +169,20 @@ pub async fn import_pending_entries(
         .collect()
     };
 
-    // 3. Parse all pending transactions.
+    // 3. Parse all pending transactions, deduplicating by tx_hash_hex (keeping the latest entry)
+    // so duplicate WS events in the same micro-batch cannot double-count account_books.income.
     let mut parsed_txs: Vec<ParsedPendingTx> = Vec::with_capacity(to_import_entries.len());
+    let mut seen_idx: HashMap<String, usize> = HashMap::with_capacity(to_import_entries.len());
     for entry in &to_import_entries {
         match parse_pool_tx_entry(entry, classifier, |th| omiga_set.contains(th)) {
-            Ok(p) => parsed_txs.push(p),
+            Ok(p) => {
+                if let Some(&existing_i) = seen_idx.get(&p.tx_hash_hex) {
+                    parsed_txs[existing_i] = p;
+                } else {
+                    seen_idx.insert(p.tx_hash_hex.clone(), parsed_txs.len());
+                    parsed_txs.push(p);
+                }
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "skipping malformed pool transaction");
             }
@@ -849,10 +859,7 @@ async fn run_ws_loop(
             _ = shutdown_rx.changed() => break,
         };
         let (mut ws_stream, _) = match conn_res {
-            Ok(pair) => {
-                backoff_secs = 1;
-                pair
-            }
+            Ok(pair) => pair,
             Err(err) => {
                 tracing::error!(ws_url = %ws_url, error = %err, retry_secs = backoff_secs, "CKB WebSocket connect failed");
                 tokio::select! {
@@ -879,7 +886,12 @@ async fn run_ws_loop(
         });
 
         if let Err(err) = ws_stream.send(Message::Text(sub_new.to_string().into())).await {
-            tracing::error!(error = %err, "failed to send new_transaction subscribe");
+            tracing::error!(error = %err, retry_secs = backoff_secs, "failed to send new_transaction subscribe");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(backoff_secs)) => {}
+                _ = shutdown_rx.changed() => break,
+            }
+            backoff_secs = (backoff_secs * 2).min(30);
             continue;
         }
         if let Err(err) = ws_stream.send(Message::Text(sub_rej.to_string().into())).await {
@@ -916,6 +928,7 @@ async fn run_ws_loop(
                     };
                     match msg {
                         Message::Text(text) => {
+                            backoff_secs = 1;
                             // Capture subscription IDs from JSON-RPC responses (id=1 / id=2).
                             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
                                 if let Some(id) = v.get("id").and_then(|i| i.as_u64()) {

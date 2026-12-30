@@ -233,8 +233,29 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
                 }
             };
 
-            let mut conn = self.pool.acquire().await?;
-            let local_tip = load_local_tip(&mut conn).await?;
+            let mut conn = match self.pool.acquire().await {
+                Ok(c) => c,
+                Err(err) => {
+                    tracing::warn!(error = %err, "failed to acquire PG connection for load_local_tip; retrying");
+                    prefetch_queue.clear();
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            };
+            let local_tip = match load_local_tip(&mut conn).await {
+                Ok(tip) => tip,
+                Err(err) => {
+                    tracing::warn!(error = %err, "load_local_tip failed; retrying");
+                    drop(conn);
+                    prefetch_queue.clear();
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        _ = tokio::time::sleep(Duration::from_secs(2)) => continue,
+                    }
+                }
+            };
             drop(conn);
 
             let next_number: u64 = local_tip.as_ref().map(|b| (b.number + 1) as u64).unwrap_or(0);

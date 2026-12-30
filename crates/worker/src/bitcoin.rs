@@ -31,7 +31,19 @@ pub struct HttpBitcoinClient {
 
 impl HttpBitcoinClient {
     pub fn from_config(cfg: &Config) -> Option<Self> {
-        if cfg.bitcoin_node_url.is_none() && cfg.bitcoin_signet_node_url.is_none() {
+        let bitcoin_url = cfg
+            .bitcoin_node_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let signet_url = cfg
+            .bitcoin_signet_node_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if bitcoin_url.is_none() && signet_url.is_none() {
             return None;
         }
         let is_mainnet = cfg.net_mode == "mainnet";
@@ -47,8 +59,8 @@ impl HttpBitcoinClient {
                 std::env::var("UNISAT_MAINNET_HOST"),
                 std::env::var("UNISAT_MAINNET_TOKEN"),
             ) {
-                if !host.is_empty() && !token.is_empty() {
-                    unisat_endpoints.push((host, token));
+                if !host.trim().is_empty() && !token.trim().is_empty() {
+                    unisat_endpoints.push((host.trim().to_string(), token.trim().to_string()));
                 }
             }
         } else {
@@ -57,8 +69,8 @@ impl HttpBitcoinClient {
                 ("UNISAT_SIGNET_HOST", "UNISAT_SIGNET_TOKEN"),
             ] {
                 if let (Ok(host), Ok(token)) = (std::env::var(hk), std::env::var(tk)) {
-                    if !host.is_empty() && !token.is_empty() {
-                        unisat_endpoints.push((host, token));
+                    if !host.trim().is_empty() && !token.trim().is_empty() {
+                        unisat_endpoints.push((host.trim().to_string(), token.trim().to_string()));
                     }
                 }
             }
@@ -72,8 +84,8 @@ impl HttpBitcoinClient {
         Some(Self {
             client,
             is_mainnet,
-            bitcoin_url: cfg.bitcoin_node_url.clone(),
-            signet_url: cfg.bitcoin_signet_node_url.clone(),
+            bitcoin_url,
+            signet_url,
             signet_auth,
             unisat_endpoints,
         })
@@ -200,29 +212,59 @@ impl BitcoinClient for HttpBitcoinClient {
                     "{}/v1/indexer/tx/{txid}/outs?cursor={cursor}&size=1000",
                     host.trim_end_matches('/')
                 );
-                let resp = self
+                let resp = match self
                     .client
                     .get(&url)
                     .header("Authorization", format!("Bearer {token}"))
                     .send()
-                    .await;
-                let Ok(resp) = resp else {
-                    break;
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(err) => {
+                        tracing::warn!(host = %host, txid = %txid, error = %err, "Unisat HTTP request failed");
+                        break;
+                    }
                 };
-                let Ok(val) = resp.json::<Value>().await else {
+                if !resp.status().is_success() {
+                    tracing::warn!(
+                        host = %host,
+                        txid = %txid,
+                        status = %resp.status(),
+                        "Unisat returned non-2xx HTTP status"
+                    );
                     break;
+                }
+                let val = match resp.json::<Value>().await {
+                    Ok(v) => v,
+                    Err(err) => {
+                        tracing::warn!(host = %host, txid = %txid, error = %err, "Unisat JSON decode failed");
+                        break;
+                    }
                 };
                 if val.get("code").and_then(|v| v.as_i64()) != Some(0) {
+                    tracing::warn!(
+                        host = %host,
+                        txid = %txid,
+                        code = ?val.get("code"),
+                        msg = ?val.get("msg"),
+                        "Unisat returned non-zero code"
+                    );
                     break;
                 }
                 let Some(arr) = val.get("data").and_then(|v| v.as_array()) else {
+                    tracing::warn!(host = %host, txid = %txid, "Unisat response missing data array");
                     break;
                 };
                 let page_len = arr.len();
                 all_outs.extend(arr.iter().cloned());
                 tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 if page_len < 1000 {
-                    return Ok(Some(all_outs));
+                    // On testnet, an empty `data: []` from the first host should fall through
+                    // to the next endpoint (e.g. Signet) rather than short-circuiting.
+                    if !all_outs.is_empty() {
+                        return Ok(Some(all_outs));
+                    }
+                    break;
                 }
                 cursor += 1000;
             }
@@ -366,16 +408,25 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         return Ok(0);
     }
 
-    // Load both created outputs and consumed input cells for this block's txs matching RGB++ or BTC time lock scripts.
+    // Load both created outputs and consumed input cells for this block's txs matching RGB++ or
+    // BTC time lock scripts using two partition-pruned UNION branches (avoids OR scan on cell_outputs_dead).
     let tx_ids_bd: Vec<BigDecimal> = tx_ids.iter().map(|&id| BigDecimal::from(id)).collect();
     let rows = sqlx::query(
-        "SELECT DISTINCT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
+        "SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
                 co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
                 co.status, ls.code_hash, ls.args \
          FROM cell_outputs co \
          JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-         WHERE ls.hash_type = 'type' AND ls.code_hash = ANY($1) \
-           AND (co.ckb_transaction_id = ANY($2) OR co.consumed_by_id = ANY($3))",
+         WHERE co.status IN (0, 1) AND co.ckb_transaction_id = ANY($2) \
+           AND ls.hash_type = 'type' AND ls.code_hash = ANY($1) \
+         UNION \
+         SELECT co.id, co.ckb_transaction_id, co.consumed_by_id::bigint AS consumed_by_id, \
+                co.address_id::bigint AS address_id, COALESCE(co.block_timestamp, 0)::bigint AS block_ts, \
+                co.status, ls.code_hash, ls.args \
+         FROM cell_outputs co \
+         JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+         WHERE co.status = 1 AND co.consumed_by_id = ANY($3) \
+           AND ls.hash_type = 'type' AND ls.code_hash = ANY($1)",
     )
     .bind(&all_bins)
     .bind(&tx_ids)
@@ -459,15 +510,34 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         client.batch_get_raw_transactions(&txid_list).await?
     };
 
+    // Grace window (30 minutes) for Bitcoin mempool/block propagation delay on recent CKB blocks.
+    // Once a CKB block is older than this window, a definitive Bitcoin RPC `-5` ("No such mempool
+    // or blockchain transaction") indicates an unbroadcast/RBF-dropped/bogus txid in an output lock
+    // arg and MUST be skipped so it never permanently deadlocks the sequential watermark.
+    const BTC_MISSING_TX_GRACE_MS: i64 = 30 * 60 * 1000;
+    let now_ms = chrono::Utc::now().timestamp_millis();
+
     let mut db_tx = pool.begin().await?;
     let mut imported = 0usize;
 
     for cand in &new_candidates {
         let Some(raw_tx) = raw_txs.get(&cand.txid) else {
-            return Err(anyhow!(
-                "Bitcoin RPC returned no raw transaction for {} in block {block_number}; will retry before advancing watermark",
-                cand.txid
-            ));
+            let age_ms = now_ms.saturating_sub(cand.block_timestamp);
+            if cand.block_timestamp > 0 && age_ms < BTC_MISSING_TX_GRACE_MS {
+                return Err(anyhow!(
+                    "Bitcoin RPC returned no raw transaction (-5) for {} in recent block {block_number} (age {}s < 1800s); will retry before advancing watermark",
+                    cand.txid,
+                    age_ms / 1000
+                ));
+            }
+            tracing::warn!(
+                txid = %cand.txid,
+                cell_output_id = cand.cell_output_id,
+                block_number,
+                age_secs = age_ms / 1000,
+                "Bitcoin RPC returned -5 for aged CKB block; skipping unresolvable candidate to prevent watermark deadlock"
+            );
+            continue;
         };
         let btc_tx_id = upsert_bitcoin_transaction(&mut db_tx, raw_tx, cand.block_timestamp).await?;
 
@@ -824,7 +894,7 @@ async fn build_bitcoin_annotations(
         let in_rows = sqlx::query(
             "SELECT co.type_script_id IS NOT NULL AS has_type, bt.lock_type \
              FROM cell_inputs ci \
-             JOIN cell_outputs co ON co.id = ci.previous_cell_output_id \
+             JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
              LEFT JOIN bitcoin_transfers bt ON bt.cell_output_id = co.id \
              WHERE ci.ckb_transaction_id = $1 AND ci.previous_cell_output_id IS NOT NULL",
         )
@@ -1033,7 +1103,7 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
             "SELECT bv.id, bv.status AS vout_status, co.status AS cell_status \
              FROM bitcoin_vouts bv \
              JOIN bitcoin_transactions btx ON btx.id = bv.bitcoin_transaction_id \
-             LEFT JOIN cell_outputs co ON co.id = bv.cell_output_id \
+             LEFT JOIN cell_outputs co ON co.id = bv.cell_output_id AND co.status IN (0, 1) \
              WHERE btx.txid = $1 AND bv.index = $2 AND bv.op_return = false",
         )
         .bind(txid.as_bytes())

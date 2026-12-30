@@ -131,6 +131,24 @@ pub async fn apply_tokens(
     }
 
     refresh_token_collection_counts(db_tx, &touched_collections).await?;
+
+    // Delete any touched collection that now has 0 items and no remaining committed backing cell.
+    let mut coll_ids: Vec<i64> = touched_collections.into_iter().collect();
+    coll_ids.sort_unstable();
+    for cid in coll_ids {
+        sqlx::query(
+            "DELETE FROM token_collections tc \
+             WHERE tc.id = $1 \
+               AND COALESCE(tc.items_count, 0) = 0 \
+               AND NOT EXISTS (SELECT 1 FROM token_items ti WHERE ti.collection_id = tc.id) \
+               AND (tc.cell_id IS NULL OR NOT EXISTS ( \
+                   SELECT 1 FROM cell_outputs co WHERE co.id = tc.cell_id AND co.status IN (0, 1) \
+               ))",
+        )
+        .bind(cid)
+        .execute(&mut **db_tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -274,6 +292,24 @@ pub async fn revert_tokens(
     }
 
     refresh_token_collection_counts(db_tx, &touched_collections).await?;
+
+    // Delete any touched collection that now has 0 items and no remaining committed backing cell.
+    let mut coll_ids: Vec<i64> = touched_collections.into_iter().collect();
+    coll_ids.sort_unstable();
+    for cid in coll_ids {
+        sqlx::query(
+            "DELETE FROM token_collections tc \
+             WHERE tc.id = $1 \
+               AND COALESCE(tc.items_count, 0) = 0 \
+               AND NOT EXISTS (SELECT 1 FROM token_items ti WHERE ti.collection_id = tc.id) \
+               AND (tc.cell_id IS NULL OR NOT EXISTS ( \
+                   SELECT 1 FROM cell_outputs co WHERE co.id = tc.cell_id AND co.status IN (0, 1) \
+               ))",
+        )
+        .bind(cid)
+        .execute(&mut **db_tx)
+        .await?;
+    }
     Ok(())
 }
 
@@ -426,7 +462,7 @@ async fn find_or_create_mnft_collection(
         "SELECT co.id, co.address_id::bigint AS addr_id, co.block_timestamp::bigint AS block_timestamp, cd.data \
          FROM cell_outputs co \
          LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-         WHERE co.type_script_id = $1 \
+         WHERE co.type_script_id = $1 AND co.status IN (0, 1) \
          ORDER BY co.status ASC, co.id DESC LIMIT 1",
     )
     .bind(class_ts_id)
@@ -496,29 +532,23 @@ async fn find_or_create_nrc721_collection(
     .fetch_optional(&mut **db_tx)
     .await?;
 
-    let (mut cell_id, mut name, mut symbol, mut icon_url, factory_id_opt) = if let Some(r) = factory_row {
+    let (mut name, mut symbol, mut icon_url, factory_id_opt) = if let Some(r) = factory_row {
         let fid: i64 = r.try_get("id")?;
         let n: Option<String> = r.try_get("name")?;
         let s: Option<String> = r
             .try_get::<Option<String>, _>("symbol")?
             .map(|x| sanitize_string(&x).chars().take(16).collect());
         let u: Option<String> = r.try_get("base_token_uri")?;
-        (
-            Some(checked_i32(fid, "token_collections.cell_id")?),
-            n,
-            s,
-            u,
-            Some(fid),
-        )
+        (n, s, u, Some(fid))
     } else {
-        (None, None, None, None, None)
+        (None, None, None, None)
     };
 
-    // Match Ruby NrcFactoryCell#last_cell (creator_id, block_timestamp) + `#parse_data` fallback
-    // when an unparsed stub `nrc_factory_cells` row has blank name/symbol.
+    // Match Ruby NrcFactoryCell#last_cell (cell_id, creator_id, block_timestamp) + `#parse_data`
+    // fallback when an unparsed stub `nrc_factory_cells` row has blank name/symbol.
     let factory_cell = sqlx::query(
-        "SELECT co.address_id::bigint AS addr_id, co.block_timestamp::bigint AS block_timestamp, \
-                cd.data AS cell_data \
+        "SELECT co.id AS cell_output_id, co.address_id::bigint AS addr_id, \
+                co.block_timestamp::bigint AS block_timestamp, cd.data AS cell_data \
          FROM cell_outputs co \
          LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
          WHERE co.type_script_id = $1 AND co.status IN (0, 1) \
@@ -528,7 +558,8 @@ async fn find_or_create_nrc721_collection(
     .fetch_optional(&mut **db_tx)
     .await?;
 
-    let (creator_id, block_ts) = if let Some(fc) = factory_cell {
+    let (cell_id, creator_id, block_ts) = if let Some(fc) = factory_cell {
+        let co_id: i64 = fc.try_get("cell_output_id")?;
         let aid: i64 = fc.try_get("addr_id")?;
         let bts: Option<i64> = fc.try_get("block_timestamp")?;
         let needs_parse = name.as_deref().unwrap_or("").is_empty()
@@ -604,7 +635,6 @@ async fn find_or_create_nrc721_collection(
                     .execute(&mut **db_tx)
                     .await?;
 
-                    cell_id = Some(checked_i32(fid, "token_collections.cell_id")?);
                     name = Some(parsed.name);
                     symbol = Some(parsed.symbol.chars().take(16).collect());
                     icon_url = Some(parsed.base_token_uri);
@@ -612,11 +642,12 @@ async fn find_or_create_nrc721_collection(
             }
         }
         (
+            Some(checked_i32(co_id, "token_collections.cell_id")?),
             Some(checked_i32(aid, "token_collections.creator_id")?),
             bts,
         )
     } else {
-        (None, None)
+        (None, None, None)
     };
 
     let coll_id = upsert_token_collection(
@@ -660,7 +691,8 @@ async fn find_or_create_spore_collection(
              FROM type_scripts ts \
              JOIN cell_outputs co ON co.type_script_id = ts.id \
              LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-             WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' AND ts.args = $2 \
+             WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' \
+               AND ts.args = $2 AND co.status IN (0, 1) \
              ORDER BY co.status ASC, co.id DESC LIMIT 1",
         )
         .bind(&cluster_codes)
@@ -776,7 +808,7 @@ pub async fn upsert_token_collection(
             symbol = COALESCE(NULLIF(EXCLUDED.symbol, ''), token_collections.symbol), \
             description = COALESCE(NULLIF(EXCLUDED.description, ''), token_collections.description), \
             icon_url = COALESCE(NULLIF(EXCLUDED.icon_url, ''), token_collections.icon_url), \
-            tags = CASE WHEN cardinality(token_collections.tags) = 0 AND cardinality(EXCLUDED.tags) > 0 \
+            tags = CASE WHEN COALESCE(cardinality(token_collections.tags), 0) = 0 AND cardinality(EXCLUDED.tags) > 0 \
                         THEN EXCLUDED.tags ELSE token_collections.tags END, \
             updated_at = NOW() \
          RETURNING id",

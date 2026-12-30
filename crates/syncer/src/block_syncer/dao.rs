@@ -275,7 +275,9 @@ pub async fn apply_dao(
             "UPDATE dao_events \
              SET consumed_transaction_id = $1, consumed_block_timestamp = $2, updated_at = NOW() \
              WHERE block_id = $3 AND ckb_transaction_id = $4 AND event_type = $6 \
-               AND (cell_output_id = $7 OR (cell_output_id IS NULL AND cell_index = $5))",
+               AND (cell_output_id = $7 OR ( \
+                   cell_output_id IS NULL AND cell_index = $5 AND value = $8 AND consumed_transaction_id IS NULL \
+               ))",
         )
         .bind(cell.spending_tx_id)
         .bind(&ts_bd)
@@ -284,6 +286,7 @@ pub async fn apply_dao(
         .bind(cell.prev_cell_index)
         .bind(DAO_EVENT_WITHDRAW)
         .bind(cell.prev_cell_id)
+        .bind(BigDecimal::from(cell.capacity))
         .execute(&mut **db_tx)
         .await
         .context("failed to mark withdraw dao_event consumed")?;

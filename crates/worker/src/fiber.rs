@@ -53,11 +53,20 @@ impl FiberRpcClient for HttpFiberClient {
             .send()
             .await
             .with_context(|| format!("Fiber RPC {method} failed"))?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "Fiber RPC {method} returned HTTP {}",
+                resp.status()
+            ));
+        }
         let val: Value = resp.json().await?;
         if let Some(err) = val.get("error").filter(|v| !v.is_null()) {
             return Err(anyhow!("Fiber RPC {method} error: {err}"));
         }
-        Ok(val.get("result").cloned().unwrap_or(Value::Null))
+        val.get("result")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .ok_or_else(|| anyhow!("Fiber RPC {method} response missing non-null 'result'"))
     }
 }
 
@@ -112,9 +121,13 @@ async fn paginate_fiber<C: FiberRpcClient>(
             None => json!([{ "limit": "0x64" }]),
         };
         let res = client.call(method, params).await?;
-        if let Some(arr) = res.get(list_key).and_then(|v| v.as_array()) {
-            all.extend(arr.iter().cloned());
-        }
+        let arr = res
+            .get(list_key)
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| {
+                anyhow!("Fiber RPC {method} response missing array field '{list_key}'")
+            })?;
+        all.extend(arr.iter().cloned());
         let next = res
             .get("last_cursor")
             .and_then(|v| v.as_str())
@@ -525,20 +538,23 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
     .await?;
 
     let active_channels = sqlx::query(
-        "SELECT capacity::bigint AS cap, update_info_of_node1, update_info_of_node2 \
+        "SELECT capacity::text AS cap_s, update_info_of_node1, update_info_of_node2 \
          FROM fiber_graph_channels WHERE deleted_at IS NULL",
     )
     .fetch_all(&mut **db_tx)
     .await?;
 
     let total_channels = active_channels.len() as i64;
-    let mut total_capacity: i64 = 0;
-    let mut caps: Vec<i64> = Vec::with_capacity(active_channels.len());
-    let mut pair_fee_sums: Vec<i64> = Vec::new();
-    let mut all_fee_rates: Vec<i64> = Vec::new();
+    let mut total_capacity: i128 = 0;
+    let mut caps: Vec<i128> = Vec::with_capacity(active_channels.len());
+    let mut pair_fee_sums: Vec<i128> = Vec::new();
+    let mut all_fee_rates: Vec<i128> = Vec::new();
 
     for r in &active_channels {
-        let cap: i64 = r.try_get::<Option<i64>, _>("cap")?.unwrap_or(0);
+        let cap: i128 = r
+            .try_get::<Option<String>, _>("cap_s")?
+            .and_then(|s| parse_decimal_i128(&s))
+            .unwrap_or(0);
         total_capacity = total_capacity.saturating_add(cap);
         caps.push(cap);
 
@@ -548,10 +564,10 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
         let u2: Value = r
             .try_get::<Option<Value>, _>("update_info_of_node2")?
             .unwrap_or(Value::Null);
-        let f1 = parse_hex_i64(u1.get("fee_rate"));
-        let f2 = parse_hex_i64(u2.get("fee_rate"));
+        let f1 = parse_hex_i64(u1.get("fee_rate")).map(i128::from);
+        let f2 = parse_hex_i64(u2.get("fee_rate")).map(i128::from);
         if let (Some(a), Some(b)) = (f1, f2) {
-            pair_fee_sums.push(a + b);
+            pair_fee_sums.push(a.saturating_add(b));
         }
         if let Some(a) = f1 {
             all_fee_rates.push(a);
@@ -561,25 +577,30 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
         }
     }
 
+    let total_capacity_i64 = clamp_i128_to_i64(total_capacity);
     let mean_value_locked = if total_channels > 0 {
-        total_capacity / total_channels
+        clamp_i128_to_i64(total_capacity / (total_channels as i128))
     } else {
         0
     };
     let mean_fee_rate = if !pair_fee_sums.is_empty() {
-        (pair_fee_sums.iter().sum::<i64>() / pair_fee_sums.len() as i64) as i32
+        let sum: i128 = pair_fee_sums
+            .iter()
+            .fold(0i128, |acc, &v| acc.saturating_add(v));
+        clamp_i128_to_i32(sum / (pair_fee_sums.len() as i128))
     } else {
         0
     };
-    let medium_value_locked = median_i64(&mut caps);
-    let medium_fee_rate = median_i64(&mut all_fee_rates).map(|v| v as i32);
+    let medium_value_locked = median_i128(&mut caps).map(clamp_i128_to_i64);
+    let medium_fee_rate = median_i128(&mut all_fee_rates).map(clamp_i128_to_i32);
 
-    // `total_liquidity` matching FiberStatistic#total_liquidity
+    // `total_liquidity` matching FiberStatistic#total_liquidity (intentionally includes soft-deleted
+    // channels with `closed_transaction_id IS NULL`, matching `FiberGraphChannel.with_deleted`).
     let liq_rows = sqlx::query(
         "SELECT fgc.capacity::text AS cap_s, co.cell_type, co.type_hash, co.udt_amount::text AS udt_s \
          FROM fiber_graph_nodes fgn \
          JOIN fiber_graph_channels fgc ON (fgc.node1 = fgn.node_id OR fgc.node2 = fgn.node_id) \
-         LEFT JOIN cell_outputs co ON co.id = fgc.cell_output_id \
+         LEFT JOIN cell_outputs co ON co.id = fgc.cell_output_id AND co.status IN (0, 1) \
          WHERE fgn.deleted_at IS NULL AND fgc.closed_transaction_id IS NULL",
     )
     .fetch_all(&mut **db_tx)
@@ -633,7 +654,7 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
     )
     .bind(total_nodes as i32)
     .bind(total_channels as i32)
-    .bind(total_capacity)
+    .bind(total_capacity_i64)
     .bind(mean_value_locked)
     .bind(mean_fee_rate)
     .bind(medium_value_locked)
@@ -646,7 +667,21 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
     Ok(())
 }
 
-fn median_i64(vals: &mut [i64]) -> Option<i64> {
+fn parse_decimal_i128(s: &str) -> Option<i128> {
+    let trimmed = s.trim();
+    let int_part = trimmed.split('.').next()?;
+    int_part.parse::<i128>().ok()
+}
+
+fn clamp_i128_to_i64(v: i128) -> i64 {
+    v.clamp(i64::MIN as i128, i64::MAX as i128) as i64
+}
+
+fn clamp_i128_to_i32(v: i128) -> i32 {
+    v.clamp(i32::MIN as i128, i32::MAX as i128) as i32
+}
+
+fn median_i128(vals: &mut [i128]) -> Option<i128> {
     if vals.is_empty() {
         return None;
     }
@@ -655,6 +690,8 @@ fn median_i64(vals: &mut [i64]) -> Option<i64> {
     Some(if vals.len() % 2 == 1 {
         vals[mid]
     } else {
-        (vals[mid - 1] + vals[mid]) / 2
+        let a = vals[mid - 1];
+        let b = vals[mid];
+        (a / 2) + (b / 2) + ((a % 2 + b % 2) / 2)
     })
 }

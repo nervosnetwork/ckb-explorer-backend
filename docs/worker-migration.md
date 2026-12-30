@@ -12,12 +12,12 @@ The Rust `worker` runs inside the **same Docker image** (`ghcr.io/nervosnetwork/
 - **Per-task non-blocking PostgreSQL advisory locks (`overlap: false`)**: Every periodic/polling task acquires its own `rust_worker:<task_name>` advisory lock so concurrent runs never overlap.
 - **8 Focused Task Groups**:
   - **Group A — External Slow-RPC Async Loops** (auto-enabled when their respective URL env var is set):
-    1. **Bitcoin / RGB++**: Block cursor loop (every 3s, 20 blocks/batch; Mainnet Bitcoin RPC + Testnet Signet fallback) + `BitcoinVoutSpentChecker` (every 2h via Unisat API, durable PG cursor).
+    1. **Bitcoin / RGB++**: Block cursor loop (every 3s, 10 blocks/batch; Mainnet Bitcoin RPC + Testnet Signet fallback) + `BitcoinVoutSpentChecker` (every 2h via Unisat API, durable PG cursor).
     2. **CoTA**: Block cursor loop (every 5s; backs off 60s when `COTA_AGGREGATOR_URL` lags behind tip).
     3. **Fiber Graph**: `FiberGraphDetect` (every 4h with `paranoia` soft-delete + `fiber_statistics`) + `UpdateFiberChannel` (every 1h SQL reconciliation against `cell_outputs_dead`).
     4. **SSRI Contract Probe**: Polls newly discovered `contracts` every 30s (`SSRI_URL`) + retroactive `udts`/`udt_accounts`/`cell_outputs` backfill.
   - **Group B — Periodic Aggregations & Reports**:
-    5. **24h Sliding Windows & Contract Stats** (every 1h): `udts.h24_ckb_transactions_count`, `token_collections.h24_ckb_transactions_count`, `contracts.{h24_ckb_transactions_count, addresses_count, referring_cells_count, total_referring_cells_capacity, ckb_transactions_count}`.
+    5. **24h Sliding Windows & Contract Stats**: `sliding_windows_h24` (every 1h: `udts.h24_ckb_transactions_count`, `token_collections.h24_ckb_transactions_count`) + `contracts_stats` (every 6h: `contracts.{h24_ckb_transactions_count, addresses_count, referring_cells_count, total_referring_cells_capacity, ckb_transactions_count}`).
     6. **DAO Time-Accruing Metrics**: `dao_contracts.unclaimed_compensation` & `addresses.unclaimed_compensation` (every 1h), `addresses.average_deposit_time` (every 6h).
     7. **Daily Snapshots & Cross-Day Fork Repair** (checked every 30m, idempotent per Beijing UTC+8 day): `daily_statistics` (all 34 active columns + pending `forked_events` repair), `udt_hourly_statistics`, `rgbpp_assets_statistics`.
     8. **Materialized Views & Remaining Caches**: `udt_holder_allocations` (every 10m; PG-driven + optional Redis drain), `bitcoin_statistics` (every 30m), `average_block_time_by_hour` & `rolling_avg_block_time` materialized views (every 1h), `statistic_infos` (`blockchain_info` & `transaction_fee_rates` every 1h; `address_balance_ranking` & `last_n_days_transaction_fee_rates` every 4h).
@@ -39,7 +39,7 @@ The Rust `worker` runs inside the **same Docker image** (`ghcr.io/nervosnetwork/
 | `FIBER_NODE_URL` | Optional | Enables Fiber Graph sync |
 | `SSRI_URL` | Optional | Enables SSRI contract probe & backfill |
 | `REDIS_URL` | Optional | Only used to drain legacy `udt_holder_allocation` Redis set during transition; safe to omit once Ruby is retired |
-| `DB_MAX_CONNECTIONS` | Optional | Default `10` (minimum `8` recommended) |
+| `DB_MAX_CONNECTIONS` | Optional | Work pool size (clamped to min `16`), plus a dedicated `16`-connection advisory-lock pool (up to `32` total PG connections by default) |
 
 ---
 
@@ -85,7 +85,7 @@ spec:
             - name: RUST_LOG
               value: "info,sqlx::query=warn"
             - name: DB_MAX_CONNECTIONS
-              value: "8"
+              value: "16"
           resources:
             requests:
               cpu: "100m"
@@ -120,7 +120,7 @@ kubectl apply -f k8s/ckb-explorer-rust-worker.yaml
 
 1. Confirm `ckb-explorer-rust-blocksyncer` advances blocks smoothly and updates `epoch_statistics` on epoch boundaries.
 2. Confirm `ckb-explorer-rust-worker` logs clean completions for:
-   - `sliding_windows_and_contracts`, `dao_unclaimed_compensation`, `hourly_views_and_stats`, `statistic_info_4h`
+   - `sliding_windows_h24`, `contracts_stats`, `dao_unclaimed_compensation`, `hourly_views_and_stats`, `statistic_info_4h`
    - `daily_snapshots` (next day's `daily_statistics`, `udt_hourly_statistics`, `rgbpp_assets_statistics` on `/charts`)
    - `bitcoin_detect`, `cota_fetch`, `fiber_graph_detect`, `ssri_contract_probe`
 3. Verify `/charts`, `/nervosdao`, `/tokens`, `/scripts`, and RGB++/Fiber pages show fresh live data.

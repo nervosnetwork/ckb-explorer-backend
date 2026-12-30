@@ -67,8 +67,9 @@ pub async fn prefetch_block_data<R: CkbSyncRpc>(
         None
     };
 
-    let need_epoch = epoch_raw == 0 || epoch_len == 0 || block_num >= 12;
-    let need_cycles = block.transactions.len() > 1;
+    let need_epoch_strict = epoch_raw == 0 || epoch_len == 0;
+    let need_epoch = need_epoch_strict || block_num >= 12;
+    let need_cycles = block_num > 0 && block.transactions.len() > 1;
 
     let epoch_fut = async {
         if need_epoch {
@@ -107,7 +108,39 @@ pub async fn prefetch_block_data<R: CkbSyncRpc>(
 
     let (epoch_view, median_ts_opt, cycles, target_economic_state) =
         tokio::try_join!(epoch_fut, median_fut, cycles_fut, econ_fut)?;
-    let median_timestamp = median_ts_opt.unwrap_or(0) as i64;
+
+    if need_epoch_strict && epoch_view.is_none() {
+        anyhow::bail!(
+            "get_epoch_by_number({epoch_num}) returned null for block {block_num} ({block_hash_hex})"
+        );
+    }
+    let median_timestamp = median_ts_opt.ok_or_else(|| {
+        anyhow::anyhow!(
+            "get_block_median_time({block_hash_hex}) returned null for block {block_num}"
+        )
+    })? as i64;
+    if need_cycles {
+        let expected = block.transactions.len() - 1;
+        match cycles.as_ref() {
+            Some(c) if c.len() == expected => {}
+            Some(c) => {
+                anyhow::bail!(
+                    "get_block_cycles({block_hash_hex}) returned {} entries, expected {expected}",
+                    c.len()
+                );
+            }
+            None => {
+                anyhow::bail!(
+                    "get_block_cycles({block_hash_hex}) returned null for block {block_num}"
+                );
+            }
+        }
+    }
+    if target_hash_hex.is_some() && target_economic_state.is_none() {
+        anyhow::bail!(
+            "get_block_economic_state returned null for target block {target_block_num}"
+        );
+    }
 
     Ok(PrefetchedBlockData {
         block,

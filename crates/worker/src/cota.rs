@@ -146,7 +146,8 @@ pub async fn run_cota_step<C: CotaRpcClient>(
             "SELECT EXISTS( \
                 SELECT 1 FROM cell_outputs co \
                 JOIN ckb_transactions ct ON ct.id = co.ckb_transaction_id \
-                WHERE ct.block_number = $1 AND ct.tx_status = 2 AND co.cell_type IN (9, 10) \
+                WHERE ct.block_number = $1 AND ct.tx_status = 2 \
+                  AND co.status IN (0, 1) AND co.cell_type IN (9, 10) \
              ) OR EXISTS( \
                 SELECT 1 FROM cell_inputs ci \
                 JOIN ckb_transactions ct ON ct.id = ci.ckb_transaction_id \
@@ -190,12 +191,139 @@ pub async fn run_cota_step<C: CotaRpcClient>(
     Ok(CotaStepOutcome::Processed(processed))
 }
 
+struct PrefetchedCotaCollection {
+    name: Option<String>,
+    symbol: Option<String>,
+    description: Option<String>,
+    icon_url: Option<String>,
+    issuer_lock_hash: Option<String>,
+    mint_tx_hash: Option<String>,
+}
+
+async fn prefetch_unknown_cota_collections<C: CotaRpcClient>(
+    pool: &PgPool,
+    client: &C,
+    txs: &[Value],
+) -> Result<std::collections::HashMap<String, PrefetchedCotaCollection>> {
+    let mut cota_ids: Vec<String> = txs
+        .iter()
+        .filter_map(|t| t.get("cota_id").and_then(|v| v.as_str()).map(str::to_string))
+        .collect();
+    cota_ids.sort();
+    cota_ids.dedup();
+    if cota_ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+
+    let existing: HashSet<String> = sqlx::query_scalar::<_, String>(
+        "SELECT sn FROM token_collections WHERE standard = 'cota' AND sn = ANY($1)",
+    )
+    .bind(&cota_ids)
+    .fetch_all(pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let mut out = std::collections::HashMap::new();
+    for cota_id in cota_ids {
+        if existing.contains(&cota_id) {
+            continue;
+        }
+        let define_info = client
+            .call("get_define_info", json!({ "cota_id": &cota_id }))
+            .await
+            .with_context(|| format!("CoTA get_define_info({cota_id}) failed"))?;
+        let issuer_info = client
+            .call("get_issuer_info_by_cota_id", json!({ "cota_id": &cota_id }))
+            .await
+            .with_context(|| format!("CoTA get_issuer_info_by_cota_id({cota_id}) failed"))?;
+
+        let name = define_info
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(sanitize_string);
+        let symbol = define_info
+            .get("symbol")
+            .and_then(|v| v.as_str())
+            .map(sanitize_string);
+        let description = define_info
+            .get("description")
+            .and_then(|v| v.as_str())
+            .map(sanitize_string);
+        let icon_url = define_info
+            .get("image")
+            .and_then(|v| v.as_str())
+            .map(sanitize_string);
+        let issuer_lock_hash = issuer_info
+            .get("lock_hash")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+
+        // Best-effort mint tx lookup BEFORE opening a PG write transaction.
+        let mut mint_tx_hash: Option<String> = None;
+        for page in 0..100 {
+            let Ok(hist) = client
+                .call(
+                    "get_history_transactions",
+                    json!({
+                        "cota_id": &cota_id,
+                        "token_index": "0x00000000",
+                        "page": page,
+                        "page_size": 20
+                    }),
+                )
+                .await
+            else {
+                break;
+            };
+            let Some(arr) = hist.get("transactions").and_then(|v| v.as_array()) else {
+                break;
+            };
+            if arr.is_empty() {
+                break;
+            }
+            if let Some(mint) = arr.iter().find(|x| {
+                x.get("type")
+                    .or_else(|| x.get("tx_type"))
+                    .and_then(|v| v.as_str())
+                    == Some("mint")
+            }) {
+                mint_tx_hash = mint
+                    .get("tx_hash")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                break;
+            }
+            if arr.len() < 20 {
+                break;
+            }
+        }
+
+        out.insert(
+            cota_id,
+            PrefetchedCotaCollection {
+                name,
+                symbol,
+                description,
+                icon_url,
+                issuer_lock_hash,
+                mint_tx_hash,
+            },
+        );
+    }
+
+    Ok(out)
+}
+
 async fn import_cota_transactions<C: CotaRpcClient>(
     pool: &PgPool,
     cfg: &Config,
     client: &C,
     txs: &[Value],
 ) -> Result<()> {
+    // Pre-fetch all unknown CoTA collection metadata over HTTP BEFORE opening the PG write tx.
+    let prefetched = prefetch_unknown_cota_collections(pool, client, txs).await?;
+
     let mut db_tx = pool.begin().await?;
     let mut touched_collections: HashSet<i64> = HashSet::new();
 
@@ -244,7 +372,8 @@ async fn import_cota_transactions<C: CotaRpcClient>(
             None
         };
 
-        let coll_id = find_or_create_cota_collection(&mut db_tx, client, cota_id).await?;
+        let coll_id =
+            find_or_create_cota_collection(&mut db_tx, cota_id, prefetched.get(cota_id)).await?;
         touched_collections.insert(coll_id);
 
         let coll_id_i32 = i32::try_from(coll_id).context("token_collections.id overflows i32")?;
@@ -313,10 +442,10 @@ async fn import_cota_transactions<C: CotaRpcClient>(
     Ok(())
 }
 
-async fn find_or_create_cota_collection<C: CotaRpcClient>(
+async fn find_or_create_cota_collection(
     db_tx: &mut Transaction<'_, Postgres>,
-    client: &C,
     cota_id: &str,
+    meta: Option<&PrefetchedCotaCollection>,
 ) -> Result<i64> {
     if let Some(id) = sqlx::query_scalar::<_, i64>(
         "SELECT id FROM token_collections WHERE standard = 'cota' AND sn = $1 LIMIT 1",
@@ -328,111 +457,57 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
         return Ok(id);
     }
 
-    let define_info = client
-        .call("get_define_info", json!({ "cota_id": cota_id }))
-        .await
-        .with_context(|| format!("CoTA get_define_info({cota_id}) failed"))?;
-    let issuer_info = client
-        .call("get_issuer_info_by_cota_id", json!({ "cota_id": cota_id }))
-        .await
-        .with_context(|| format!("CoTA get_issuer_info_by_cota_id({cota_id}) failed"))?;
+    let name = meta.and_then(|m| m.name.as_deref());
+    let symbol = meta.and_then(|m| m.symbol.as_deref());
+    let description = meta.and_then(|m| m.description.as_deref());
+    let icon_url = meta.and_then(|m| m.icon_url.as_deref());
 
-    let name = define_info
-        .get("name")
-        .and_then(|v| v.as_str())
-        .map(sanitize_string);
-    let symbol = define_info
-        .get("symbol")
-        .and_then(|v| v.as_str())
-        .map(sanitize_string);
-    let description = define_info
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(sanitize_string);
-    let icon_url = define_info
-        .get("image")
-        .and_then(|v| v.as_str())
-        .map(sanitize_string);
-
-    let creator_id: Option<i32> = if let Some(lh) =
-        issuer_info.get("lock_hash").and_then(|v| v.as_str())
+    let creator_id: Option<i32> = if let Some(lh) = meta.and_then(|m| m.issuer_lock_hash.as_deref())
     {
         sqlx::query_scalar::<_, i64>("SELECT id FROM addresses WHERE lock_hash = $1 LIMIT 1")
             .bind(lh.as_bytes())
             .fetch_optional(&mut **db_tx)
             .await?
             .and_then(|id| {
-                i32::try_from(id).map_err(|_| {
-                    tracing::warn!(address_id = id, "cota creator_id overflows i32");
-                }).ok()
+                i32::try_from(id)
+                    .map_err(|_| {
+                        tracing::warn!(address_id = id, "cota creator_id overflows i32");
+                    })
+                    .ok()
             })
     } else {
         None
     };
 
-    // Best-effort mint cell lookup via get_history_transactions (mirrors FetchCotaWorker#find_cell_id)
     let mut cell_id: Option<i32> = None;
     let mut type_script_id: Option<i32> = None;
-    for page in 0..100 {
-        let Ok(hist) = client
-            .call(
-                "get_history_transactions",
-                json!({
-                    "cota_id": cota_id,
-                    "token_index": "0x00000000",
-                    "page": page,
-                    "page_size": 20
-                }),
+    if let Some(th) = meta.and_then(|m| m.mint_tx_hash.as_deref()) {
+        if let Ok(raw) = hex::decode(th.trim_start_matches("0x")) {
+            if let Some(row) = sqlx::query(
+                "SELECT id, type_script_id FROM cell_outputs \
+                 WHERE tx_hash = $1 AND status IN (0, 1) \
+                 ORDER BY id ASC LIMIT 1",
             )
-            .await
-        else {
-            break;
-        };
-        let Some(arr) = hist.get("transactions").and_then(|v| v.as_array()) else {
-            break;
-        };
-        if arr.is_empty() {
-            break;
-        }
-        if let Some(mint) = arr.iter().find(|x| {
-            x.get("type")
-                .or_else(|| x.get("tx_type"))
-                .and_then(|v| v.as_str())
-                == Some("mint")
-        }) {
-            if let Some(th) = mint.get("tx_hash").and_then(|v| v.as_str()) {
-                if let Ok(raw) = hex::decode(th.trim_start_matches("0x")) {
-                    if let Some(row) = sqlx::query(
-                        "SELECT id, type_script_id FROM cell_outputs \
-                         WHERE tx_hash = $1 AND status IN (0, 1) \
-                         ORDER BY id ASC LIMIT 1",
-                    )
-                    .bind(&raw)
-                    .fetch_optional(&mut **db_tx)
-                    .await?
-                    {
-                        let raw_cid: i64 = row.try_get("id")?;
-                        cell_id = i32::try_from(raw_cid)
+            .bind(&raw)
+            .fetch_optional(&mut **db_tx)
+            .await?
+            {
+                let raw_cid: i64 = row.try_get("id")?;
+                cell_id = i32::try_from(raw_cid)
+                    .map_err(|_| {
+                        tracing::warn!(cell_id = raw_cid, "cota cell_id overflows i32");
+                    })
+                    .ok();
+                type_script_id = row
+                    .try_get::<Option<i64>, _>("type_script_id")?
+                    .and_then(|v| {
+                        i32::try_from(v)
                             .map_err(|_| {
-                                tracing::warn!(cell_id = raw_cid, "cota cell_id overflows i32");
+                                tracing::warn!(ts_id = v, "cota type_script_id overflows i32");
                             })
-                            .ok();
-                        type_script_id = row
-                            .try_get::<Option<i64>, _>("type_script_id")?
-                            .and_then(|v| {
-                                i32::try_from(v)
-                                    .map_err(|_| {
-                                        tracing::warn!(ts_id = v, "cota type_script_id overflows i32");
-                                    })
-                                    .ok()
-                            });
-                    }
-                }
+                            .ok()
+                    });
             }
-            break;
-        }
-        if arr.len() < 20 {
-            break;
         }
     }
 
@@ -450,10 +525,10 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
          RETURNING id",
     )
     .bind(cota_id)
-    .bind(name.as_deref())
-    .bind(symbol.as_deref())
-    .bind(description.as_deref())
-    .bind(icon_url.as_deref())
+    .bind(name)
+    .bind(symbol)
+    .bind(description)
+    .bind(icon_url)
     .bind(creator_id)
     .bind(cell_id)
     .bind(type_script_id)

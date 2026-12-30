@@ -73,10 +73,11 @@ pub async fn run_worker() -> Result<()> {
 
     tracing::info!(
         net_mode = %cfg.net_mode,
-        bitcoin_enabled = cfg.bitcoin_node_url.is_some() || cfg.bitcoin_signet_node_url.is_some(),
-        cota_enabled = cfg.cota_aggregator_url.as_deref().is_some_and(|s| !s.is_empty()),
-        fiber_enabled = cfg.fiber_node_url.as_deref().is_some_and(|s| !s.is_empty()),
-        ssri_enabled = cfg.ssri_url.as_deref().is_some_and(|s| !s.is_empty()),
+        bitcoin_enabled = cfg.bitcoin_node_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty())
+            || cfg.bitcoin_signet_node_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()),
+        cota_enabled = cfg.cota_aggregator_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()),
+        fiber_enabled = cfg.fiber_node_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()),
+        ssri_enabled = cfg.ssri_url.as_deref().map(str::trim).is_some_and(|s| !s.is_empty()),
         "starting ckb-explorer-rust worker"
     );
 

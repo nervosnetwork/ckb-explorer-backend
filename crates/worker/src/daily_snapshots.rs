@@ -96,6 +96,9 @@ async fn latest_committed_block_ts_ms(pool: &PgPool) -> Result<Option<i64>> {
 /// repair any cross-day historical `forked_events` (`status = 0`, replacing `Charts::ForkedEventProcessor`).
 pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -> Result<usize> {
     let mut generated = 0usize;
+    let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
+        return Ok(0);
+    };
 
     // 1. Cross-day forked_events repair (`Charts::ForkedEventProcessor`):
     //    Rebuilds BOTH affected `epoch_statistics` AND the contiguous range of `daily_statistics`
@@ -110,7 +113,9 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
     if !pending_forks.is_empty() {
         let latest_ds: Option<(i32, i64)> = sqlx::query_as(
             "SELECT created_at_unixtimestamp, COALESCE(block_timestamp, 0)::bigint \
-             FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1",
+             FROM daily_statistics \
+             WHERE created_at_unixtimestamp IS NOT NULL \
+             ORDER BY created_at_unixtimestamp DESC LIMIT 1",
         )
         .fetch_optional(pool)
         .await?;
@@ -138,51 +143,69 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
             }
         }
 
-        // Repair affected completed epochs (> 0)
-        let mut sorted_epochs: Vec<i64> = epochs_to_repair.into_iter().collect();
-        sorted_epochs.sort_unstable();
-        for ep in sorted_epochs {
-            let ep_len: Option<i64> = sqlx::query_scalar(
-                "SELECT MAX(COALESCE(length, 0))::bigint FROM blocks WHERE epoch = $1",
-            )
-            .bind(ep)
-            .fetch_optional(pool)
-            .await?
-            .flatten();
-            if let Some(len) = ep_len.filter(|&l| l > 0) {
-                let mut db_tx = pool.begin().await?;
-                let _ = maybe_upsert_epoch_statistic(&mut db_tx, ep, len).await?;
-                db_tx.commit().await?;
+        // Sync-completeness guard: if a cross-day reorg just rolled back tip, wait until
+        // BlockSyncer finishes re-syncing past the end of `latest_day_ts` before repairing
+        // `daily_statistics` and marking `forked_events.status = 1`.
+        let can_repair_daily = match (min_affected_day, latest_ds) {
+            (Some(_), Some((latest_day_ts, _))) => {
+                let latest_day_end_ms = (latest_day_ts as i64 + 86_400) * 1000 - 1;
+                max_block_ts_ms > latest_day_end_ms
             }
-        }
+            _ => true,
+        };
 
-        // Repair contiguous range of daily_statistics from earliest affected day through latest_day_ts
-        if let (Some(start_day), Some((latest_day_ts, _))) = (min_affected_day, latest_ds) {
-            let mut cursor = start_day;
-            while cursor <= latest_day_ts as i64 {
-                if generate_daily_statistic_for_day(pool, cfg, cursor).await? {
-                    generated += 1;
+        if !can_repair_daily {
+            tracing::warn!(
+                max_block_ts_ms,
+                latest_ds_day = ?latest_ds.map(|(d, _)| d),
+                "deferring forked_events daily_statistics repair until BlockSyncer catches up past latest generated day"
+            );
+        } else {
+            // Repair affected completed epochs (> 0)
+            let mut sorted_epochs: Vec<i64> = epochs_to_repair.into_iter().collect();
+            sorted_epochs.sort_unstable();
+            for ep in sorted_epochs {
+                let ep_len: Option<i64> = sqlx::query_scalar(
+                    "SELECT MAX(COALESCE(length, 0))::bigint FROM blocks WHERE epoch = $1",
+                )
+                .bind(ep)
+                .fetch_optional(pool)
+                .await?
+                .flatten();
+                if let Some(len) = ep_len.filter(|&l| l > 0) {
+                    let mut db_tx = pool.begin().await?;
+                    let _ = maybe_upsert_epoch_statistic(&mut db_tx, ep, len).await?;
+                    db_tx.commit().await?;
                 }
-                cursor += 86_400;
             }
-        }
 
-        sqlx::query("UPDATE forked_events SET status = 1, updated_at = NOW() WHERE id = ANY($1)")
-            .bind(&fork_ids)
-            .execute(pool)
-            .await?;
+            // Repair contiguous range of daily_statistics from earliest affected day through latest_day_ts
+            if let (Some(start_day), Some((latest_day_ts, _))) = (min_affected_day, latest_ds) {
+                let mut cursor = start_day;
+                while cursor <= latest_day_ts as i64 {
+                    if generate_daily_statistic_for_day(pool, cfg, cursor).await? {
+                        generated += 1;
+                    }
+                    cursor += 86_400;
+                }
+            }
+
+            sqlx::query("UPDATE forked_events SET status = 1, updated_at = NOW() WHERE id = ANY($1)")
+                .bind(&fork_ids)
+                .execute(pool)
+                .await?;
+        }
     }
 
     // 2. Daily catch-up up to yesterday (Beijing TZ), strictly gated on `MAX(blocks.timestamp) > day_end_ms`
     //    so a lagging BlockSyncer NEVER permanently persists a partial-day snapshot.
-    let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
-        return Ok(generated);
-    };
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
     let last_day: Option<i32> = sqlx::query_scalar(
-        "SELECT created_at_unixtimestamp FROM daily_statistics ORDER BY created_at_unixtimestamp DESC LIMIT 1",
+        "SELECT created_at_unixtimestamp FROM daily_statistics \
+         WHERE created_at_unixtimestamp IS NOT NULL \
+         ORDER BY created_at_unixtimestamp DESC LIMIT 1",
     )
     .fetch_optional(pool)
     .await?;
@@ -236,9 +259,10 @@ pub async fn generate_daily_statistic_for_day(
         return Ok(false);
     }
 
-    // Resolve start & tip blocks for this day
-    let start_block = find_day_boundary_block(pool, started_at_ms, true).await?;
-    let tip_block = find_day_boundary_block(pool, ended_at_ms, false).await?;
+    // Resolve start & tip blocks for this day (bounded to [started_at_ms, ended_at_ms] so PG
+    // uses `index_blocks_on_timestamp` over ~10k rows instead of scanning `index_blocks_on_number`).
+    let start_block = find_day_boundary_block(pool, started_at_ms, ended_at_ms, true).await?;
+    let tip_block = find_day_boundary_block(pool, started_at_ms, ended_at_ms, false).await?;
     let (Some(start_b), Some(tip_b)) = (start_block, tip_block) else {
         return Ok(false);
     };
@@ -575,6 +599,7 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
 
     let last_ts: Option<i32> = sqlx::query_scalar(
         "SELECT created_at_unixtimestamp FROM udt_hourly_statistics \
+         WHERE created_at_unixtimestamp IS NOT NULL \
          ORDER BY created_at_unixtimestamp DESC LIMIT 1",
     )
     .fetch_optional(pool)
@@ -671,6 +696,7 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
 
     let last_ts: Option<i32> = sqlx::query_scalar(
         "SELECT created_at_unixtimestamp FROM rgbpp_assets_statistics \
+         WHERE created_at_unixtimestamp IS NOT NULL \
          ORDER BY created_at_unixtimestamp DESC LIMIT 1",
     )
     .fetch_optional(pool)
@@ -813,19 +839,24 @@ struct DayBlockRow {
 
 async fn find_day_boundary_block(
     pool: &PgPool,
-    target_ms: i64,
+    started_at_ms: i64,
+    ended_at_ms: i64,
     is_start: bool,
 ) -> Result<Option<DayBlockRow>> {
     let sql = if is_start {
         "SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
                 COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
-         FROM blocks WHERE timestamp >= $1 ORDER BY number ASC LIMIT 1"
+         FROM blocks WHERE timestamp BETWEEN $1 AND $2 ORDER BY number ASC LIMIT 1"
     } else {
         "SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
                 COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
-         FROM blocks WHERE timestamp <= $1 ORDER BY number DESC LIMIT 1"
+         FROM blocks WHERE timestamp BETWEEN $1 AND $2 ORDER BY number DESC LIMIT 1"
     };
-    let row = sqlx::query(sql).bind(target_ms).fetch_optional(pool).await?;
+    let row = sqlx::query(sql)
+        .bind(started_at_ms)
+        .bind(ended_at_ms)
+        .fetch_optional(pool)
+        .await?;
     let Some(r) = row else {
         return Ok(None);
     };
@@ -912,14 +943,14 @@ async fn compute_day_dao_unclaimed_and_avg_time(
 ) -> Result<(i128, i128, String)> {
     let ended_bd = BigDecimal::from(ended_at_ms);
 
-    // Unmade deposit cells as of ended_at_ms
+    // Unmade deposit cells as of ended_at_ms (partition-pruned to committed live/dead cells).
     let unmade_rows = sqlx::query(
         "SELECT co.capacity::bigint AS cap, \
                 COALESCE(co.occupied_capacity, 0)::bigint AS occ, \
                 COALESCE(co.block_timestamp, 0)::bigint AS bts, \
                 COALESCE(NULLIF(co.dao, ''), b.dao, '') AS dao \
          FROM dao_events de \
-         JOIN cell_outputs co ON co.id = de.cell_output_id \
+         JOIN cell_outputs co ON co.id = de.cell_output_id AND co.status IN (0, 1) \
          LEFT JOIN blocks b ON b.id = co.block_id::bigint \
          WHERE de.status = 1 AND de.event_type = 0 \
            AND de.block_timestamp <= $1 \
@@ -945,8 +976,9 @@ async fn compute_day_dao_unclaimed_and_avg_time(
         weighted_ms += (cap as i128) * ((ended_at_ms - bts).max(0) as i128);
     }
 
-    // Phase-1 withdrawing cells as of ended_at_ms (use exact `de.cell_output_id` when present,
-    // falling back to legacy `(ckb_transaction_id, cell_index)`, always enforcing `cell_type = 2`).
+    // Phase-1 withdrawing cells as of ended_at_ms: split into UNION ALL of two index-friendly
+    // branches (`cell_output_id IS NOT NULL` via PK vs legacy `cell_output_id IS NULL` via
+    // `(ckb_transaction_id, cell_index, status)`) to avoid cross-column OR scans on cell_outputs_dead.
     let phase1_rows = sqlx::query(
         "SELECT co.capacity::bigint AS cap, \
                 COALESCE(co.occupied_capacity, 0)::bigint AS occ, \
@@ -954,14 +986,26 @@ async fn compute_day_dao_unclaimed_and_avg_time(
                 COALESCE(NULLIF(co.dao, ''), b.dao, '') AS wd_dao, \
                 cd.data AS cell_data \
          FROM dao_events de \
-         JOIN cell_outputs co ON ( \
-             (de.cell_output_id IS NOT NULL AND co.id = de.cell_output_id) \
-             OR (de.cell_output_id IS NULL AND co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index) \
-         ) \
+         JOIN cell_outputs co ON co.id = de.cell_output_id AND co.status IN (0, 1) \
          LEFT JOIN blocks b ON b.id = co.block_id::bigint \
          LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-         WHERE co.status IN (0, 1) AND co.cell_type = 2 \
-           AND de.status = 1 AND de.event_type = 2 \
+         WHERE co.cell_type = 2 \
+           AND de.status = 1 AND de.event_type = 2 AND de.cell_output_id IS NOT NULL \
+           AND de.block_timestamp <= $1 \
+           AND (de.consumed_block_timestamp > $1 OR de.consumed_block_timestamp IS NULL) \
+         UNION ALL \
+         SELECT co.capacity::bigint AS cap, \
+                COALESCE(co.occupied_capacity, 0)::bigint AS occ, \
+                COALESCE(co.block_timestamp, 0)::bigint AS wd_bts, \
+                COALESCE(NULLIF(co.dao, ''), b.dao, '') AS wd_dao, \
+                cd.data AS cell_data \
+         FROM dao_events de \
+         JOIN cell_outputs co ON co.ckb_transaction_id = de.ckb_transaction_id \
+              AND co.cell_index = de.cell_index AND co.status IN (0, 1) \
+         LEFT JOIN blocks b ON b.id = co.block_id::bigint \
+         LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+         WHERE co.cell_type = 2 \
+           AND de.status = 1 AND de.event_type = 2 AND de.cell_output_id IS NULL \
            AND de.block_timestamp <= $1 \
            AND (de.consumed_block_timestamp > $1 OR de.consumed_block_timestamp IS NULL)",
     )

@@ -141,13 +141,14 @@ pub async fn process_nrc_factory_outputs(
         .await
         .context("failed to upsert nrc_factory_cells")?;
 
-        let factory_id_i32 = i32::try_from(factory_id).context("nrc_factory_cells.id overflows i32")?;
+        let cell_id_i32 = i32::try_from(cell.id).context("cell_outputs.id overflows i32")?;
         let creator_id_i32 = i32::try_from(cell.address_id).context("addresses.id overflows i32")?;
         let ts_id_i32 = cell
             .type_script_id
             .map(|id| i32::try_from(id).context("type_scripts.id overflows i32"))
             .transpose()?;
         let sym_trunc: String = parsed.symbol.chars().take(16).collect();
+        let _ = factory_id;
 
         let _ = upsert_token_collection(
             db_tx,
@@ -155,7 +156,7 @@ pub async fn process_nrc_factory_outputs(
             "nrc721",
             &ts.script_hash_hex,
             ts_id_i32,
-            Some(factory_id_i32),
+            Some(cell_id_i32),
             Some(creator_id_i32),
             Some(cell.block_timestamp),
             Some(&parsed.name),
@@ -361,7 +362,7 @@ pub async fn ensure_udts_for_block(
                         "SELECT cd.data FROM type_scripts ts \
                          JOIN cell_outputs co ON co.type_script_id = ts.id \
                          JOIN cell_data cd ON cd.cell_output_id = co.id \
-                         WHERE ts.code_hash = $1 AND ts.args = $2 \
+                         WHERE ts.code_hash = $1 AND ts.args = $2 AND co.status IN (0, 1) \
                          ORDER BY co.status ASC, co.id DESC LIMIT 1",
                     )
                     .bind(&class_code_bytes)
@@ -391,7 +392,8 @@ pub async fn ensure_udts_for_block(
                                 "SELECT cd.data FROM type_scripts ts \
                                  JOIN cell_outputs co ON co.type_script_id = ts.id \
                                  JOIN cell_data cd ON cd.cell_output_id = co.id \
-                                 WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' AND ts.args = $2 \
+                                 WHERE ts.code_hash = ANY($1) AND ts.hash_type = 'data1' \
+                                   AND ts.args = $2 AND co.status IN (0, 1) \
                                  ORDER BY co.status ASC, co.id DESC LIMIT 1",
                             )
                             .bind(&cluster_codes)
@@ -586,11 +588,12 @@ pub async fn sync_udt_accounts_and_totals(
                 let any_remaining: bool = sqlx::query_scalar(
                     "SELECT EXISTS( \
                         SELECT 1 FROM cell_outputs \
-                        WHERE status IN (0, 1) AND address_id = $1 AND type_hash = $2 \
+                        WHERE status IN (0, 1) AND address_id = $1 AND type_hash = $2 AND cell_type = $3 \
                      )",
                 )
                 .bind(BigDecimal::from(address_id))
                 .bind(&type_hash)
+                .bind(cell_type_i32)
                 .fetch_one(&mut **db_tx)
                 .await?;
                 if !any_remaining {
@@ -694,6 +697,325 @@ async fn upsert_udt_account(
     .execute(&mut **db_tx)
     .await
     .context("failed to upsert udt_accounts")?;
+
+    Ok(())
+}
+
+/// Revert metadata rows (`omiga_inscription_infos`, newly created or `unique_cell`-upgraded
+/// `udts` / `xudt_tags`, `nrc_factory_cells`, and `token_collections`) for cells created in a
+/// reverted tip block. Must run AFTER tip's `cell_outputs` are deleted and prior consumed cells
+/// are resurrected, and AFTER `sync_udt_accounts_and_totals(..., Direction::Backward)`.
+pub async fn revert_udt_and_metadata_rows(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cfg: &Config,
+    created_cells: &[CreatedCellInfo],
+) -> Result<()> {
+    if created_cells.is_empty() {
+        return Ok(());
+    }
+
+    let mut candidate_udt_hashes: HashSet<String> = HashSet::new();
+    let mut unique_cell_tx_ids: HashSet<i64> = HashSet::new();
+    for c in created_cells {
+        if let Some(ts) = &c.type_script {
+            if ts.code_hash_hex == cfg.unique_cell_code_hash {
+                unique_cell_tx_ids.insert(c.ckb_transaction_id);
+            }
+        }
+    }
+
+    // 1. Revert `omiga_inscription_infos` touched by `OmigaInscriptionInfo` outputs in the reverted block.
+    let mut seen_omiga_ts: HashSet<i64> = HashSet::new();
+    for cell in created_cells
+        .iter()
+        .filter(|c| c.cell_type == CellType::OmigaInscriptionInfo)
+    {
+        let (Some(ts_id), Some(ts)) = (cell.type_script_id, &cell.type_script) else {
+            continue;
+        };
+        let reverted_udt_hash = cell
+            .data_bytes
+            .as_deref()
+            .and_then(parse_omiga_inscription_info)
+            .map(|info| info.udt_hash);
+        if let Some(ref uh) = reverted_udt_hash {
+            candidate_udt_hashes.insert(uh.clone());
+        }
+        if !seen_omiga_ts.insert(ts_id) {
+            continue;
+        }
+
+        let prev_data: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT cd.data \
+             FROM cell_outputs co \
+             JOIN cell_data cd ON cd.cell_output_id = co.id \
+             WHERE co.type_script_id = $1 AND co.status IN (0, 1) \
+             ORDER BY co.status ASC, co.id DESC LIMIT 1",
+        )
+        .bind(ts_id)
+        .fetch_optional(&mut **db_tx)
+        .await?;
+
+        if let Some(raw) = prev_data {
+            if let Some(prev_info) = parse_omiga_inscription_info(&raw) {
+                sqlx::query(
+                    "UPDATE omiga_inscription_infos \
+                     SET mint_status = $2, expected_supply = $3, mint_limit = $4, updated_at = NOW() \
+                     WHERE udt_hash = $1",
+                )
+                .bind(&prev_info.udt_hash)
+                .bind(prev_info.mint_status)
+                .bind(BigDecimal::from(prev_info.expected_supply))
+                .bind(BigDecimal::from(prev_info.mint_limit))
+                .execute(&mut **db_tx)
+                .await?;
+                if let Some(ref rev_uh) = reverted_udt_hash {
+                    if rev_uh != &prev_info.udt_hash {
+                        sqlx::query("DELETE FROM omiga_inscription_infos WHERE udt_hash = $1")
+                            .bind(rev_uh)
+                            .execute(&mut **db_tx)
+                            .await?;
+                    }
+                }
+            }
+        } else {
+            let deleted_hashes: Vec<String> = sqlx::query_scalar(
+                "DELETE FROM omiga_inscription_infos WHERE type_hash = $1 RETURNING udt_hash",
+            )
+            .bind(ts.script_hash_hex.as_bytes())
+            .fetch_all(&mut **db_tx)
+            .await?;
+            for uh in deleted_hashes {
+                candidate_udt_hashes.insert(uh);
+            }
+        }
+    }
+
+    // 2. Revert newly created `udts` / `xudt_tags` and `unique_cell` upgrades.
+    let mut xudt_in_unique_tx: HashSet<String> = HashSet::new();
+    for c in created_cells {
+        if let Some(th) = &c.type_hash {
+            if c.cell_type.is_udt_account_type() {
+                candidate_udt_hashes.insert(th.clone());
+                if matches!(c.cell_type, CellType::Xudt | CellType::XudtCompatible)
+                    && unique_cell_tx_ids.contains(&c.ckb_transaction_id)
+                {
+                    xudt_in_unique_tx.insert(th.clone());
+                }
+            }
+        }
+    }
+
+    let unique_code_bytes =
+        hex::decode(cfg.unique_cell_code_hash.trim_start_matches("0x")).unwrap_or_default();
+
+    let mut sorted_udt_hashes: Vec<String> = candidate_udt_hashes.into_iter().collect();
+    sorted_udt_hashes.sort();
+    for th in sorted_udt_hashes {
+        let has_cells: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM cell_outputs WHERE status IN (0, 1) AND type_hash = $1)",
+        )
+        .bind(&th)
+        .fetch_one(&mut **db_tx)
+        .await?;
+        let has_omiga: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM omiga_inscription_infos WHERE udt_hash = $1)",
+        )
+        .bind(&th)
+        .fetch_one(&mut **db_tx)
+        .await?;
+
+        if !has_cells && !has_omiga {
+            sqlx::query("DELETE FROM xudt_tags WHERE udt_type_hash = $1")
+                .bind(&th)
+                .execute(&mut **db_tx)
+                .await?;
+            sqlx::query("DELETE FROM udts WHERE type_hash = $1")
+                .bind(&th)
+                .execute(&mut **db_tx)
+                .await?;
+        } else if xudt_in_unique_tx.contains(&th) && !unique_code_bytes.is_empty() {
+            let still_has_unique: bool = sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM cell_outputs co1 \
+                    JOIN cell_outputs co2 ON co2.ckb_transaction_id = co1.ckb_transaction_id \
+                    JOIN type_scripts ts2 ON ts2.id = co2.type_script_id \
+                    WHERE co1.status IN (0, 1) AND co1.type_hash = $1 \
+                      AND co2.status IN (0, 1) AND ts2.code_hash = $2 \
+                 )",
+            )
+            .bind(&th)
+            .bind(&unique_code_bytes)
+            .fetch_one(&mut **db_tx)
+            .await?;
+            if !still_has_unique {
+                sqlx::query(
+                    "UPDATE udts \
+                     SET published = false, full_name = '', symbol = '', decimal = NULL, updated_at = NOW() \
+                     WHERE type_hash = $1 AND udt_type IN (5, 6)",
+                )
+                .bind(&th)
+                .execute(&mut **db_tx)
+                .await?;
+                sqlx::query(
+                    "UPDATE udt_accounts \
+                     SET published = false, full_name = '', symbol = '', decimal = NULL, updated_at = NOW() \
+                     WHERE type_hash = $1",
+                )
+                .bind(&th)
+                .execute(&mut **db_tx)
+                .await?;
+                sqlx::query("DELETE FROM xudt_tags WHERE udt_type_hash = $1")
+                    .bind(&th)
+                    .execute(&mut **db_tx)
+                    .await?;
+            }
+        }
+    }
+
+    // 3. Revert `nrc_factory_cells` and `token_collections` backed by reverted factory/class/cluster cells.
+    let mut seen_coll_ts: HashSet<i64> = HashSet::new();
+    for cell in created_cells.iter().filter(|c| {
+        matches!(
+            c.cell_type,
+            CellType::Nrc721Factory | CellType::MNftClass | CellType::SporeCluster
+        )
+    }) {
+        let (Some(ts_id), Some(ts)) = (cell.type_script_id, &cell.type_script) else {
+            continue;
+        };
+        if !seen_coll_ts.insert(ts_id) {
+            continue;
+        }
+
+        let prev_row = sqlx::query(
+            "SELECT co.id, co.address_id::bigint AS addr_id, \
+                    co.block_timestamp::bigint AS block_timestamp, cd.data \
+             FROM cell_outputs co \
+             LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+             WHERE co.type_script_id = $1 AND co.status IN (0, 1) \
+             ORDER BY co.status ASC, co.id DESC LIMIT 1",
+        )
+        .bind(ts_id)
+        .fetch_optional(&mut **db_tx)
+        .await?;
+
+        if let Some(prev) = prev_row {
+            let co_id: i64 = prev.try_get("id")?;
+            let addr_id: i64 = prev.try_get("addr_id")?;
+            let bts: Option<i64> = prev.try_get("block_timestamp")?;
+            let data: Option<Vec<u8>> = prev.try_get("data")?;
+            let co_id_i32 = i32::try_from(co_id).context("cell_outputs.id overflows i32")?;
+            let addr_id_i32 = i32::try_from(addr_id).context("addresses.id overflows i32")?;
+
+            match cell.cell_type {
+                CellType::Nrc721Factory => {
+                    if let Some(parsed) = data
+                        .as_deref()
+                        .and_then(|d| parse_nrc_721_factory_data(d, &cfg.nrc_721_factory_output_data_header))
+                    {
+                        sqlx::query(
+                            "UPDATE nrc_factory_cells \
+                             SET name = $4, symbol = $5, base_token_uri = $6, extra_data = $7, updated_at = NOW() \
+                             WHERE code_hash = $1 AND hash_type = $2 AND args = $3",
+                        )
+                        .bind(ts.code_hash_hex.as_bytes())
+                        .bind(&ts.hash_type)
+                        .bind(&ts.args_hex)
+                        .bind(&parsed.name)
+                        .bind(&parsed.symbol)
+                        .bind(&parsed.base_token_uri)
+                        .bind(&parsed.extra_data)
+                        .execute(&mut **db_tx)
+                        .await?;
+                        let sym_trunc: String = parsed.symbol.chars().take(16).collect();
+                        sqlx::query(
+                            "UPDATE token_collections \
+                             SET cell_id = $2, creator_id = $3, block_timestamp = $4, \
+                                 name = $5, symbol = $6, icon_url = $7, updated_at = NOW() \
+                             WHERE sn = $1",
+                        )
+                        .bind(&ts.script_hash_hex)
+                        .bind(co_id_i32)
+                        .bind(addr_id_i32)
+                        .bind(bts)
+                        .bind(&parsed.name)
+                        .bind(&sym_trunc)
+                        .bind(&parsed.base_token_uri)
+                        .execute(&mut **db_tx)
+                        .await?;
+                    }
+                }
+                CellType::MNftClass => {
+                    let parsed = data.as_deref().and_then(parse_token_class_data);
+                    sqlx::query(
+                        "UPDATE token_collections \
+                         SET cell_id = $2, creator_id = $3, block_timestamp = $4, \
+                             name = COALESCE($5, name), description = COALESCE($6, description), \
+                             icon_url = COALESCE($7, icon_url), updated_at = NOW() \
+                         WHERE sn = $1",
+                    )
+                    .bind(&ts.script_hash_hex)
+                    .bind(co_id_i32)
+                    .bind(addr_id_i32)
+                    .bind(bts)
+                    .bind(parsed.as_ref().map(|p| p.name.as_str()))
+                    .bind(parsed.as_ref().map(|p| p.description.as_str()))
+                    .bind(parsed.as_ref().map(|p| p.renderer.as_str()))
+                    .execute(&mut **db_tx)
+                    .await?;
+                }
+                CellType::SporeCluster => {
+                    let parsed = data.as_deref().and_then(parse_spore_cluster_data);
+                    sqlx::query(
+                        "UPDATE token_collections \
+                         SET cell_id = $2, creator_id = $3, block_timestamp = $4, \
+                             name = COALESCE($5, name), description = COALESCE($6, description), \
+                             updated_at = NOW() \
+                         WHERE sn = $1",
+                    )
+                    .bind(&ts.script_hash_hex)
+                    .bind(co_id_i32)
+                    .bind(addr_id_i32)
+                    .bind(bts)
+                    .bind(parsed.as_ref().and_then(|p| p.name.as_deref()))
+                    .bind(parsed.as_ref().and_then(|p| p.description.as_deref()))
+                    .execute(&mut **db_tx)
+                    .await?;
+                }
+                _ => {}
+            }
+        } else {
+            if cell.cell_type == CellType::Nrc721Factory {
+                sqlx::query(
+                    "DELETE FROM nrc_factory_cells \
+                     WHERE code_hash = $1 AND hash_type = $2 AND args = $3",
+                )
+                .bind(ts.code_hash_hex.as_bytes())
+                .bind(&ts.hash_type)
+                .bind(&ts.args_hex)
+                .execute(&mut **db_tx)
+                .await?;
+            }
+            let deleted = sqlx::query(
+                "DELETE FROM token_collections tc \
+                 WHERE tc.sn = $1 \
+                   AND COALESCE(tc.items_count, 0) = 0 \
+                   AND NOT EXISTS (SELECT 1 FROM token_items ti WHERE ti.collection_id = tc.id)",
+            )
+            .bind(&ts.script_hash_hex)
+            .execute(&mut **db_tx)
+            .await?;
+            if deleted.rows_affected() == 0 {
+                sqlx::query(
+                    "UPDATE token_collections SET cell_id = NULL, updated_at = NOW() WHERE sn = $1",
+                )
+                .bind(&ts.script_hash_hex)
+                .execute(&mut **db_tx)
+                .await?;
+            }
+        }
+    }
 
     Ok(())
 }

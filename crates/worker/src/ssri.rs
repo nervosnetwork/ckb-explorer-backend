@@ -243,7 +243,7 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
                 co.tx_hash, co.cell_index \
          FROM contracts c \
          LEFT JOIN ssri_contracts sc ON sc.contract_id = c.id \
-         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
+         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id AND co.status IN (0, 1) \
          WHERE sc.id IS NULL AND (c.type_hash IS NOT NULL OR c.data_hash IS NOT NULL) \
          ORDER BY c.id ASC \
          LIMIT $1",
@@ -253,7 +253,9 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     .await?;
 
     let mut probed = 0usize;
-    for r in rows {
+    let mut probe_failures = 0usize;
+    let mut last_probe_err: Option<anyhow::Error> = None;
+    for r in &rows {
         let contract_id: i64 = r.try_get("contract_id")?;
         let type_hash: Option<Vec<u8>> = r.try_get("type_hash")?;
         let data_hash: Option<Vec<u8>> = r.try_get("data_hash")?;
@@ -274,8 +276,23 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
             continue;
         };
 
-        // Propagate transport/HTTP errors so outages never permanently poison `ssri_contracts` with `is_udt = false`.
-        let methods = client.fetch_methods(&tx_hash_hex, cell_index).await?;
+        // Do not insert `is_udt = false` on transport/5xx errors, AND continue past a single
+        // failing contract so one bad ELF never head-of-line starves newer contracts or backfill.
+        let methods = match client.fetch_methods(&tx_hash_hex, cell_index).await {
+            Ok(m) => m,
+            Err(err) => {
+                tracing::warn!(
+                    contract_id,
+                    tx_hash = %tx_hash_hex,
+                    cell_index,
+                    error = %err,
+                    "SSRI fetch_methods failed for contract; continuing with remaining contracts"
+                );
+                probe_failures += 1;
+                last_probe_err = Some(err);
+                continue;
+            }
+        };
         let is_udt = methods.iter().any(|m| m == DECIMAL_METHOD_NO_PREFIX);
 
         // Rails SsriContract stores code_hash as ASCII "0x..." bytes.
@@ -297,13 +314,13 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
     }
 
     // Backfill ALL `is_udt = true` SSRI contracts (both newly probed and previously probed)
-    // for any `type_scripts` not yet recorded in `udts`.
+    // for any `type_scripts` not yet recorded in `udts`. Runs even if individual probes failed.
     let known_udt_contracts = sqlx::query(
         "SELECT sc.code_hash, sc.hash_type, COALESCE(sc.methods, '{}') AS methods, \
                 co.tx_hash, co.cell_index \
          FROM ssri_contracts sc \
          JOIN contracts c ON c.id = sc.contract_id \
-         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
+         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id AND co.status IN (0, 1) \
          WHERE sc.is_udt = true AND sc.code_hash IS NOT NULL AND sc.hash_type IS NOT NULL",
     )
     .fetch_all(pool)
@@ -334,6 +351,12 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
                 error = %err,
                 "SSRI backfill failed for contract; continuing with remaining contracts"
             );
+        }
+    }
+
+    if probed == 0 && probe_failures > 0 {
+        if let Some(err) = last_probe_err {
+            return Err(err);
         }
     }
 
@@ -460,7 +483,7 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         .fetch_all(&mut *db_tx)
         .await?;
 
-        let mut addr_totals: HashMap<i64, u128> = HashMap::new();
+        let mut addr_totals: HashMap<i64, BigDecimal> = HashMap::new();
         for c in live_cells {
             let cid: i64 = c.try_get("id")?;
             let tx_id: i64 = c.try_get("ckb_transaction_id")?;
@@ -471,14 +494,17 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
                 .filter(|b| b.len() >= 16)
                 .map(|b| u128::from_le_bytes(b[0..16].try_into().unwrap()))
                 .unwrap_or(0);
-            *addr_totals.entry(addr_id).or_insert(0) += amount;
+            let amount_bd = BigDecimal::from(amount);
+            *addr_totals
+                .entry(addr_id)
+                .or_insert_with(|| BigDecimal::from(0u8)) += &amount_bd;
 
             sqlx::query(
                 "UPDATE cell_outputs SET cell_type = 20, udt_amount = $2, updated_at = NOW() \
                  WHERE id = $1 AND status = 0",
             )
             .bind(cid)
-            .bind(BigDecimal::from(amount))
+            .bind(&amount_bd)
             .execute(&mut *db_tx)
             .await?;
 
@@ -515,7 +541,7 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
             .bind(udt_info.decimal)
             .bind(&code_hash_raw)
             .bind(&script_hash)
-            .bind(BigDecimal::from(total_amt))
+            .bind(&total_amt)
             .bind(udt_id)
             .execute(&mut *db_tx)
             .await?;

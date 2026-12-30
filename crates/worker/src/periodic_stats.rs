@@ -15,15 +15,22 @@ const IGNORED_CKB_ALERT_MSG: &str =
 /// Reads dirty UDTs from BOTH PostgreSQL (`udts.updated_at >= last_run`) and (if `REDIS_URL` is configured)
 /// legacy Redis set `udt_holder_allocation` — eliminating Redis as a required dependency!
 pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Result<usize> {
-    // Capture `run_started_at` BEFORE scanning so any UDT or BTC mapping updated mid-run is picked up next tick.
-    let run_started_at = chrono::Utc::now();
+    // Capture `run_started_pg_ts` from PostgreSQL's own clock BEFORE scanning so clock skew
+    // between worker & PG cannot miss updates, and apply a 60s idempotent overlap margin so
+    // transactions that started just before `run_started_pg_ts` and committed mid-scan are
+    // picked up on the next tick.
+    let run_started_pg_ts: i64 =
+        sqlx::query_scalar("SELECT EXTRACT(EPOCH FROM NOW())::bigint")
+            .fetch_one(pool)
+            .await?;
     let mut dirty_hashes: HashSet<String> = HashSet::new();
 
     // 1. Discover dirty UDTs from PG since last run (including UDTs whose holders received new BTC address mappings)
     let last_run = get_watermark_with_updated_at(pool, WATERMARK_HOLDER_ALLOC).await?;
     let pg_dirty: Vec<String> = if let Some((last_ts, _)) = last_run {
-        let since = chrono::DateTime::from_timestamp(last_ts, 0)
-            .unwrap_or(run_started_at)
+        let since_ts = last_ts.saturating_sub(60);
+        let since = chrono::DateTime::from_timestamp(since_ts, 0)
+            .unwrap_or_else(chrono::Utc::now)
             .naive_utc();
         sqlx::query_scalar(
             "SELECT type_hash FROM udts \
@@ -89,12 +96,7 @@ pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Resu
         }
     }
 
-    set_watermark(
-        pool,
-        WATERMARK_HOLDER_ALLOC,
-        run_started_at.timestamp(),
-    )
-    .await?;
+    set_watermark(pool, WATERMARK_HOLDER_ALLOC, run_started_pg_ts).await?;
     Ok(updated)
 }
 
