@@ -200,6 +200,16 @@ pub async fn refresh_missing_tags(pool: &PgPool, cfg: &Config) -> Result<(usize,
 /// so this periodic worker NEVER overwrites them with stale mid-query counts!
 pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
+    // Pre-compute the exact 24h lower block_number bound once via `ckb_transactions_committed_block_timestamp_id_idx`
+    // so per-contract `h24_tx_count` directly range-scans `index_on_cell_dependencies_contract_cell_block_tx`.
+    let min_block_24h: Option<i64> = sqlx::query_scalar(
+        "SELECT MIN(block_number) FROM ckb_transactions \
+         WHERE tx_status = 2 AND block_timestamp >= $1",
+    )
+    .bind(cutoff_ms)
+    .fetch_one(pool)
+    .await?;
+
     let contracts = sqlx::query(
         "SELECT c.id, c.deployed_cell_output_id, c.type_hash, c.data_hash, \
                 COALESCE(c.is_lock_script, false) AS is_lock, \
@@ -231,21 +241,23 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         .fetch_all(pool)
         .await?;
 
-        let h24_tx_count: i64 = if contract_cell_ids.is_empty() {
-            0
-        } else {
-            sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT cd.ckb_transaction_id)::bigint \
-                 FROM cell_dependencies cd \
-                 JOIN ckb_transactions ct ON ct.id = cd.ckb_transaction_id \
-                 WHERE cd.contract_cell_id = ANY($1) \
-                   AND cd.block_number IS NOT NULL \
-                   AND ct.tx_status = 2 AND ct.block_timestamp >= $2",
-            )
-            .bind(&contract_cell_ids)
-            .bind(cutoff_ms)
-            .fetch_one(pool)
-            .await?
+        let h24_tx_count: i64 = match min_block_24h {
+            Some(min_blk) if !contract_cell_ids.is_empty() => {
+                sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT cd.ckb_transaction_id)::bigint \
+                     FROM cell_dependencies cd \
+                     JOIN ckb_transactions ct ON ct.id = cd.ckb_transaction_id \
+                     WHERE cd.contract_cell_id = ANY($1) \
+                       AND cd.block_number >= $3 \
+                       AND ct.tx_status = 2 AND ct.block_timestamp >= $2",
+                )
+                .bind(&contract_cell_ids)
+                .bind(cutoff_ms)
+                .bind(min_blk)
+                .fetch_one(pool)
+                .await?
+            }
+            _ => 0,
         };
 
         // Referring live cells distinct address count (matching Contract.referring_cells_query)

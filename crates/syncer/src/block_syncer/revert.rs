@@ -29,6 +29,16 @@ pub async fn revert_tip_block(
         .await
         .context("failed to begin PG transaction for revert_tip_block")?;
 
+    // 0. Acquire an exclusive row lock on the tip block BEFORE reading/deleting child tables or
+    //    rewinding `sync_watermarks`. This strictly serializes `revert_tip_block` against
+    //    `worker`'s `FOR KEY SHARE` commits (`bitcoin_detect` / `cota_fetch`) on `blocks(id = tip.id)`
+    //    so in-flight external RPC workers can never slip between Step 10 and Step 16.
+    sqlx::query("SELECT id FROM blocks WHERE id = $1 FOR UPDATE")
+        .bind(tip.id)
+        .fetch_optional(&mut *db_tx)
+        .await
+        .context("failed to lock tip block row FOR UPDATE")?;
+
     // 1. Load tip block's transactions (id, is_cellbase, tx_index).
     let tx_rows = sqlx::query(
         "SELECT id, is_cellbase, COALESCE(tx_index, 0) AS tx_index \

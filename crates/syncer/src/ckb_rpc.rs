@@ -102,11 +102,20 @@ impl CkbSyncRpc for HttpCkbRpc {
             .call_raw("get_block", json!([block_hash, "0x0", true]))
             .await?;
         if val.is_null() {
-            return Ok(None);
+            // Block not found (reorg or lagging LB backend) -> retryable error.
+            return Err(anyhow!("get_block({block_hash}) returned null"));
         }
-        let Some(arr) = val.get("cycles").and_then(|v| v.as_array()) else {
+        let Some(cycles_val) = val.get("cycles") else {
             return Ok(None);
         };
+        if cycles_val.is_null() {
+            // CKB v0.110+ nodes synced via `assume_valid_target` store `cycles = null` for
+            // historical blocks below the checkpoint; allow NULL cycles matching legacy Ruby.
+            return Ok(None);
+        }
+        let arr = cycles_val
+            .as_array()
+            .ok_or_else(|| anyhow!("unexpected non-array cycles in get_block({block_hash}): {cycles_val}"))?;
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
             let s = item

@@ -186,7 +186,7 @@ pub async fn run_cota_step<C: CotaRpcClient>(
         if !has_cota {
             let mut db_tx = pool.begin().await?;
             let still_canonical: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR KEY SHARE",
             )
             .bind(block_id)
             .bind(block_num)
@@ -383,7 +383,7 @@ async fn import_cota_transactions<C: CotaRpcClient>(
 
     let mut db_tx = pool.begin().await?;
     let still_canonical: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR KEY SHARE",
     )
     .bind(block_id)
     .bind(block_num)

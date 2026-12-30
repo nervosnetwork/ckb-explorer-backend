@@ -16,6 +16,22 @@ const DAO_CONTRACT_ID: i64 = 1;
 /// -> `cell_outputs_live_type_script_id_idx` so it NEVER full-scans `cell_outputs_live`, and
 /// scopes address resets via `index_addresses_on_is_depositor` + `index_dao_events_on_block_timestamp`
 /// so it NEVER full-scans `addresses`.
+async fn load_dao_type_script_ids(pool: &PgPool, cfg: &Config) -> Result<Vec<i64>> {
+    let dao_code_bins: Vec<Vec<u8>> = [&cfg.dao_code_hash, &cfg.dao_type_hash]
+        .iter()
+        .filter(|h| !h.is_empty())
+        .filter_map(|h| hex::decode(h.trim_start_matches("0x")).ok())
+        .collect();
+    if dao_code_bins.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids = sqlx::query_scalar("SELECT id FROM type_scripts WHERE code_hash = ANY($1)")
+        .bind(&dao_code_bins)
+        .fetch_all(pool)
+        .await?;
+    Ok(ids)
+}
+
 pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Result<(i128, usize)> {
     let tip_dao_opt: Option<String> =
         sqlx::query_scalar("SELECT dao FROM blocks ORDER BY number DESC LIMIT 1")
@@ -28,19 +44,7 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
         return Ok((0, 0));
     };
 
-    let dao_code_bins: Vec<Vec<u8>> = [&cfg.dao_code_hash, &cfg.dao_type_hash]
-        .iter()
-        .filter(|h| !h.is_empty())
-        .filter_map(|h| hex::decode(h.trim_start_matches("0x")).ok())
-        .collect();
-    let dao_ts_ids: Vec<i64> = if dao_code_bins.is_empty() {
-        Vec::new()
-    } else {
-        sqlx::query_scalar("SELECT id FROM type_scripts WHERE code_hash = ANY($1)")
-            .bind(&dao_code_bins)
-            .fetch_all(pool)
-            .await?
-    };
+    let dao_ts_ids = load_dao_type_script_ids(pool, cfg).await?;
 
     let mut per_addr: HashMap<i64, i128> = HashMap::new();
     let mut total_unmade: i128 = 0;
@@ -151,7 +155,7 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
         "SELECT id FROM addresses WHERE is_depositor = true \
          UNION \
          SELECT DISTINCT address_id FROM dao_events \
-         WHERE status = 1 AND event_type IN (2, 3) AND block_timestamp >= $1",
+         WHERE status = 1 AND event_type IN (2, 3) AND address_id IS NOT NULL AND block_timestamp >= $1",
     )
     .bind(&recent_cutoff_ms)
     .fetch_all(pool)
@@ -196,7 +200,13 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool, cfg: &Config) -> Resu
 
 /// 6-hour refresh of `addresses.average_deposit_time` (days, integer `bigint`) for all active depositors
 /// (replaces `AddressAverageDepositTimeGenerator`).
-pub async fn refresh_average_deposit_time(pool: &PgPool) -> Result<usize> {
+/// Drives via `co.type_script_id = ANY($dao_ts_ids)` so `cell_outputs_dead_type_script_id_idx` narrows
+/// dead-cell scans strictly to NervosDAO cells (avoiding millions of non-DAO dead cells for whales/exchanges).
+pub async fn refresh_average_deposit_time(pool: &PgPool, cfg: &Config) -> Result<usize> {
+    let dao_ts_ids = load_dao_type_script_ids(pool, cfg).await?;
+    if dao_ts_ids.is_empty() {
+        return Ok(0);
+    }
     let ended_at_ms = chrono::Utc::now().timestamp_millis();
     let changed_rows: Vec<(i64, i64)> = sqlx::query_as(
         "WITH agg AS ( \
@@ -212,6 +222,7 @@ pub async fn refresh_average_deposit_time(pool: &PgPool) -> Result<usize> {
             JOIN addresses a ON co.address_id = a.id::numeric \
             WHERE a.is_depositor = true \
               AND co.status IN (0, 1) \
+              AND co.type_script_id = ANY($2) \
               AND co.cell_type = 1 \
             GROUP BY co.address_id::bigint \
          ), \
@@ -230,6 +241,7 @@ pub async fn refresh_average_deposit_time(pool: &PgPool) -> Result<usize> {
          ORDER BY c.addr_id ASC",
     )
     .bind(ended_at_ms)
+    .bind(&dao_ts_ids)
     .fetch_all(pool)
     .await
     .context("failed to compute addresses.average_deposit_time")?;

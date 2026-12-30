@@ -49,13 +49,44 @@ fn ruby_str_to_i(s: &str) -> i64 {
     }
 }
 
+/// Guard wrapping a `PoolConnection<Postgres>` holding a session-level PostgreSQL advisory lock.
+/// Automatically detaches (closing the underlying PG backend session and immediately releasing
+/// the lock) if dropped due to a panic or cancelled future before explicit unlock succeeds.
+pub struct LockedPgConnection(Option<PoolConnection<Postgres>>);
+
+impl std::ops::Deref for LockedPgConnection {
+    type Target = sqlx::PgConnection;
+
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .as_deref()
+            .expect("LockedPgConnection accessed after disarm")
+    }
+}
+
+impl std::ops::DerefMut for LockedPgConnection {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0
+            .as_deref_mut()
+            .expect("LockedPgConnection accessed after disarm")
+    }
+}
+
+impl Drop for LockedPgConnection {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            let _ = conn.detach();
+        }
+    }
+}
+
 /// Acquire the `"CkbSyncer"` PostgreSQL session-level advisory lock on a
-/// dedicated pooled connection, run `f(&mut conn)`, and always release the lock
-/// before returning the connection to the pool.
+/// dedicated pooled connection, run `f(conn)`, and always release the lock
+/// before returning the connection to the pool (detaching on panic/cancellation/unlock error).
 pub async fn with_advisory_lock<F, Fut, T>(pool: &PgPool, lock_name: &str, f: F) -> Result<T>
 where
-    F: FnOnce(PoolConnection<Postgres>) -> Fut,
-    Fut: std::future::Future<Output = (PoolConnection<Postgres>, Result<T>)>,
+    F: FnOnce(LockedPgConnection) -> Fut,
+    Fut: std::future::Future<Output = (LockedPgConnection, Result<T>)>,
 {
     let prefix = std::env::var("WITH_ADVISORY_LOCK_PREFIX").ok();
     let (k1, k2) = ruby_lock_keys(lock_name, prefix.as_deref());
@@ -78,22 +109,30 @@ where
         tokio::time::sleep(Duration::from_millis(75)).await;
     }
 
-    let (mut conn, result) = f(conn).await;
+    let guard = LockedPgConnection(Some(conn));
+    let (mut guard, result) = f(guard).await;
 
-    let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
-        .bind(k1)
-        .bind(k2)
-        .fetch_one(&mut *conn)
-        .await;
-    if !matches!(unlocked, Ok(true)) {
-        tracing::warn!(
-            lock_name,
-            key1 = k1,
-            key2 = k2,
-            result = ?unlocked,
-            "pg_advisory_unlock failed or returned false; detaching and closing PG session"
-        );
-        let _ = sqlx::Connection::close(conn.detach()).await;
+    if let Some(conn_ref) = guard.0.as_mut() {
+        let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
+            .bind(k1)
+            .bind(k2)
+            .fetch_one(&mut **conn_ref)
+            .await;
+        if matches!(unlocked, Ok(true)) {
+            // Safe to return unlocked connection to the pool.
+            let _ = guard.0.take();
+        } else {
+            tracing::warn!(
+                lock_name,
+                key1 = k1,
+                key2 = k2,
+                result = ?unlocked,
+                "pg_advisory_unlock failed or returned false; detaching and closing PG session"
+            );
+            if let Some(conn) = guard.0.take() {
+                let _ = sqlx::Connection::close(conn.detach()).await;
+            }
+        }
     }
 
     result

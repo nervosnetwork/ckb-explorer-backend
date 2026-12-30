@@ -121,17 +121,14 @@ pub async fn prefetch_block_data<R: CkbSyncRpc>(
     })? as i64;
     if need_cycles {
         let expected = block.transactions.len() - 1;
-        match cycles.as_ref() {
-            Some(c) if c.len() == expected => {}
-            Some(c) => {
+        // Note: `get_block_cycles` returns `Err` when `get_block` returns `null` (missing/forked
+        // block -> retry) and `Ok(None)` when CKB returns `{"block": ..., "cycles": null}` for
+        // historical blocks below `assume_valid_target` (matching legacy Ruby leaving `cycles = NULL`).
+        if let Some(c) = cycles.as_ref() {
+            if c.len() != expected {
                 anyhow::bail!(
                     "get_block_cycles({block_hash_hex}) returned {} entries, expected {expected}",
                     c.len()
-                );
-            }
-            None => {
-                anyhow::bail!(
-                    "get_block_cycles({block_hash_hex}) returned null for block {block_num}"
                 );
             }
         }
@@ -691,29 +688,35 @@ pub async fn apply_block(
                 .bind(old_ids)
                 .execute(&mut *db_tx)
                 .await?;
-                sqlx::query(
-                    "DELETE FROM cell_dependencies cd \
-                     WHERE cd.contract_cell_id = ANY($2) \
-                       AND EXISTS ( \
-                           SELECT 1 FROM cell_dependencies cd2 \
-                           WHERE cd2.ckb_transaction_id = cd.ckb_transaction_id \
-                             AND cd2.contract_cell_id = $1 \
-                             AND cd2.dep_type = cd.dep_type \
-                       )",
-                )
-                .bind(cell.id)
-                .bind(old_ids)
-                .execute(&mut *db_tx)
-                .await?;
-                sqlx::query(
-                    "UPDATE cell_dependencies \
-                     SET contract_cell_id = $1 \
-                     WHERE contract_cell_id = ANY($2)",
-                )
-                .bind(cell.id)
-                .bind(old_ids)
-                .execute(&mut *db_tx)
-                .await?;
+                // Remap each `old_id` individually so if a still-pending child tx held duplicate
+                // `(ckb_transaction_id, dep_type)` rows across multiple unconfirmed parent IDs
+                // (e.g. both pending & rejected), the pre-delete removes collisions before updating
+                // instead of hitting `23505` on `index_cell_dependencies_on_tx_id_and_cell_id_and_dep_type`.
+                for &old_id in old_ids {
+                    sqlx::query(
+                        "DELETE FROM cell_dependencies cd \
+                         WHERE cd.contract_cell_id = $2 \
+                           AND EXISTS ( \
+                               SELECT 1 FROM cell_dependencies cd2 \
+                               WHERE cd2.ckb_transaction_id = cd.ckb_transaction_id \
+                                 AND cd2.contract_cell_id = $1 \
+                                 AND cd2.dep_type = cd.dep_type \
+                           )",
+                    )
+                    .bind(cell.id)
+                    .bind(old_id)
+                    .execute(&mut *db_tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE cell_dependencies \
+                         SET contract_cell_id = $1 \
+                         WHERE contract_cell_id = $2",
+                    )
+                    .bind(cell.id)
+                    .bind(old_id)
+                    .execute(&mut *db_tx)
+                    .await?;
+                }
             }
         }
     }

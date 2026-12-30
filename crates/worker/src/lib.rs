@@ -352,6 +352,7 @@ pub async fn run_worker() -> Result<()> {
     }
     {
         let p = pool.clone();
+        let c = cfg.clone();
         handles.push(spawn_periodic(
             "dao_average_deposit_time",
             Duration::from_secs(50),
@@ -360,8 +361,9 @@ pub async fn run_worker() -> Result<()> {
             lock_pool.clone(),
             move || {
                 let p = p.clone();
+                let c = c.clone();
                 async move {
-                    let n = refresh_average_deposit_time(&p).await?;
+                    let n = refresh_average_deposit_time(&p, &c).await?;
                     tracing::info!(depositors_updated = n, "dao_average_deposit_time completed");
                     Ok(())
                 }

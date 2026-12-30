@@ -546,7 +546,7 @@ async fn detect_bitcoin_in_block_with_count<C: BitcoinClient>(
         if advance_watermark {
             let mut db_tx = pool.begin().await?;
             let still_canonical: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+                "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR KEY SHARE",
             )
             .bind(block_id)
             .bind(block_number)
@@ -578,7 +578,7 @@ async fn detect_bitcoin_in_block_with_count<C: BitcoinClient>(
 
     let mut db_tx = pool.begin().await?;
     let still_canonical: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR SHARE",
+        "SELECT id FROM blocks WHERE id = $1 AND number = $2 AND block_hash = $3 FOR KEY SHARE",
     )
     .bind(block_id)
     .bind(block_number)

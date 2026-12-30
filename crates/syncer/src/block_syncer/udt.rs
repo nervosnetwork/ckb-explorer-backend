@@ -843,14 +843,39 @@ pub async fn revert_udt_and_metadata_rows(
         .await?;
 
         if !has_cells && !has_omiga {
-            sqlx::query("DELETE FROM xudt_tags WHERE udt_type_hash = $1")
-                .bind(&th)
-                .execute(&mut **db_tx)
-                .await?;
-            sqlx::query("DELETE FROM udts WHERE type_hash = $1")
-                .bind(&th)
-                .execute(&mut **db_tx)
-                .await?;
+            let deleted_udt_ids: Vec<i64> =
+                sqlx::query_scalar("DELETE FROM udts WHERE type_hash = $1 RETURNING id")
+                    .bind(&th)
+                    .fetch_all(&mut **db_tx)
+                    .await?;
+            if !deleted_udt_ids.is_empty() {
+                let deleted_udt_ids_i32: Vec<i32> = deleted_udt_ids
+                    .iter()
+                    .filter_map(|&id| i32::try_from(id).ok())
+                    .collect();
+                if !deleted_udt_ids_i32.is_empty() {
+                    sqlx::query("DELETE FROM xudt_tags WHERE udt_id = ANY($1)")
+                        .bind(&deleted_udt_ids_i32)
+                        .execute(&mut **db_tx)
+                        .await?;
+                }
+                sqlx::query("DELETE FROM udt_accounts WHERE udt_id = ANY($1)")
+                    .bind(&deleted_udt_ids)
+                    .execute(&mut **db_tx)
+                    .await?;
+                sqlx::query("DELETE FROM udt_holder_allocations WHERE udt_id = ANY($1)")
+                    .bind(&deleted_udt_ids)
+                    .execute(&mut **db_tx)
+                    .await?;
+                sqlx::query("DELETE FROM udt_hourly_statistics WHERE udt_id = ANY($1)")
+                    .bind(&deleted_udt_ids)
+                    .execute(&mut **db_tx)
+                    .await?;
+                sqlx::query("DELETE FROM udt_verifications WHERE udt_id = ANY($1)")
+                    .bind(&deleted_udt_ids)
+                    .execute(&mut **db_tx)
+                    .await?;
+            }
         } else if xudt_in_unique_tx.contains(&th) && !unique_code_bytes.is_empty() {
             let still_has_unique: bool = sqlx::query_scalar(
                 "SELECT EXISTS( \

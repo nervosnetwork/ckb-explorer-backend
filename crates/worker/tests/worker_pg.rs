@@ -809,7 +809,7 @@ async fn worker_all_8_groups_end_to_end_pg() {
             .await
             .unwrap();
     assert_eq!(stale_reset, BigDecimal::from(0u8), "stale unclaimed_compensation must reset to 0");
-    let avg_upd = refresh_average_deposit_time(&pool)
+    let avg_upd = refresh_average_deposit_time(&pool, &cfg)
         .await
         .expect("refresh_average_deposit_time");
     assert_eq!(avg_upd, 1);
