@@ -1176,4 +1176,224 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .await
     .unwrap();
     assert_eq!(spend_annot_cnt, 1, "cross-block RGB++ spend must write bitcoin_annotations");
+
+    // === 11. Regression check: optimized `run_udt_hourly_statistics` (type_script_id single-pass +
+    //     unchanged-UDT carry-forward) and multi-day `run_rgbpp_assets_statistics` (`total - tail` exactness) ===
+    let day1_start = yesterday_start - 86_400;
+    let day1_ts_ms = (day1_start + 120) * 1000;
+    let day1_block_id: i64 = sqlx::query_scalar(
+        "INSERT INTO blocks \
+            (block_hash, number, parent_hash, timestamp, epoch, start_number, length, dao, \
+             ckb_transactions_count, created_at, updated_at) \
+         VALUES ($1, 100, $2, $3, 0, 0, 10, $4, 1, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x41u8; 32][..])
+    .bind(&[0x00u8; 32][..])
+    .bind(day1_ts_ms)
+    .bind(&dao_b0)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let day1_tx_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ckb_transactions \
+            (tx_hash, block_id, block_number, block_timestamp, tx_status, is_cellbase, tx_index, \
+             created_at, updated_at) \
+         VALUES ($1, $2, 100, $3, 2, false, 1, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x42u8; 32][..])
+    .bind(day1_block_id)
+    .bind(day1_ts_ms)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let yday_tx_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ckb_transactions \
+            (tx_hash, block_id, block_number, block_timestamp, tx_status, is_cellbase, tx_index, \
+             created_at, updated_at) \
+         VALUES ($1, $2, 1, $3, 2, false, 5, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x43u8; 32][..])
+    .bind(b1_id)
+    .bind(b1_ts_ms)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Two published xUDTs with matching type_scripts
+    let quiet_type_hash = "0x8888888888888888888888888888888888888888888888888888888888888888";
+    let active_type_hash = "0x9999999999999999999999999999999999999999999999999999999999999999";
+    let quiet_ts_id: i64 = sqlx::query_scalar(
+        "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ('0xaa', $1, 'type', $2, NOW(), NOW()) RETURNING id",
+    )
+    .bind([0x88u8; 32].as_slice())
+    .bind(quiet_type_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let active_ts_id: i64 = sqlx::query_scalar(
+        "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ('0xbb', $1, 'type', $2, NOW(), NOW()) RETURNING id",
+    )
+    .bind([0x99u8; 32].as_slice())
+    .bind(active_type_hash)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    let quiet_udt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO udts (code_hash, hash_type, args, type_hash, udt_type, published, block_timestamp, created_at, updated_at) \
+         VALUES ($1, 'type', '0xaa', $2, 5, true, $3, NOW(), NOW()) RETURNING id",
+    )
+    .bind([0x88u8; 32].as_slice())
+    .bind(quiet_type_hash)
+    .bind(day1_ts_ms)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let active_udt_id: i64 = sqlx::query_scalar(
+        "INSERT INTO udts (code_hash, hash_type, args, type_hash, udt_type, published, block_timestamp, created_at, updated_at) \
+         VALUES ($1, 'type', '0xbb', $2, 5, true, $3, NOW(), NOW()) RETURNING id",
+    )
+    .bind([0x99u8; 32].as_slice())
+    .bind(active_type_hash)
+    .bind(day1_ts_ms)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
+    // Seed UDT cells: quiet has 1500 (1000 dead + 500 live); active has 2000 (day1) + 3000 (yesterday) = 5000
+    for (tx_id, blk_id, blk_ts, idx, status, ts_id, thash, udt_amt) in [
+        (day1_tx_id, day1_block_id, day1_ts_ms, 0, 1, quiet_ts_id, quiet_type_hash, 1000i64),
+        (day1_tx_id, day1_block_id, day1_ts_ms, 1, 0, quiet_ts_id, quiet_type_hash, 500i64),
+        (day1_tx_id, day1_block_id, day1_ts_ms, 2, 0, active_ts_id, active_type_hash, 2000i64),
+        (yday_tx_id, b1_id, b1_ts_ms, 0, 0, active_ts_id, active_type_hash, 3000i64),
+    ] {
+        sqlx::query(
+            "INSERT INTO cell_outputs \
+                (capacity, ckb_transaction_id, status, address_id, block_id, tx_hash, cell_index, \
+                 cell_type, block_timestamp, occupied_capacity, lock_script_id, type_script_id, \
+                 type_hash, udt_amount, created_at, updated_at) \
+             VALUES (10000000000, $1, $2, $3, $4, $5, $6, 15, $7, 10000000000, $8, $9, $10, $11, NOW(), NOW())",
+        )
+        .bind(tx_id)
+        .bind(status)
+        .bind(BigDecimal::from(addr_a_id))
+        .bind(BigDecimal::from(blk_id))
+        .bind([0x44u8; 32].as_slice())
+        .bind(idx)
+        .bind(BigDecimal::from(blk_ts))
+        .bind(normal_ls_id)
+        .bind(ts_id)
+        .bind(thash)
+        .bind(BigDecimal::from(udt_amt))
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // udt_transactions: quiet has 1 tx on day1; active has 1 on day1, 1 on yesterday, 1 on today (tx3_id)
+    for (uid, tid) in [
+        (quiet_udt_id, day1_tx_id),
+        (active_udt_id, day1_tx_id),
+        (active_udt_id, yday_tx_id),
+        (active_udt_id, tx3_id),
+    ] {
+        sqlx::query("INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+            .bind(uid)
+            .bind(tid)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO udt_holder_allocations (udt_id, contract_id, ckb_holder_count, btc_holder_count, created_at, updated_at) \
+         VALUES ($1, $2, 2, 1, NOW(), NOW())",
+    )
+    .bind(quiet_udt_id)
+    .bind(contract_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Pre-seed day1 snapshot for quiet_udt with sentinel carry-forward amount (1500) and force a
+    // carry-forward check (quiet_udt had no tx after day1_start - 86_400? Wait: day1_tx_id is at day1_ts_ms >= day1_start*1000,
+    // so place quiet's tx earlier at day1_start - 10s so active_set excludes quiet_udt and proves carry-forward works!).
+    sqlx::query("UPDATE ckb_transactions SET block_timestamp = $2 WHERE id = $1")
+        .bind(day1_tx_id)
+        .bind((day1_start - 10) * 1000)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM udt_hourly_statistics").execute(&pool).await.unwrap();
+    sqlx::query(
+        "INSERT INTO udt_hourly_statistics \
+            (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, created_at, updated_at) \
+         VALUES ($1, 1, 1500, 3, $2, NOW(), NOW())",
+    )
+    .bind(quiet_udt_id)
+    .bind(day1_start as i32)
+    .execute(&pool)
+    .await
+    .unwrap();
+    set_watermark(&pool, "udt_hourly_statistics", day1_start).await.unwrap();
+
+    let udt_hourly_written = run_udt_hourly_statistics(&pool)
+        .await
+        .expect("run_udt_hourly_statistics with carry-forward");
+    assert_eq!(udt_hourly_written, 2, "must write rows for both published xUDTs for yesterday");
+
+    let (q_tx, q_amt, q_holders): (i32, BigDecimal, i32) = sqlx::query_as(
+        "SELECT ckb_transactions_count, amount, holders_count FROM udt_hourly_statistics \
+         WHERE udt_id = $1 AND created_at_unixtimestamp = $2",
+    )
+    .bind(quiet_udt_id)
+    .bind(yesterday_start as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((q_tx, q_amt, q_holders), (1, BigDecimal::from(1500i64), 3));
+
+    let (a_tx, a_amt): (i32, BigDecimal) = sqlx::query_as(
+        "SELECT ckb_transactions_count, amount FROM udt_hourly_statistics \
+         WHERE udt_id = $1 AND created_at_unixtimestamp = $2",
+    )
+    .bind(active_udt_id)
+    .bind(yesterday_start as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(a_tx, 3);
+    assert_eq!(a_amt, BigDecimal::from(5000i64), "active UDT amount must sum live + dead cells via type_script_id");
+
+    // Multi-day `run_rgbpp_assets_statistics` backfill check across [day1_start, yesterday_start]:
+    // `day1_tx_id` is before day1 end (count=1 on day1), `yday_tx_id` is on yesterday (count=2 on yesterday),
+    // `tx3_id` is on today (excluded from both day1 and yesterday by `total - tail`!).
+    sqlx::query("DELETE FROM rgbpp_assets_statistics").execute(&pool).await.unwrap();
+    set_watermark(&pool, "rgbpp_assets_statistics", day1_start - 86_400)
+        .await
+        .unwrap();
+    let rgbpp_backfill_rows = run_rgbpp_assets_statistics(&pool)
+        .await
+        .expect("run_rgbpp_assets_statistics multi-day backfill");
+    assert_eq!(rgbpp_backfill_rows, 12, "2 missing days x 6 metrics = 12 rows");
+
+    let ckb_tx_day1: BigDecimal = sqlx::query_scalar(
+        "SELECT value FROM rgbpp_assets_statistics \
+         WHERE indicator = 3 AND network = 1 AND created_at_unixtimestamp = $1",
+    )
+    .bind(day1_start as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ckb_tx_yday: BigDecimal = sqlx::query_scalar(
+        "SELECT value FROM rgbpp_assets_statistics \
+         WHERE indicator = 3 AND network = 1 AND created_at_unixtimestamp = $1",
+    )
+    .bind(yesterday_start as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(ckb_tx_day1, BigDecimal::from(1i64), "day1 must count only day1_tx_id (excluding yesterday & today)");
+    assert_eq!(ckb_tx_yday, BigDecimal::from(2i64), "yesterday must count day1_tx_id + yday_tx_id (excluding today tx3_id)");
 }

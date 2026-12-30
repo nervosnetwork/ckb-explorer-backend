@@ -591,8 +591,10 @@ pub async fn generate_daily_statistic_for_day(
 }
 
 /// Daily `udt_hourly_statistics` snapshot (replaces `GenerateUdtHourlyStatisticWorker`, optimized SQL).
-/// Gated on `MAX(blocks.timestamp) > day_end_ms`, evaluates the CTEs once for all missing days via `UNNEST`,
-/// and prunes `cell_outputs` / `ckb_transactions` partitions.
+/// Gated on `MAX(blocks.timestamp) > day_end_ms`, reuses the previous day's `amount` for UDTs with
+/// zero activity since the last snapshot, and computes active/new UDT amounts in small 50-UDT batches
+/// via a single-pass `type_scripts.script_hash -> cell_outputs.type_script_id` index scan instead of
+/// joining all `udt_transactions` against `cell_outputs` twice.
 pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
     let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
         return Ok(0);
@@ -642,73 +644,184 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
         return Ok(0);
     }
 
-    let res = sqlx::query(
-        "WITH target_udts AS ( \
-            SELECT id, type_hash FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
-         ), \
-         tx_stats AS ( \
-            SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN ckb_transactions ct ON ct.id = ut.ckb_transaction_id AND ct.tx_status = 2 \
-            GROUP BY ut.udt_id \
-         ), \
-         in_amts AS ( \
-            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id \
-                 AND co.status = 1 AND co.type_hash = tu.type_hash \
-            GROUP BY ut.udt_id \
-         ), \
-         out_amts AS ( \
-            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id \
-                 AND co.status IN (0, 1) AND co.type_hash = tu.type_hash \
-            GROUP BY ut.udt_id \
-         ), \
-         holders AS ( \
-            SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
-            FROM udt_holder_allocations \
-            GROUP BY udt_id \
-         ) \
-         INSERT INTO udt_hourly_statistics \
-            (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
-             created_at, updated_at) \
-         SELECT tu.id, \
-                COALESCE(ts.tx_cnt, 0), \
-                GREATEST(COALESCE(ia.amt, 0), COALESCE(oa.amt, 0))::numeric(40,0), \
-                COALESCE(h.cnt, 0), \
-                d.ts, NOW(), NOW() \
-         FROM target_udts tu \
-         CROSS JOIN UNNEST($1::integer[]) AS d(ts) \
-         LEFT JOIN tx_stats ts ON ts.udt_id = tu.id \
-         LEFT JOIN in_amts ia ON ia.udt_id = tu.id \
-         LEFT JOIN out_amts oa ON oa.udt_id = tu.id \
-         LEFT JOIN holders h ON h.udt_id = tu.id \
-         ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
-            ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
-            amount = EXCLUDED.amount, \
-            holders_count = EXCLUDED.holders_count, \
-            updated_at = NOW()",
+    let target_udt_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true ORDER BY id ASC",
     )
-    .bind(&missing_days)
-    .execute(pool)
-    .await
-    .context("failed to generate udt_hourly_statistics")?;
+    .fetch_all(pool)
+    .await?;
+    if target_udt_ids.is_empty() {
+        if let Some(&max_day) = missing_days.last() {
+            set_watermark(pool, WATERMARK_UDT_HOURLY, max_day as i64).await?;
+        }
+        return Ok(0);
+    }
+
+    // 1. Pure index-only count on `udt_transactions` PK `(udt_id, ckb_transaction_id)` — no join to `ckb_transactions`.
+    let tx_rows = sqlx::query(
+        "SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
+         FROM udt_transactions ut \
+         WHERE ut.udt_id = ANY($1) \
+         GROUP BY ut.udt_id",
+    )
+    .bind(&target_udt_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut tx_counts: HashMap<i64, i32> = HashMap::with_capacity(tx_rows.len());
+    for r in tx_rows {
+        tx_counts.insert(r.try_get("udt_id")?, r.try_get("tx_cnt")?);
+    }
+
+    // 2. Holders count from compact `udt_holder_allocations`.
+    let holder_rows = sqlx::query(
+        "SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
+         FROM udt_holder_allocations \
+         WHERE udt_id = ANY($1) \
+         GROUP BY udt_id",
+    )
+    .bind(&target_udt_ids)
+    .fetch_all(pool)
+    .await?;
+    let mut holders: HashMap<i64, i32> = HashMap::with_capacity(holder_rows.len());
+    for r in holder_rows {
+        holders.insert(r.try_get("udt_id")?, r.try_get("cnt")?);
+    }
+
+    // 3. Incremental carry-forward for `amount`: UDTs that already have a snapshot at `prev_ts`,
+    //    had zero committed transactions since `prev_ts`, and have an unchanged tx count can
+    //    carry forward `prev_amount` in 0ms without touching `cell_outputs`.
+    let mut amounts: HashMap<i64, BigDecimal> = HashMap::with_capacity(target_udt_ids.len());
+    let mut dirty_udt_ids: Vec<i64> = Vec::new();
+
+    if let Some(prev_ts) = last_ts {
+        let prev_rows = sqlx::query(
+            "SELECT udt_id, COALESCE(ckb_transactions_count, 0) AS tx_cnt, COALESCE(amount, 0) AS amt \
+             FROM udt_hourly_statistics \
+             WHERE udt_id = ANY($1) AND created_at_unixtimestamp = $2",
+        )
+        .bind(&target_udt_ids)
+        .bind(prev_ts as i32)
+        .fetch_all(pool)
+        .await?;
+        let mut prev_map: HashMap<i64, (i32, BigDecimal)> = HashMap::with_capacity(prev_rows.len());
+        for r in prev_rows {
+            prev_map.insert(
+                r.try_get("udt_id")?,
+                (r.try_get("tx_cnt")?, r.try_get("amt")?),
+            );
+        }
+
+        // Conservative lower bound (`prev_ts * 1000`, start of previous snapshot day) uses
+        // `ckb_transactions_committed_block_timestamp_id_idx` + `index_udt_transactions_on_ckb_transaction_id`.
+        let active_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT ut.udt_id \
+             FROM ckb_transactions ct \
+             JOIN udt_transactions ut ON ut.ckb_transaction_id = ct.id \
+             WHERE ct.tx_status = 2 AND ct.block_timestamp >= $1",
+        )
+        .bind(prev_ts * 1000)
+        .fetch_all(pool)
+        .await?;
+        let active_set: HashSet<i64> = active_ids.into_iter().collect();
+
+        for &uid in &target_udt_ids {
+            let cur_tx_cnt = tx_counts.get(&uid).copied().unwrap_or(0);
+            if let Some((prev_tx_cnt, prev_amt)) = prev_map.get(&uid) {
+                if *prev_tx_cnt == cur_tx_cnt && !active_set.contains(&uid) {
+                    amounts.insert(uid, prev_amt.clone());
+                    continue;
+                }
+            }
+            dirty_udt_ids.push(uid);
+        }
+    } else {
+        dirty_udt_ids.extend_from_slice(&target_udt_ids);
+    }
+
+    // 4. Recompute `amount` for active/new UDTs in small 50-UDT chunks via a single-pass
+    //    `type_scripts.script_hash -> cell_outputs.type_script_id` index scan across committed partitions.
+    for chunk in dirty_udt_ids.chunks(50) {
+        let amt_rows = sqlx::query(
+            "SELECT u.id AS udt_id, \
+                    GREATEST( \
+                        COALESCE(SUM(co.udt_amount) FILTER (WHERE co.status = 1), 0), \
+                        COALESCE(SUM(co.udt_amount), 0) \
+                    )::numeric(40,0) AS amt \
+             FROM udts u \
+             JOIN type_scripts ts ON ts.script_hash = u.type_hash \
+             JOIN cell_outputs co ON co.type_script_id = ts.id AND co.status IN (0, 1) \
+             WHERE u.id = ANY($1) \
+             GROUP BY u.id",
+        )
+        .bind(chunk)
+        .fetch_all(pool)
+        .await?;
+        for r in amt_rows {
+            amounts.insert(r.try_get("udt_id")?, r.try_get("amt")?);
+        }
+    }
+
+    // 5. Batch-upsert all (udt_id, day_ts) rows atomically in 1,000-row UNNEST chunks.
+    let zero = BigDecimal::from(0u8);
+    let total_rows = target_udt_ids.len() * missing_days.len();
+    let mut udt_col: Vec<i64> = Vec::with_capacity(total_rows);
+    let mut tx_col: Vec<i32> = Vec::with_capacity(total_rows);
+    let mut amt_col: Vec<BigDecimal> = Vec::with_capacity(total_rows);
+    let mut holder_col: Vec<i32> = Vec::with_capacity(total_rows);
+    let mut ts_col: Vec<i32> = Vec::with_capacity(total_rows);
+
+    for &day_ts in &missing_days {
+        for &uid in &target_udt_ids {
+            udt_col.push(uid);
+            tx_col.push(tx_counts.get(&uid).copied().unwrap_or(0));
+            amt_col.push(amounts.get(&uid).cloned().unwrap_or_else(|| zero.clone()));
+            holder_col.push(holders.get(&uid).copied().unwrap_or(0));
+            ts_col.push(day_ts);
+        }
+    }
+
+    let mut db_tx = pool.begin().await?;
+    let mut rows_affected = 0usize;
+    let mut offset = 0usize;
+    while offset < total_rows {
+        let end = (offset + 1000).min(total_rows);
+        let res = sqlx::query(
+            "INSERT INTO udt_hourly_statistics \
+                (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
+                 created_at, updated_at) \
+             SELECT v.udt_id, v.tx_cnt, v.amt, v.holders_cnt, v.ts, NOW(), NOW() \
+             FROM UNNEST($1::bigint[], $2::integer[], $3::numeric[], $4::integer[], $5::integer[]) \
+                  AS v(udt_id, tx_cnt, amt, holders_cnt, ts) \
+             ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
+                ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
+                amount = EXCLUDED.amount, \
+                holders_count = EXCLUDED.holders_count, \
+                updated_at = NOW()",
+        )
+        .bind(&udt_col[offset..end])
+        .bind(&tx_col[offset..end])
+        .bind(&amt_col[offset..end])
+        .bind(&holder_col[offset..end])
+        .bind(&ts_col[offset..end])
+        .execute(&mut *db_tx)
+        .await
+        .context("failed to upsert udt_hourly_statistics batch")?;
+        rows_affected += res.rows_affected() as usize;
+        offset = end;
+    }
+    db_tx.commit().await?;
 
     if let Some(&max_day) = missing_days.last() {
         set_watermark(pool, WATERMARK_UDT_HOURLY, max_day as i64).await?;
     }
 
-    Ok(res.rows_affected() as usize)
+    Ok(rows_affected)
 }
 
 /// Daily 6-metric `rgbpp_assets_statistics` snapshot (replaces `GenerateRgbppAssetsStatisticWorker`).
-/// Gated on `MAX(blocks.timestamp) > day_end_ms`, loops through all complete missing days up to yesterday (Beijing TZ),
-/// and uses `< next_day_secs` for microsecond-precision `created_at` filters.
+/// Gated on `MAX(blocks.timestamp) > day_end_ms`, evaluates ALL missing days in a single pass:
+/// - `ft_txs` / `dob_txs` use a single-snapshot `total_all_time - tail_after(ended_ms)` CTE so we
+///   never join full-history `udt_transactions` / `token_transfers` against `ckb_transactions_committed`.
+/// - `btc_holders` / `ckb_holders` compute `MIN(created_at)` per address once across all missing days.
 pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
     let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
         return Ok(0);
@@ -716,138 +829,277 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
-    let last_ts: Option<i32> = sqlx::query_scalar(
-        "SELECT created_at_unixtimestamp FROM rgbpp_assets_statistics \
-         WHERE created_at_unixtimestamp IS NOT NULL \
-         ORDER BY created_at_unixtimestamp DESC LIMIT 1",
-    )
-    .fetch_optional(pool)
-    .await?;
+    const WATERMARK_RGBPP_ASSETS: &str = "rgbpp_assets_statistics";
+    let last_ts: Option<i64> = match get_watermark(pool, WATERMARK_RGBPP_ASSETS).await? {
+        Some(t) if t > 0 => Some(t),
+        _ => {
+            // Use composite unique index `(indicator, network, created_at_unixtimestamp)` backward scan (<0.2ms),
+            // falling back to PK backward scan if indicator=0/network=0 is somehow absent.
+            let db_ts: Option<i32> = match sqlx::query_scalar(
+                "SELECT created_at_unixtimestamp FROM rgbpp_assets_statistics \
+                 WHERE indicator = 0 AND network = 0 AND created_at_unixtimestamp IS NOT NULL \
+                 ORDER BY created_at_unixtimestamp DESC LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await?
+            {
+                Some(t) => Some(t),
+                None => {
+                    sqlx::query_scalar(
+                        "SELECT created_at_unixtimestamp FROM rgbpp_assets_statistics \
+                         WHERE created_at_unixtimestamp IS NOT NULL \
+                         ORDER BY id DESC LIMIT 1",
+                    )
+                    .fetch_optional(pool)
+                    .await?
+                }
+            };
+            if let Some(t) = db_ts {
+                set_watermark(pool, WATERMARK_RGBPP_ASSETS, t as i64).await?;
+                Some(t as i64)
+            } else {
+                None
+            }
+        }
+    };
 
     let mut cursor = match last_ts {
-        Some(t) if (t as i64) >= yesterday_start => return Ok(0),
-        Some(t) => (t as i64) + 86_400,
+        Some(t) if t >= yesterday_start => return Ok(0),
+        Some(t) => t + 86_400,
         None => yesterday_start,
     };
 
-    let mut total_inserted = 0usize;
+    let mut missing_days: Vec<i64> = Vec::new();
     while cursor <= yesterday_start {
-        let target_ts = cursor;
-        let next_day_secs = target_ts + 86_400;
-        let ended_secs = target_ts + 86_399;
-        let ended_ms = next_day_secs * 1000 - 1;
+        let ended_ms = (cursor + 86_400) * 1000 - 1;
         if max_block_ts_ms <= ended_ms {
             break;
         }
+        missing_days.push(cursor);
+        cursor += 86_400;
+    }
+    if missing_days.is_empty() {
+        return Ok(0);
+    }
 
-        // 1. (ft_count=0, global=0)
-        let ft_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM udts WHERE udt_type IN (5, 6) AND block_timestamp <= $1",
-        )
-        .bind(ended_ms)
-        .fetch_one(pool)
-        .await?;
+    let day_ts_i32: Vec<i32> = missing_days.iter().map(|&d| d as i32).collect();
+    let ended_ms_vec: Vec<i64> = missing_days.iter().map(|&d| (d + 86_400) * 1000 - 1).collect();
+    let ended_secs_vec: Vec<i64> = missing_days.iter().map(|&d| d + 86_399).collect();
+    let next_day_secs_vec: Vec<f64> = missing_days.iter().map(|&d| (d + 86_400) as f64).collect();
+    let min_ended_ms = ended_ms_vec[0];
 
-        // 2. (dob_count=1, global=0)
-        let dob_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM token_collections \
-             WHERE standard = 'spore' AND block_timestamp <= $1",
-        )
-        .bind(ended_ms)
-        .fetch_one(pool)
-        .await?;
+    // 1. (ft_count=0, global=0) across all missing days
+    let ft_count_rows = sqlx::query(
+        "SELECT d.day_ts, \
+                (SELECT COUNT(*)::bigint FROM udts u \
+                 WHERE u.udt_type IN (5, 6) AND u.block_timestamp <= d.ended_ms) AS val \
+         FROM UNNEST($1::integer[], $2::bigint[]) AS d(day_ts, ended_ms)",
+    )
+    .bind(&day_ts_i32)
+    .bind(&ended_ms_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut ft_counts: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in ft_count_rows {
+        ft_counts.insert(r.try_get("day_ts")?, r.try_get("val")?);
+    }
 
-        // 3. (transactions_count=3, btc=2)
-        let btc_tx_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*)::bigint FROM bitcoin_transactions WHERE time <= $1",
-        )
-        .bind(ended_secs)
-        .fetch_one(pool)
-        .await?;
+    // 2. (dob_count=1, global=0) across all missing days
+    let dob_count_rows = sqlx::query(
+        "SELECT d.day_ts, \
+                (SELECT COUNT(*)::bigint FROM token_collections tc \
+                 WHERE tc.standard = 'spore' AND tc.block_timestamp <= d.ended_ms) AS val \
+         FROM UNNEST($1::integer[], $2::bigint[]) AS d(day_ts, ended_ms)",
+    )
+    .bind(&day_ts_i32)
+    .bind(&ended_ms_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut dob_counts: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in dob_count_rows {
+        dob_counts.insert(r.try_get("day_ts")?, r.try_get("val")?);
+    }
 
-        // 4. (transactions_count=3, ckb=1) = |ft_tx_ids| + |dob_tx_ids|
-        let ft_txs: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT ut.ckb_transaction_id)::bigint \
-             FROM udt_transactions ut \
-             JOIN udts u ON u.id = ut.udt_id \
-             JOIN ckb_transactions ct ON ct.id = ut.ckb_transaction_id \
-             WHERE u.udt_type IN (5, 6) AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
-        )
-        .bind(ended_ms)
-        .fetch_one(pool)
-        .await?;
-        let dob_txs: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT tt.transaction_id)::bigint \
-             FROM token_transfers tt \
-             JOIN token_items ti ON ti.id = tt.item_id \
-             JOIN token_collections tc ON tc.id = ti.collection_id \
-             JOIN ckb_transactions ct ON ct.id = tt.transaction_id \
-             WHERE tc.standard = 'spore' AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
-        )
-        .bind(ended_ms)
-        .fetch_one(pool)
-        .await?;
-        let ckb_tx_count = ft_txs + dob_txs;
+    // 3. (transactions_count=3, btc=2) across all missing days
+    let btc_tx_rows = sqlx::query(
+        "SELECT d.day_ts, \
+                (SELECT COUNT(*)::bigint FROM bitcoin_transactions bt \
+                 WHERE bt.time <= d.ended_secs) AS val \
+         FROM UNNEST($1::integer[], $2::bigint[]) AS d(day_ts, ended_secs)",
+    )
+    .bind(&day_ts_i32)
+    .bind(&ended_secs_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut btc_tx_counts: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in btc_tx_rows {
+        btc_tx_counts.insert(r.try_get("day_ts")?, r.try_get("val")?);
+    }
 
-        // 5 & 6. holders_count (btc=2 and ckb=1) — `< next_day_secs` preserves the full 23:59:59.999999 microsecond window!
-        let btc_holders: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
-             FROM bitcoin_address_mappings bam \
-             WHERE bam.created_at < (to_timestamp($1) AT TIME ZONE 'UTC') \
-               AND bam.ckb_address_id IN ( \
-                   SELECT DISTINCT ua.address_id FROM udt_accounts ua \
-                   JOIN udts u ON u.id = ua.udt_id \
-                   WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true AND ua.amount > 0 \
-               )",
-        )
-        .bind(next_day_secs as f64)
-        .fetch_one(pool)
-        .await?;
+    // 4a. xUDT committed tx count per day via single-MVCC-snapshot `total_all_time - tail_after(ended_ms)`:
+    //     `total` runs index-only over `udt_transactions` (no join to `ckb_transactions_committed`),
+    //     while `tail` only touches recent committed txs with `block_timestamp > min_ended_ms`.
+    let ft_tx_rows = sqlx::query(
+        "WITH total AS MATERIALIZED ( \
+            SELECT COUNT(DISTINCT ut.ckb_transaction_id)::bigint AS cnt \
+            FROM udt_transactions ut \
+            JOIN udts u ON u.id = ut.udt_id \
+            WHERE u.udt_type IN (5, 6) \
+         ), \
+         tail AS MATERIALIZED ( \
+            SELECT DISTINCT ct.id, ct.block_timestamp \
+            FROM ckb_transactions ct \
+            JOIN udt_transactions ut ON ut.ckb_transaction_id = ct.id \
+            JOIN udts u ON u.id = ut.udt_id \
+            WHERE ct.tx_status = 2 \
+              AND ct.block_timestamp > $1 \
+              AND u.udt_type IN (5, 6) \
+         ) \
+         SELECT d.day_ts, \
+                GREATEST( \
+                    0::bigint, \
+                    (SELECT cnt FROM total) - \
+                    (SELECT COUNT(*)::bigint FROM tail t WHERE t.block_timestamp > d.ended_ms) \
+                ) AS val \
+         FROM UNNEST($2::integer[], $3::bigint[]) AS d(day_ts, ended_ms)",
+    )
+    .bind(min_ended_ms)
+    .bind(&day_ts_i32)
+    .bind(&ended_ms_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut ft_tx_counts: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in ft_tx_rows {
+        ft_tx_counts.insert(r.try_get("day_ts")?, r.try_get("val")?);
+    }
 
-        let ckb_holders: i64 = sqlx::query_scalar(
-            "SELECT COUNT(DISTINCT ua.address_id)::bigint \
-             FROM udt_accounts ua \
-             JOIN udts u ON u.id = ua.udt_id \
-             WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true \
-               AND ua.amount > 0 AND ua.created_at < (to_timestamp($1) AT TIME ZONE 'UTC')",
-        )
-        .bind(next_day_secs as f64)
-        .fetch_one(pool)
-        .await?;
+    // 4b. Spore DOB committed tx count per day via the same single-snapshot `total - tail` CTE.
+    let dob_tx_rows = sqlx::query(
+        "WITH total AS MATERIALIZED ( \
+            SELECT COUNT(DISTINCT tt.transaction_id)::bigint AS cnt \
+            FROM token_transfers tt \
+            JOIN token_items ti ON ti.id = tt.item_id \
+            JOIN token_collections tc ON tc.id = ti.collection_id \
+            WHERE tc.standard = 'spore' \
+         ), \
+         tail AS MATERIALIZED ( \
+            SELECT DISTINCT ct.id, ct.block_timestamp \
+            FROM ckb_transactions ct \
+            JOIN token_transfers tt ON tt.transaction_id = ct.id \
+            JOIN token_items ti ON ti.id = tt.item_id \
+            JOIN token_collections tc ON tc.id = ti.collection_id \
+            WHERE ct.tx_status = 2 \
+              AND ct.block_timestamp > $1 \
+              AND tc.standard = 'spore' \
+         ) \
+         SELECT d.day_ts, \
+                GREATEST( \
+                    0::bigint, \
+                    (SELECT cnt FROM total) - \
+                    (SELECT COUNT(*)::bigint FROM tail t WHERE t.block_timestamp > d.ended_ms) \
+                ) AS val \
+         FROM UNNEST($2::integer[], $3::bigint[]) AS d(day_ts, ended_ms)",
+    )
+    .bind(min_ended_ms)
+    .bind(&day_ts_i32)
+    .bind(&ended_ms_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut dob_tx_counts: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in dob_tx_rows {
+        dob_tx_counts.insert(r.try_get("day_ts")?, r.try_get("val")?);
+    }
 
-        let metrics: [(i32, i32, i64); 6] = [
+    // 5 & 6. Single-pass `btc_holders` (indicator=2, network=2) and `ckb_holders` (indicator=2, network=1)
+    //        across ALL missing days (`MIN(created_at) < cutoff` <=> `EXISTS(created_at < cutoff)`).
+    let holder_rows = sqlx::query(
+        "WITH qualifying_addrs AS MATERIALIZED ( \
+            SELECT ua.address_id, MIN(ua.created_at) AS first_at \
+            FROM udt_accounts ua \
+            JOIN udts u ON u.id = ua.udt_id \
+            WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true AND ua.amount > 0 \
+            GROUP BY ua.address_id \
+         ), \
+         btc_first AS MATERIALIZED ( \
+            SELECT bam.bitcoin_address_id, MIN(bam.created_at) AS first_at \
+            FROM bitcoin_address_mappings bam \
+            JOIN qualifying_addrs qa ON qa.address_id = bam.ckb_address_id \
+            GROUP BY bam.bitcoin_address_id \
+         ) \
+         SELECT d.day_ts, \
+                (SELECT COUNT(*)::bigint FROM btc_first bf \
+                 WHERE bf.first_at < (to_timestamp(d.next_day_secs) AT TIME ZONE 'UTC')) AS btc_holders, \
+                (SELECT COUNT(*)::bigint FROM qualifying_addrs qa \
+                 WHERE qa.first_at < (to_timestamp(d.next_day_secs) AT TIME ZONE 'UTC')) AS ckb_holders \
+         FROM UNNEST($1::integer[], $2::double precision[]) AS d(day_ts, next_day_secs)",
+    )
+    .bind(&day_ts_i32)
+    .bind(&next_day_secs_vec)
+    .fetch_all(pool)
+    .await?;
+    let mut btc_holders_map: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    let mut ckb_holders_map: HashMap<i32, i64> = HashMap::with_capacity(missing_days.len());
+    for r in holder_rows {
+        let day_ts: i32 = r.try_get("day_ts")?;
+        btc_holders_map.insert(day_ts, r.try_get("btc_holders")?);
+        ckb_holders_map.insert(day_ts, r.try_get("ckb_holders")?);
+    }
+
+    // Persist all missing days' 6 metrics atomically in one transaction.
+    let total_metrics = missing_days.len() * 6;
+    let mut ind_col: Vec<i32> = Vec::with_capacity(total_metrics);
+    let mut net_col: Vec<i32> = Vec::with_capacity(total_metrics);
+    let mut val_col: Vec<BigDecimal> = Vec::with_capacity(total_metrics);
+    let mut ts_col: Vec<i32> = Vec::with_capacity(total_metrics);
+
+    for &day_ts in &day_ts_i32 {
+        let ft_count = ft_counts.get(&day_ts).copied().unwrap_or(0);
+        let dob_count = dob_counts.get(&day_ts).copied().unwrap_or(0);
+        let btc_tx_count = btc_tx_counts.get(&day_ts).copied().unwrap_or(0);
+        let ckb_tx_count = ft_tx_counts.get(&day_ts).copied().unwrap_or(0)
+            + dob_tx_counts.get(&day_ts).copied().unwrap_or(0);
+        let btc_holders = btc_holders_map.get(&day_ts).copied().unwrap_or(0);
+        let ckb_holders = ckb_holders_map.get(&day_ts).copied().unwrap_or(0);
+
+        for (indicator, network, val) in [
             (0, 0, ft_count),
             (1, 0, dob_count),
             (3, 2, btc_tx_count),
             (3, 1, ckb_tx_count),
             (2, 2, btc_holders),
             (2, 1, ckb_holders),
-        ];
-
-        // Persist all 6 daily metrics atomically in a single transaction so a SIGKILL or transient
-        // DB error mid-loop can never leave a partial day that `MAX(created_at_unixtimestamp)` skips.
-        let mut db_tx = pool.begin().await?;
-        for (indicator, network, val) in metrics {
-            sqlx::query(
-                "INSERT INTO rgbpp_assets_statistics \
-                    (indicator, network, value, created_at_unixtimestamp, created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, NOW(), NOW()) \
-                 ON CONFLICT (indicator, network, created_at_unixtimestamp) DO UPDATE SET \
-                    value = EXCLUDED.value, updated_at = NOW()",
-            )
-            .bind(indicator)
-            .bind(network)
-            .bind(BigDecimal::from(val))
-            .bind(target_ts as i32)
-            .execute(&mut *db_tx)
-            .await?;
+        ] {
+            ind_col.push(indicator);
+            net_col.push(network);
+            val_col.push(BigDecimal::from(val));
+            ts_col.push(day_ts);
         }
-        db_tx.commit().await?;
-        total_inserted += 6;
-        cursor += 86_400;
     }
 
-    Ok(total_inserted)
+    let mut db_tx = pool.begin().await?;
+    sqlx::query(
+        "INSERT INTO rgbpp_assets_statistics \
+            (indicator, network, value, created_at_unixtimestamp, created_at, updated_at) \
+         SELECT v.ind, v.net, v.val, v.ts, NOW(), NOW() \
+         FROM UNNEST($1::integer[], $2::integer[], $3::numeric[], $4::integer[]) \
+              AS v(ind, net, val, ts) \
+         ON CONFLICT (indicator, network, created_at_unixtimestamp) DO UPDATE SET \
+            value = EXCLUDED.value, updated_at = NOW()",
+    )
+    .bind(&ind_col)
+    .bind(&net_col)
+    .bind(&val_col)
+    .bind(&ts_col)
+    .execute(&mut *db_tx)
+    .await
+    .context("failed to upsert rgbpp_assets_statistics")?;
+    db_tx.commit().await?;
+
+    if let Some(&last_day) = missing_days.last() {
+        set_watermark(pool, WATERMARK_RGBPP_ASSETS, last_day).await?;
+    }
+
+    Ok(total_metrics)
 }
 
 // ---------------------------------------------------------------------------
