@@ -3378,17 +3378,21 @@ async fn rgb_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     };
     let where_sql = conds.join(" AND ");
     let offset = (page - 1).max(0) * per;
-    // Prune `ckb_transactions` to the committed partition (`tx_status = 2`, matching
-    // `BitcoinTransactionDetectWorker` which only annotates committed txs) and compute the
-    // correlated `bitcoin_transfers` / `bitcoin_vouts` / `bitcoin_vins` subqueries only on
-    // the final page rows.
+    // Materialize matching `bitcoin_annotations` rows and suppress `ckb_transactions_committed`
+    // order-index scans (`({sort_col} + 0)`): with `LIMIT 1` / `LIMIT 10`, PostgreSQL otherwise
+    // walks `ckb_transactions_committed_block_number_idx` backwards across millions of non-RGB++
+    // transactions until hitting the 15s statement timeout.
     let list_sql = format!(
-        "WITH page_rows AS ( \
-            SELECT t.id, t.tx_hash, t.block_id, t.block_number, t.block_timestamp, ba.leap_direction, ba.transfer_step, ba.tags \
+        "WITH ba_rows AS MATERIALIZED ( \
+            SELECT ba.ckb_transaction_id, ba.leap_direction, ba.transfer_step, ba.tags \
             FROM bitcoin_annotations ba \
-            JOIN ckb_transactions t ON t.id = ba.ckb_transaction_id AND t.tx_status = 2 \
             WHERE {where_sql} \
-            ORDER BY {sort_col} {sort_dir}, t.id DESC \
+         ), \
+         page_rows AS ( \
+            SELECT t.id, t.tx_hash, t.block_id, t.block_number, t.block_timestamp, ba.leap_direction, ba.transfer_step, ba.tags \
+            FROM ba_rows ba \
+            JOIN ckb_transactions t ON t.id = ba.ckb_transaction_id AND t.tx_status = 2 \
+            ORDER BY ({sort_col} + 0) {sort_dir}, t.id DESC \
             LIMIT {per} OFFSET {offset} \
          ) \
          SELECT p.id, p.tx_hash, p.block_id, p.block_number, p.block_timestamp, p.leap_direction, p.transfer_step, p.tags, \
@@ -4675,7 +4679,7 @@ async fn build_fiber_channel_tx_infos(
     } else {
         all_bound(
             s,
-            "SELECT id, tx_hash, block_number, block_timestamp FROM ckb_transactions WHERE id = ANY($1)",
+            "SELECT id, tx_hash, block_number, block_timestamp FROM ckb_transactions WHERE id = ANY($1) AND tx_status = 2",
             &[int_list(&tx_ids)],
         )
         .await
@@ -4689,7 +4693,8 @@ async fn build_fiber_channel_tx_infos(
         all_bound(
             s,
             "SELECT co.id, co.capacity, co.cell_type, co.type_hash, co.udt_amount, convert_from(a.address_hash, 'UTF8') AS addr \
-             FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id WHERE co.id = ANY($1)",
+             FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint \
+             WHERE co.id = ANY($1) AND co.status IN (0, 1)",
             &[int_list(&cell_ids)],
         )
         .await
@@ -4703,7 +4708,8 @@ async fn build_fiber_channel_tx_infos(
         all_bound(
             s,
             "SELECT co.ckb_transaction_id, co.capacity, co.cell_type, co.type_hash, co.udt_amount, convert_from(a.address_hash, 'UTF8') AS addr \
-             FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id WHERE co.ckb_transaction_id = ANY($1) ORDER BY co.cell_index ASC",
+             FROM cell_outputs co LEFT JOIN addresses a ON a.id = co.address_id::bigint \
+             WHERE co.ckb_transaction_id = ANY($1) AND co.status IN (0, 1) ORDER BY co.cell_index ASC",
             &[int_list(&closed_tx_ids)],
         )
         .await
