@@ -8,23 +8,14 @@ async fn main() -> anyhow::Result<()> {
     let cmd = args.next().unwrap_or_else(|| "api".into());
     match cmd.as_str() {
         "api" => ckb_explorer_api::serve().await,
-        "quantum-snapshot" | "quantum-backfill" => {
-            let backfill = if cmd == "quantum-backfill" {
-                let days = args
-                    .next()
-                    .map(|n| n.parse::<u32>())
-                    .transpose()
-                    .context("days must be a positive integer")?
-                    .unwrap_or(30);
-                anyhow::ensure!(days > 0, "days must be positive");
-                Some(days)
-            } else {
-                None
-            };
-            anyhow::ensure!(
-                args.next().is_none(),
-                "usage: quantum-snapshot | quantum-backfill [days]"
-            );
+        "quantum-backfill" => {
+            let days = args
+                .next()
+                .map(|n| n.parse::<u32>())
+                .transpose()
+                .context("days must be a positive integer")?
+                .unwrap_or(30);
+            anyhow::ensure!(days > 0 && args.next().is_none(), "usage: quantum-backfill [positive days]");
             let cfg = Config::default();
             let pool = db::connect_with_options(
                 &cfg.database_url,
@@ -34,21 +25,22 @@ async fn main() -> anyhow::Result<()> {
             .await
             .context("cannot connect to DATABASE_URL")?;
             let today = quantum::today();
-            let saved = quantum::sync(&pool, &cfg.net_mode, today, backfill).await?;
+            let saved =
+                ckb_explorer_worker::quantum::sync(&pool, &cfg.net_mode, today, Some(days)).await?;
             println!(
                 "{}: stored {saved} quantum snapshots before {today} (UTC+8)",
                 cfg.net_mode
             );
-            if let Some(days) = backfill {
-                let skipped = days as usize - saved;
-                if skipped > 0 {
-                    eprintln!("Skipped {skipped} days without daily circulating supply");
-                }
+            if saved < days as usize {
+                eprintln!("Skipped {} days without daily supply or complete indexing", days as usize - saved);
             }
             Ok(())
         }
+        "poolsyncer" => ckb_explorer_syncer::run_pool_syncer().await,
+        "blocksyncer" => ckb_explorer_syncer::run_block_syncer().await,
+        "worker" => ckb_explorer_worker::run_worker().await,
         other => anyhow::bail!(
-            "unknown command {other:?}, expected api, quantum-snapshot or quantum-backfill"
+            "unknown command {other:?}; supported commands: api, poolsyncer, blocksyncer, worker, quantum-backfill"
         ),
     }
 }

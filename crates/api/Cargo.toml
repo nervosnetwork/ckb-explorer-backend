@@ -26,5 +26,6 @@ bech32 = "0.9.1"
 regex.workspace = true
 
 [dev-dependencies]
+ckb-explorer-worker = { path = "../worker" }
 tower = { workspace = true, features = ["util"] }
 wiremock = "0.6"

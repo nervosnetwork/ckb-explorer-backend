@@ -253,7 +253,7 @@ async fn initial_sync_uses_tip_time_for_unreleased_supply() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL with the Explorer schema"]
 async fn snapshots_repair_gaps_and_forks_without_consuming_chart_events() {
-    use ckb_explorer_core::quantum::sync;
+    use ckb_explorer_worker::quantum::sync;
     let pool = fixture().await;
     sqlx::raw_sql(SEED).execute(&pool).await.unwrap();
     let main = router(&pool, "mainnet");
@@ -273,8 +273,8 @@ async fn snapshots_repair_gaps_and_forks_without_consuming_chart_events() {
     assert_eq!(rows[1]["stat_date"], "2026-12-21");
     sqlx::query("UPDATE daily_statistics SET circulating_supply=5000000000000000000 WHERE circulating_supply IS NULL")
         .execute(&pool).await.unwrap();
-    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 2);
     assert_eq!(sync(&pool, net, today, None).await.unwrap(), 1);
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 0);
     let rows = get(&main, "/history?range=all", StatusCode::OK).await;
     assert_eq!(rows.as_array().unwrap().len(), 3);
     assert_eq!(
@@ -294,6 +294,16 @@ async fn snapshots_repair_gaps_and_forks_without_consuming_chart_events() {
     .execute(&pool)
     .await
     .unwrap();
+    // Defer fork repair until the indexer crosses the affected day boundary again.
+    sqlx::query("UPDATE blocks SET timestamp = (SELECT min(block_timestamp) FROM cell_outputs)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 0);
+    sqlx::query("UPDATE blocks SET timestamp = 1798100010000")
+        .execute(&pool)
+        .await
+        .unwrap();
     assert_eq!(sync(&pool, net, today, None).await.unwrap(), 2);
     let rows = get(&main, "/history", StatusCode::OK).await;
     assert_eq!(rows[1]["sphincs_capacity"], "30000000000");
@@ -307,14 +317,27 @@ async fn snapshots_repair_gaps_and_forks_without_consuming_chart_events() {
     assert_eq!(sync(&pool, "testnet", today, Some(2)).await.unwrap(), 2);
     let rows = get(&router(&pool, "testnet"), "/history", StatusCode::OK).await;
     assert_eq!(rows[1]["sphincs_capacity"], "9000000000");
-    // A late daily supply signals the scheduler to retry, without inventing a zero.
+    // Supply can arrive on a later worker tick.
+    sqlx::query("DELETE FROM quantum_statistics")
+        .execute(&pool)
+        .await
+        .unwrap();
     sqlx::query("UPDATE daily_statistics SET circulating_supply = NULL")
         .execute(&pool)
         .await
         .unwrap();
-    let err = sync(&pool, "testnet", today, None).await.unwrap_err();
-    assert!(err.to_string().contains("2026-12-21"));
-    assert_eq!(sync(&pool, "testnet", today, Some(30)).await.unwrap(), 0);
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 0);
+    sqlx::query("UPDATE daily_statistics SET circulating_supply = 123")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 3);
+    sqlx::query("UPDATE daily_statistics SET circulating_supply = 456")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 3);
+    assert_eq!(sync(&pool, net, today, None).await.unwrap(), 0);
 }
 
 #[tokio::test]

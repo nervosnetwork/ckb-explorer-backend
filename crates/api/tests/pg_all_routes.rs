@@ -155,6 +155,12 @@ async fn all_routes_against_seeded_pg() {
             .respond_with(rpc(json!({"version":"v0.7.2"})))
             .mount(&s)
             .await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .and(body_string_contains("get_history_transactions"))
+            .respond_with(rpc(json!({"transactions":[],"total":0,"page_size":10})))
+            .mount(&s)
+            .await;
         s
     };
     let fiber_server = rpc_server(json!({})).await;

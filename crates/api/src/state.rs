@@ -61,10 +61,11 @@ impl AppState {
         let btc_signet: Option<Arc<dyn RpcClient>> = cfg
             .bitcoin_signet_node_url
             .as_deref()
+            .map(str::trim)
             .filter(|u| !u.is_empty())
-            .map(|_| {
+            .map(|u| {
                 Arc::new(HttpExternal::with_basic_auth(
-                    cfg.bitcoin_signet_node_url.clone(),
+                    Some(u.to_string()),
                     cfg.bitcoin_signet_user.clone(),
                     cfg.bitcoin_signet_pass.clone(),
                 )) as Arc<dyn RpcClient>

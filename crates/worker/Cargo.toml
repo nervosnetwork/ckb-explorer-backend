@@ -1,0 +1,26 @@
+[package]
+name = "ckb-explorer-worker"
+edition.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+ckb-explorer-core = { path = "../core" }
+ckb-explorer-syncer = { path = "../syncer" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+reqwest.workspace = true
+redis.workspace = true
+async-trait.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+bigdecimal.workspace = true
+hex.workspace = true
+crc32fast.workspace = true
+futures-util.workspace = true
+ckb-types.workspace = true
+ckb-jsonrpc-types.workspace = true

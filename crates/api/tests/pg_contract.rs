@@ -1413,4 +1413,246 @@ async fn pg_github_issues_regressions() {
     ] {
         let _ = sqlx::query(q).execute(&pool).await;
     }
+
+    // Issue #41 batch 2: SYS-06 (reject_reasons), SYS-07 (lock_info), V1-UDT-P0-2/3 (suggest_queries aggregate), SYS-20 (snapshot.json)
+    for q in [
+        "DELETE FROM reject_reasons WHERE id = 920001",
+        "DELETE FROM ckb_transactions WHERE id = 920001",
+        "DELETE FROM addresses WHERE id = 920001",
+        "DELETE FROM lock_scripts WHERE id = 920001",
+        "DELETE FROM token_collections WHERE id = 920001",
+        "DELETE FROM fiber_graph_nodes WHERE id = 920001",
+        "DELETE FROM udts WHERE id = 920001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+
+    // SYS-06: rejected tx detailed_message from reject_reasons
+    let rej_txh = format!("0x{:064x}", 920001u64);
+    sqlx::query(
+        "INSERT INTO ckb_transactions (id, tx_hash, tx_status, is_cellbase, created_at, updated_at) \
+         VALUES (920001, decode(lpad(to_hex(920001), 64, '0'), 'hex'), 3, false, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO reject_reasons (id, ckb_transaction_id, message) VALUES (920001, 920001, 'PoolRejectedRBF')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1(&format!("/api/v1/transactions/{rej_txh}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["attributes"]["detailed_message"], "PoolRejectedRBF");
+
+    // SYS-07: multisig timelock Address#lock_info
+    // Epoch metric since: flag 0x2000_0000_0000_0000 | (len=1800 << 40) | (idx=900 << 24) | number=50000
+    let since_val: u64 = 0x2000_0000_0000_0000 | (1800u64 << 40) | (900u64 << 24) | 50_000u64;
+    let mut ms_args = vec![0xaa_u8; 20];
+    ms_args.extend_from_slice(&since_val.to_le_bytes());
+    let ms_args_hex = format!("0x{}", hex::encode(&ms_args));
+    let ms_ch_hex = "5c5069eb0857efc65e1bca0c07df34c31663b3622fd3876c876320fc9634e2a8";
+    let ms_lh_hex = format!("{:064x}", 920001u64);
+    sqlx::query(
+        "INSERT INTO lock_scripts (id, args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES (920001, $1, decode($2, 'hex'), 'type', $3, now(), now())",
+    )
+    .bind(&ms_args_hex)
+    .bind(ms_ch_hex)
+    .bind(format!("0x{ms_lh_hex}"))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO addresses (id, address_hash, lock_hash, lock_script_id, balance, created_at, updated_at) \
+         VALUES (920001, 'ckb1multisig920001'::bytea, decode($1, 'hex'), 920001, 0, now(), now())",
+    )
+    .bind(&ms_lh_hex)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1(&format!("/api/v1/addresses/0x{ms_lh_hex}")))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let li = &j(r).await["data"]["attributes"]["lock_info"];
+    assert_eq!(li["epoch_number"], "50000", "lock_info={li}");
+    assert_eq!(li["epoch_index"], "900", "lock_info={li}");
+    assert!(
+        li["status"] == "locked" || li["status"] == "unlocked",
+        "lock_info={li}"
+    );
+
+    // V1-UDT-P0-2/3: suggest_queries aggregate search (`filter_by=0`) finds UDT, NFT collection & Fiber node
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, udt_type, published, full_name, symbol, total_amount, created_at, updated_at) \
+         VALUES (920001, $1, 5, true, 'ZetaAggToken', 'ZAGG', 100, now(), now())",
+    )
+    .bind(format!("0x{:064x}", 920001u64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_collections (id, sn, name, standard, created_at, updated_at) \
+         VALUES (920001, 'sn-zeta-920', 'ZetaAggCollection', 'spore', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiber_graph_nodes (id, node_name, node_id, peer_id, created_at, updated_at) \
+         VALUES (920001, 'zetaagg', 'node-zeta-920', 'peer-zeta-920', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/suggest_queries?q=ZetaAgg&filter_by=0"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let types: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|x| x["type"].as_str())
+        .collect();
+    assert!(types.contains(&"udt"), "types={types:?}");
+    assert!(types.contains(&"token_collection"), "types={types:?}");
+    assert!(types.contains(&"fiber_graph_node"), "types={types:?}");
+
+    // SYS-20: /api/v1/xudts/snapshot.json route is wired (returns 404 UDT error JSON instead of Axum route miss)
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/xudts/snapshot.json?id=0x00&number=1"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(j(r).await[0]["code"], 1026);
+
+    // Issue #46 regressions:
+    // 1) NEW-REGR-01/03/04/05: Fiber channel capacity != 0, update_info.enabled is bool, fiber_statistics.published is bool
+    sqlx::query(
+        "INSERT INTO fiber_graph_channels \
+            (id, channel_outpoint, node1, node2, created_timestamp, capacity, chain_hash, \
+             open_transaction_id, cell_output_id, address_id, update_info_of_node1, update_info_of_node2, \
+             created_at, updated_at) \
+         VALUES (920001, '0xoutpoint920', 'node-zeta-920', 'node-other-920', 1700000000000, 10000000000.00, '0xchain', \
+                 1, 1, 1, '{\"enabled\": false, \"fee_rate\": 1000, \"outbound_liquidity\": null}'::jsonb, \
+                 '{\"enabled\": true, \"fee_rate\": 500}'::jsonb, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/graph_nodes/node-zeta-920/graph_channels?page=1&page_size=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let fv = j(r).await;
+    let ch0 = &fv["data"]["fiber_graph_channels"][0];
+    assert_ne!(ch0["open_transaction_info"]["capacity"], serde_json::json!(0), "ch0={ch0}");
+    assert!(ch0["open_transaction_info"]["capacity"].is_string(), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node1"]["enabled"], serde_json::json!(false), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node1"]["outbound_liquidity"], serde_json::json!(""), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node2"]["enabled"], serde_json::json!(true), "ch0={ch0}");
+
+    sqlx::query(
+        "INSERT INTO fiber_statistics \
+            (id, total_nodes, total_channels, total_capacity, mean_value_locked, mean_fee_rate, \
+             created_at_unixtimestamp, total_liquidity, created_at, updated_at) \
+         VALUES (920001, 2, 1, 10000000000, 10000000000, 1000, 1799999999, \
+                 jsonb_build_object($1, '500.0', '', '10000000000.0'), now(), now())",
+    )
+    .bind(format!("0x{:064x}", 920001u64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/statistics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let sv = j(r).await;
+    let liq_arr = sv["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["created_at_unixtimestamp"] == "1799999999")
+        .unwrap()["total_liquidity"]
+        .as_array()
+        .unwrap();
+    let udt_liq = liq_arr
+        .iter()
+        .find(|x| x["type_hash"] == format!("0x{:064x}", 920001u64))
+        .unwrap();
+    assert_eq!(udt_liq["published"], serde_json::json!(true), "udt_liq={udt_liq}");
+
+    // 2) NEW-REGR-08: distribution_data deduplicates repeated indicator keys
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/distribution_data/nodes_distribution-nodes_distribution"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    let body_str = std::str::from_utf8(&body_bytes).unwrap();
+    assert_eq!(
+        body_str.matches("\"nodes_distribution\"").count(),
+        1,
+        "duplicate key in distribution_data body: {body_str}"
+    );
+
+    // 3) V1-STAT-P0-3: statistic_info_charts uses block_number and numeric values
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/statistic_info_charts"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cv = j(r).await;
+    if let Some(first_hr) = cv["data"]["attributes"]["hash_rate"].as_array().and_then(|a| a.first()) {
+        assert!(first_hr.get("block_number").is_some(), "first_hr={first_hr}");
+    }
+    if let Some(first_diff) = cv["data"]["attributes"]["difficulty"].as_array().and_then(|a| a.first()) {
+        assert!(first_diff.get("block_number").is_some(), "first_diff={first_diff}");
+    }
+
+    for q in [
+        "DELETE FROM fiber_statistics WHERE id = 920001",
+        "DELETE FROM fiber_graph_channels WHERE id = 920001",
+        "DELETE FROM reject_reasons WHERE id = 920001",
+        "DELETE FROM ckb_transactions WHERE id = 920001",
+        "DELETE FROM addresses WHERE id = 920001",
+        "DELETE FROM lock_scripts WHERE id = 920001",
+        "DELETE FROM token_collections WHERE id = 920001",
+        "DELETE FROM fiber_graph_nodes WHERE id = 920001",
+        "DELETE FROM udts WHERE id = 920001",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
 }

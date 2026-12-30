@@ -562,4 +562,43 @@ async fn github_issues_stateless_regressions() {
         ckb_explorer_core::db::decode_bytea_col("data", b"0xdead"),
         serde_json::json!("0x307864656164")
     );
+
+    // SYS-21: error responses do not attach public max-age Cache-Control
+    let r = app()
+        .oneshot(v1_req("GET", "/api/v1/udt_transactions/not-a-hash"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    // V2-SCR-P0-4: udt_hourly_statistics/:id rejects unknown numeric IDs with 404 + no-cache
+    let r = app()
+        .oneshot(plain("GET", "/api/v2/udt_hourly_statistics/99999999"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        r.headers()
+            .get("cache-control")
+            .and_then(|v| v.to_str().ok()),
+        Some("no-cache")
+    );
+
+    // V2-CF-P0-6: cota/transactions calls CotaAggregator#get_history_transactions and wraps {data, pagination}
+    let r = app()
+        .oneshot(plain(
+            "GET",
+            "/api/v2/nft/cota/transactions?class_id=0x1234&token_id=1&page=2",
+        ))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = body_json(r).await;
+    assert_eq!(v["pagination"]["page"], "2");
+    assert!(v.get("data").is_some());
 }

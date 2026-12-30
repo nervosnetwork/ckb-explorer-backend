@@ -157,7 +157,7 @@ sudo journalctl -u ckb-explorer-rust -f
 ### Quantum adoption
 
 Use a separate database per network. Set `CKB_NET_MODE` to `mainnet` or
-`testnet` and use the matching `DATABASE_URL` for both the API and the job.
+`testnet` and use the matching `DATABASE_URL` for both the API and the worker.
 The job reads indexed blocks, cells and chart data from the existing Explorer
 database. The indexer and the producer of `daily_statistics` must keep running.
 
@@ -170,33 +170,21 @@ to use its ID sequence. The API can serve these endpoints with read access.
 ```bash
 psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f scripts/quantum-statistics.sql
 ckb-explorer-rust quantum-backfill 90
-ckb-explorer-rust quantum-snapshot
+ckb-explorer-rust worker
 ```
 
 `quantum-backfill [days]` rebuilds the last N completed UTC+8 days (default 30).
-It skips dates without a daily circulating supply. Each upsert uses a single
+It skips dates without a daily circulating supply or a fully indexed day. Each upsert uses a single
 database transaction and the date is unique. A cell spent exactly at midnight
 counts towards the previous day. A cell created at midnight counts from the new day.
 
-Schedule `quantum-snapshot` once per database at 09:00 Asia/Shanghai, after
-the daily supply job. It refreshes yesterday, fills gaps from the earliest
-snapshot or the last 30 days, whichever covers more time, and recomputes dates
-affected by changes in supply or newer `forked_events`. It leaves the chart
-worker's event statuses alone. Missing supply for yesterday returns a nonzero
-exit code after older gaps have been repaired. Run the same command after a
-reorg to refresh immediately, or let the next scheduled run pick it up.
-
-The example units use the same installation directory and environment file as
-the API above. Configure the service account with the job permissions described
-above. The timer catches up after downtime and the service retries failures at
-ten-minute intervals up to three times within an hour.
-
-```bash
-sudo install -m 0644 scripts/ckb-quantum-snapshot.{service,timer} /etc/systemd/system/
-sudo systemctl daemon-reload
-sudo systemctl enable --now ckb-quantum-snapshot.timer
-systemctl list-timers ckb-quantum-snapshot.timer
-```
+The existing worker checks quantum history every 30 minutes in `daily_snapshots`,
+after daily supply generation and fork repair. Run one worker per network.
+No separate timer is needed. The first run fills gaps from the earliest snapshot
+or the last 30 days, whichever covers more time. Later runs also recompute dates
+affected by changes in supply or newer `forked_events`. Missing supply and days
+beyond the indexed tip are retried on the next pass. Use `quantum-backfill` to
+force a rebuild even when the source supply has not changed.
 
 Verify the three GET endpoints under `/api/v2/quantum_stats` on each network.
 

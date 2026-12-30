@@ -279,11 +279,8 @@ pub fn tx_preview_attrs(
         if let Ok(dt) = chrono::NaiveDateTime::parse_from_str(&created_raw, "%Y-%m-%d %H:%M:%S%.f")
         {
             let utc = dt.and_utc();
-            let beijing = chrono::FixedOffset::east_opt(8 * 3600).unwrap();
             (
-                utc.with_timezone(&beijing)
-                    .format("%Y-%m-%d %H:%M:%S %z")
-                    .to_string(),
+                utc.format("%Y-%m-%d %H:%M:%S UTC").to_string(),
                 utc.timestamp_millis().to_string(),
             )
         } else {
@@ -466,6 +463,7 @@ pub fn enum_name(col: &str, v: &Value) -> Option<Value> {
             _ => None,
         },
         "mint_status" => ["minting", "closed", "rebase_start"].get(n as usize),
+        "token_item_status" => ["burnt", "normal"].get(n as usize),
         "status" => ["live", "dead", "pending", "rejected"].get(n as usize),
         "tx_status" => ["pending", "proposed", "committed", "rejected"].get(n as usize),
         "reward_status" => ["pending", "issued"].get(n as usize),
@@ -605,6 +603,14 @@ mod tests {
         );
         assert_eq!(enum_name("status", &json!(0)), Some(json!("live")));
         assert_eq!(enum_name("status", &json!(1)), Some(json!("dead")));
+        assert_eq!(
+            enum_name("token_item_status", &json!(0)),
+            Some(json!("burnt"))
+        );
+        assert_eq!(
+            enum_name("token_item_status", &json!(1)),
+            Some(json!("normal"))
+        );
     }
 
     #[test]
@@ -630,6 +636,11 @@ mod tests {
                 json!(null),
             );
             assert_eq!(out["create_timestamp"], json!(expected), "failed for {iso}");
+            assert!(
+                out["created_at"].as_str().unwrap().ends_with(" UTC"),
+                "expected UTC created_at for {iso}, got {:?}",
+                out["created_at"]
+            );
         }
     }
 }

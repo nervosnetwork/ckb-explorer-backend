@@ -73,6 +73,7 @@ During shadow-traffic verification (`diff-sidecar`), these items will legitimate
   - Requires a valid, reachable `REDIS_URL` at startup (fail-fast; no silent in-process memory cache fallback and no Memcached client).
   - Runs against an isolated Redis instance (`ckb-explorer-rust-redis`) in production so API caching cannot trigger OOM on Sidekiq's Redis.
   - Does not embed per-pod `Rack::Cache`, so `/api/v1/market_data` always reflects current chain state (with `unmade_dao_interests` cached in Redis for 24h).
+  - Short-TTL Redis caching is used on expensive NervosDAO aggregate endpoints to protect RDS under production traffic: `GET /api/v1/dao_depositors` (60s), `GET /api/v1/contract_transactions/nervos_dao` (10s for unfiltered pages `<= 5` + 24h incremental anchor count; DB errors are never cached).
 
 ---
 
@@ -130,3 +131,15 @@ The following endpoints from legacy `ckb-explorer` are intentionally **not serve
 - **No implicit Rails `(.:format)` suffix stripping on integer `:id` routes** (`cell_{input,output}_{data,lock_scripts,type_scripts}/:id`):
   - **Legacy Rails**: `resources ..., only: :show` implicitly generates `/:id(.:format)`, so a non-integer decimal path such as `/api/v1/cell_output_data/132446500.5` is split into `id = "132446500"` and `format = "5"`, returning `200 OK` for id `132446500` despite the validator requiring an integer.
   - **Rust**: Parses the full `:id` path segment strictly as an integer and returns `422` (`1013` / `1015`, `"URI parameters should be a integer"`) for values like `132446500.5`.
+
+---
+
+## 10. Framework-Level & Low-Impact Audit Non-Goals (Issue #41)
+
+The following Rails/Rack framework quirks and unused edges from the full source audit (`#41`) are intentionally left as standard Axum/Rust behavior rather than emulated:
+
+- **Unsupported HTTP methods**: Axum returns standard HTTP `405 Method Not Allowed` (rather than Rails' catch-all `404 {"message":"Not Found"}`).
+- **Framework-specific headers**: Rails/Rack headers (`X-Request-Id`, `X-Runtime`, Rails 7 default HTML security headers, `Content-Transfer-Encoding: binary` on CSVs, `Last-Modified`/`If-Modified-Since` alongside weak SHA-256 `ETag`) are omitted; edge security headers and rate limiting (`Rack::Attack`) are handled at the Nginx/Ingress layer.
+- **Unused `GET /api/v1/block_statistics/:id`**: Not used by `ckb-explorer-frontend` or active API clients.
+- **Rails `NullAddress` & `AddressHashInvalidError` edge cases on non-UDT address lookups**: Unindexed/invalid addresses on general V1 address endpoints return `404` (`1010`), while `address_udt_transactions` enforces `422` (`1009`/`1025`).
+- **V1/V2 `numeric(N,0)` JSON string vs integer & repeated `foo[]=a&foo[]=b` array query params**: Multi-value list filters use comma-separated query parameters (`tags=a,b`, `notes=a,b`, `indicators=a,b`) rather than Rails `foo[]=` bracket syntax; PostgreSQL `numeric` columns (including V1 `daily_statistics/:id.knowledge_size` and V2 `numeric(N,0)` fields) are emitted as JSON strings.

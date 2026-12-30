@@ -7,7 +7,7 @@ A Rust rewrite of [ckb-explorer](https://github.com/nervosnetwork/ckb-explorer) 
 
 ```text
 Cargo.toml                     # workspace (root binary: ckb-explorer-rust)
-src/main.rs                    # CLI: api, quantum-snapshot, quantum-backfill
+src/main.rs                    # CLI: api, poolsyncer, blocksyncer, worker, quantum-backfill
 config/                        # Bundled mainnet/testnet network settings
 crates/core/                   # Config, PG row mapping, Redis/memory cache, external-service traits/clients
 crates/api/                    # Axum V1/V2 API (see docs/route-inventory.md)
@@ -28,13 +28,13 @@ DATABASE_URL='postgres://postgres@127.0.0.1:55432/ckb_explorer_test?host=/tmp' \
 # listens on $PORT (default 3000)
 ```
 
-Set `REDIS_URL` to a reachable Redis instance for the API. The snapshot commands only need PostgreSQL.
+Set `REDIS_URL` to a reachable Redis instance for the API. The quantum backfill only needs PostgreSQL.
 
 ## Quantum adoption
 
 Both networks expose current adoption at `/api/v2/quantum_stats`, daily snapshots at
 `/api/v2/quantum_stats/history` and address details at `/api/v2/quantum_stats/address/{address}`.
-See the [database setup and daily schedule](docs/deployment.md#quantum-adoption)
+See the [database setup and worker schedule](docs/deployment.md#quantum-adoption)
 before enabling historical queries. Each indexed network uses its own database.
 
 ## Test

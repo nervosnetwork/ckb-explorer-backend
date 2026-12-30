@@ -476,6 +476,14 @@ pub fn bech32_decode(addr: &str) -> Option<Vec<u8>> {
 }
 
 pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
+    bech32_encode_with_const(hrp, payload, 1)
+}
+
+pub fn bech32m_encode(hrp: &str, payload: &[u8]) -> Option<String> {
+    bech32_encode_with_const(hrp, payload, 0x2bc8_30a3)
+}
+
+fn bech32_encode_with_const(hrp: &str, payload: &[u8], spec_const: u32) -> Option<String> {
     const CHARSET: &[u8] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
     // convertbits 8 -> 5 (pad)
     let mut acc = 0u32;
@@ -511,7 +519,7 @@ pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
     values.extend(hrp.bytes().map(|b| b & 31));
     values.extend_from_slice(&data5);
     values.extend([0u8; 6]);
-    let pm = polymod(&values) ^ 1;
+    let pm = polymod(&values) ^ spec_const;
     let mut checksum = [0u8; 6];
     for (i, c) in checksum.iter_mut().enumerate() {
         *c = ((pm >> (5 * (5 - i))) & 31) as u8;
@@ -523,6 +531,17 @@ pub fn bech32_encode(hrp: &str, payload: &[u8]) -> Option<String> {
         out.push(CHARSET[*v as usize] as char);
     }
     Some(out)
+}
+
+/// Encode a CKB2021 full-format (bech32m, format byte `0x00`) address for any lock script.
+/// Matches `CkbUtils.generate_address(lock_script, CKB::Address::Version::CKB2021)`.
+pub fn ckb2021_address(code_hash: &[u8; 32], hash_type_byte: u8, args: &[u8], mainnet: bool) -> String {
+    let mut payload = Vec::with_capacity(34 + args.len());
+    payload.push(0x00);
+    payload.extend_from_slice(code_hash);
+    payload.push(hash_type_byte);
+    payload.extend_from_slice(args);
+    bech32m_encode(if mainnet { "ckb" } else { "ckt" }, &payload).unwrap_or_default()
 }
 
 /// Build a full-format CKB2021 address for the secp256k1-blake160 sighash-all lock.
