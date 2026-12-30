@@ -581,47 +581,8 @@ pub async fn apply_block(
                 )
             };
 
-            let cell_output_id: i64 = sqlx::query_scalar(
-                "INSERT INTO cell_outputs \
-                    (capacity, ckb_transaction_id, status, address_id, block_id, tx_hash, \
-                     cell_index, cell_type, block_timestamp, data_size, occupied_capacity, \
-                     dao, type_hash, udt_amount, lock_script_id, type_script_id, data_hash, \
-                     created_at, updated_at) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, NOW(), NOW()) \
-                 RETURNING id",
-            )
-            .bind(BigDecimal::from(capacity))
-            .bind(tx_id)
-            .bind(CELL_STATUS_LIVE)
-            .bind(BigDecimal::from(address_id))
-            .bind(BigDecimal::from(block_id))
-            .bind(&tx_hash_bytes)
-            .bind(cell_index as i32)
-            .bind(cell_type.as_i32())
-            .bind(BigDecimal::from(timestamp))
-            .bind(data_bytes.len() as i32)
-            .bind(BigDecimal::from(occupied_capacity))
-            .bind(&dao_hex)
-            .bind(type_hash.as_deref())
-            .bind(&udt_amount_bd)
-            .bind(lock_script_id)
-            .bind(type_script_id)
-            .bind(data_hash_hex.as_deref().map(|s| s.as_bytes()))
-            .fetch_one(&mut *db_tx)
-            .await
-            .with_context(|| format!("failed to insert cell_output {tx_hash_hex}:{cell_index}"))?;
-
-            if let Some(raw) = &stored_data {
-                sqlx::query("INSERT INTO cell_data (cell_output_id, data) VALUES ($1, $2)")
-                    .bind(cell_output_id)
-                    .bind(raw)
-                    .execute(&mut *db_tx)
-                    .await
-                    .context("failed to insert cell_data")?;
-            }
-
             created_cells.push(CreatedCellInfo {
-                id: cell_output_id,
+                id: 0, // populated immediately below by bulk INSERT RETURNING
                 ckb_transaction_id: tx_id,
                 tx_index: tx_index as i32,
                 tx_hash_bytes: tx_hash_bytes.clone(),
@@ -646,28 +607,164 @@ pub async fn apply_block(
                 dao: dao_hex.clone(),
             });
         }
+    }
 
-        for (w_idx, w) in tx.inner.witnesses.iter().enumerate() {
-            sqlx::query("INSERT INTO witnesses (ckb_transaction_id, data, index) VALUES ($1, $2, $3)")
-                .bind(tx_id)
-                .bind(w.as_bytes())
-                .bind(w_idx as i32)
-                .execute(&mut *db_tx)
-                .await
-                .context("failed to insert witness")?;
+    // 7a. Bulk-insert `cell_outputs`, `cell_data`, `witnesses`, and `header_dependencies` in
+    //     500-row UNNEST batches so large fan-out / consolidation blocks execute in milliseconds
+    //     instead of thousands of sequential DB round-trips.
+    const APPLY_BATCH_SIZE: usize = 500;
+    if !created_cells.is_empty() {
+        let mut cell_id_by_key: HashMap<(Vec<u8>, i32), i64> =
+            HashMap::with_capacity(created_cells.len());
+        for chunk in created_cells.chunks(APPLY_BATCH_SIZE) {
+            let caps: Vec<BigDecimal> = chunk.iter().map(|c| BigDecimal::from(c.capacity)).collect();
+            let c_tx_ids: Vec<i64> = chunk.iter().map(|c| c.ckb_transaction_id).collect();
+            let c_addr_ids: Vec<BigDecimal> = chunk.iter().map(|c| BigDecimal::from(c.address_id)).collect();
+            let c_tx_hashes: Vec<Vec<u8>> = chunk.iter().map(|c| c.tx_hash_bytes.clone()).collect();
+            let c_indices: Vec<i32> = chunk.iter().map(|c| c.cell_index).collect();
+            let c_types: Vec<i32> = chunk.iter().map(|c| c.cell_type.as_i32()).collect();
+            let c_data_sizes: Vec<i32> = chunk
+                .iter()
+                .map(|c| c.data_bytes.as_ref().map(|d| d.len() as i32).unwrap_or(0))
+                .collect();
+            let c_occ_caps: Vec<BigDecimal> =
+                chunk.iter().map(|c| BigDecimal::from(c.occupied_capacity)).collect();
+            let c_type_hashes: Vec<Option<String>> =
+                chunk.iter().map(|c| c.type_hash.clone()).collect();
+            let c_udt_amts: Vec<Option<BigDecimal>> =
+                chunk.iter().map(|c| c.udt_amount.clone()).collect();
+            let c_ls_ids: Vec<i64> = chunk.iter().map(|c| c.lock_script_id).collect();
+            let c_ts_ids: Vec<Option<i64>> = chunk.iter().map(|c| c.type_script_id).collect();
+            let c_data_hashes: Vec<Option<Vec<u8>>> = chunk
+                .iter()
+                .map(|c| c.data_hash_hex.as_ref().map(|s| s.as_bytes().to_vec()))
+                .collect();
+
+            let inserted_rows = sqlx::query(
+                "INSERT INTO cell_outputs \
+                    (capacity, ckb_transaction_id, status, address_id, block_id, tx_hash, \
+                     cell_index, cell_type, block_timestamp, data_size, occupied_capacity, \
+                     dao, type_hash, udt_amount, lock_script_id, type_script_id, data_hash, \
+                     created_at, updated_at) \
+                 SELECT v.cap, v.tx_id, $1, v.addr_id, $2, v.tx_hash, \
+                        v.cell_idx, v.cell_type, $3, v.data_size, v.occ_cap, \
+                        $4, v.type_hash, v.udt_amt, v.ls_id, v.ts_id, v.data_hash, \
+                        NOW(), NOW() \
+                 FROM UNNEST( \
+                     $5::numeric[], $6::bigint[], $7::numeric[], $8::bytea[], $9::integer[], \
+                     $10::integer[], $11::integer[], $12::numeric[], $13::text[], $14::numeric[], \
+                     $15::bigint[], $16::bigint[], $17::bytea[] \
+                 ) AS v(cap, tx_id, addr_id, tx_hash, cell_idx, cell_type, data_size, occ_cap, \
+                        type_hash, udt_amt, ls_id, ts_id, data_hash) \
+                 RETURNING id, tx_hash, cell_index",
+            )
+            .bind(CELL_STATUS_LIVE)
+            .bind(BigDecimal::from(block_id))
+            .bind(BigDecimal::from(timestamp))
+            .bind(&dao_hex)
+            .bind(&caps)
+            .bind(&c_tx_ids)
+            .bind(&c_addr_ids)
+            .bind(&c_tx_hashes)
+            .bind(&c_indices)
+            .bind(&c_types)
+            .bind(&c_data_sizes)
+            .bind(&c_occ_caps)
+            .bind(&c_type_hashes)
+            .bind(&c_udt_amts)
+            .bind(&c_ls_ids)
+            .bind(&c_ts_ids)
+            .bind(&c_data_hashes)
+            .fetch_all(&mut *db_tx)
+            .await
+            .context("failed to bulk insert cell_outputs")?;
+
+            for r in inserted_rows {
+                let id: i64 = r.try_get("id")?;
+                let th: Vec<u8> = r.try_get("tx_hash")?;
+                let ci: i32 = r.try_get("cell_index")?;
+                cell_id_by_key.insert((th, ci), id);
+            }
+        }
+        for c in &mut created_cells {
+            let id = cell_id_by_key
+                .get(&(c.tx_hash_bytes.clone(), c.cell_index))
+                .copied()
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing RETURNING id for cell_output {}:{}",
+                        c.tx_hash_hex,
+                        c.cell_index
+                    )
+                })?;
+            c.id = id;
         }
 
-        for (hd_idx, hd) in tx.inner.header_deps.iter().enumerate() {
+        let data_pairs: Vec<(i64, Vec<u8>)> = created_cells
+            .iter()
+            .filter_map(|c| c.data_bytes.as_ref().map(|d| (c.id, d.clone())))
+            .collect();
+        for chunk in data_pairs.chunks(APPLY_BATCH_SIZE) {
+            let ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
+            let blobs: Vec<Vec<u8>> = chunk.iter().map(|(_, d)| d.clone()).collect();
             sqlx::query(
-                "INSERT INTO header_dependencies (ckb_transaction_id, header_hash, index) VALUES ($1, $2, $3)",
+                "INSERT INTO cell_data (cell_output_id, data) \
+                 SELECT v.cid, v.data FROM UNNEST($1::bigint[], $2::bytea[]) AS v(cid, data)",
             )
-            .bind(tx_id)
-            .bind(hd.as_bytes())
-            .bind(hd_idx as i32)
+            .bind(&ids)
+            .bind(&blobs)
             .execute(&mut *db_tx)
             .await
-            .context("failed to insert header_dependency")?;
+            .context("failed to bulk insert cell_data")?;
         }
+    }
+
+    let mut wit_tx_ids: Vec<i64> = Vec::new();
+    let mut wit_blobs: Vec<Vec<u8>> = Vec::new();
+    let mut wit_indices: Vec<i32> = Vec::new();
+    let mut hd_tx_ids: Vec<i64> = Vec::new();
+    let mut hd_hashes: Vec<Vec<u8>> = Vec::new();
+    let mut hd_indices: Vec<i32> = Vec::new();
+    for (tx_index, tx) in block.transactions.iter().enumerate() {
+        let tx_id = tx_ids[tx_index];
+        for (w_idx, w) in tx.inner.witnesses.iter().enumerate() {
+            wit_tx_ids.push(tx_id);
+            wit_blobs.push(w.as_bytes().to_vec());
+            wit_indices.push(w_idx as i32);
+        }
+        for (hd_idx, hd) in tx.inner.header_deps.iter().enumerate() {
+            hd_tx_ids.push(tx_id);
+            hd_hashes.push(hd.as_bytes().to_vec());
+            hd_indices.push(hd_idx as i32);
+        }
+    }
+    for start in (0..wit_tx_ids.len()).step_by(APPLY_BATCH_SIZE) {
+        let end = (start + APPLY_BATCH_SIZE).min(wit_tx_ids.len());
+        sqlx::query(
+            "INSERT INTO witnesses (ckb_transaction_id, data, index) \
+             SELECT v.tx_id, v.data, v.idx \
+             FROM UNNEST($1::bigint[], $2::bytea[], $3::integer[]) AS v(tx_id, data, idx)",
+        )
+        .bind(&wit_tx_ids[start..end])
+        .bind(&wit_blobs[start..end])
+        .bind(&wit_indices[start..end])
+        .execute(&mut *db_tx)
+        .await
+        .context("failed to bulk insert witnesses")?;
+    }
+    for start in (0..hd_tx_ids.len()).step_by(APPLY_BATCH_SIZE) {
+        let end = (start + APPLY_BATCH_SIZE).min(hd_tx_ids.len());
+        sqlx::query(
+            "INSERT INTO header_dependencies (ckb_transaction_id, header_hash, index) \
+             SELECT v.tx_id, v.h, v.idx \
+             FROM UNNEST($1::bigint[], $2::bytea[], $3::integer[]) AS v(tx_id, h, idx)",
+        )
+        .bind(&hd_tx_ids[start..end])
+        .bind(&hd_hashes[start..end])
+        .bind(&hd_indices[start..end])
+        .execute(&mut *db_tx)
+        .await
+        .context("failed to bulk insert header_dependencies")?;
     }
 
     // 7b. If any promoted pending/rejected parent transactions had still-pending child transactions
@@ -722,7 +819,21 @@ pub async fn apply_block(
     }
 
     // 8. Process `cell_inputs` & transition consumed `cell_outputs` live -> dead (handles intra-block spends!).
-    let mut consumed_cells: Vec<ConsumedCellInfo> = Vec::new();
+    //    All of this block's `created_cells` are already in `cell_outputs_live` (Step 7a), and every
+    //    non-cellbase input `(tx_hash, cell_index)` in a valid block is unique, so we process inputs in
+    //    500-row UNNEST batches (SELECT + UPDATE live->dead + INSERT cell_inputs), turning 8,700-input
+    //    consolidation blocks from ~26,000 sequential round-trips (~4 min) into ~54 round-trips (~1s).
+    struct PendingNormalInput {
+        tx_index: usize,
+        tx_id: i64,
+        inp_idx: i32,
+        prev_tx_hash_bytes: Vec<u8>,
+        prev_tx_hash_hex: String,
+        prev_index: i32,
+        since_bd: BigDecimal,
+    }
+
+    let mut normal_inputs: Vec<PendingNormalInput> = Vec::new();
     for (tx_index, tx) in block.transactions.iter().enumerate() {
         let tx_id = tx_ids[tx_index];
         for (inp_idx, inp) in tx.inner.inputs.iter().enumerate() {
@@ -748,121 +859,218 @@ pub async fn apply_block(
                 continue;
             }
 
-            let prev_row = sqlx::query(
-                "SELECT co.id, co.block_id::bigint AS prev_block_id, co.ckb_transaction_id AS prev_tx_id, \
-                        co.cell_index, co.capacity::bigint AS capacity, \
-                        COALESCE(co.occupied_capacity, 0)::bigint AS occupied_capacity, \
-                        COALESCE(co.cell_type, 0) AS cell_type, co.address_id::bigint AS address_id, \
-                        co.lock_script_id, co.type_script_id, co.type_hash, co.data_hash, \
-                        COALESCE(co.dao, b.dao, '') AS dao, \
-                        ls.code_hash AS lock_code_hash, COALESCE(ls.hash_type, 'type') AS lock_hash_type, \
-                        ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
-                        substring(cd.data FROM 1 FOR 8) AS cell_data \
-                 FROM cell_outputs co \
-                 LEFT JOIN blocks b ON b.id = co.block_id::bigint \
-                 LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-                 LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
-                 LEFT JOIN cell_data cd ON cd.cell_output_id = co.id AND co.cell_type = 2 \
-                 WHERE co.tx_hash = $1 AND co.cell_index = $2 AND co.status = $3 \
-                 LIMIT 1",
-            )
-            .bind(&prev_tx_hash_bytes)
-            .bind(prev_index)
-            .bind(CELL_STATUS_LIVE)
-            .fetch_optional(&mut *db_tx)
-            .await?
-            .ok_or_else(|| {
-                anyhow!(
-                    "missing live previous cell_output {prev_tx_hash_hex}:{prev_index} for block {block_num} tx {tx_index}"
-                )
-            })?;
+            normal_inputs.push(PendingNormalInput {
+                tx_index,
+                tx_id,
+                inp_idx: inp_idx as i32,
+                prev_tx_hash_bytes,
+                prev_tx_hash_hex,
+                prev_index,
+                since_bd,
+            });
+        }
+    }
 
-            let prev_cell_id: i64 = prev_row.try_get("id")?;
-            let prev_block_id: i64 = prev_row.try_get("prev_block_id")?;
-            let prev_tx_id: i64 = prev_row.try_get("prev_tx_id")?;
-            let prev_cell_index: i32 = prev_row.try_get("cell_index")?;
-            let capacity: i64 = prev_row.try_get("capacity")?;
-            let occupied_capacity: i64 = prev_row.try_get("occupied_capacity")?;
-            let cell_type_i32: i32 = prev_row.try_get("cell_type")?;
-            let cell_type = CellType::from_i32(cell_type_i32);
-            let address_id: i64 = prev_row.try_get("address_id")?;
-            let lock_script_id: i64 = prev_row.try_get::<Option<i64>, _>("lock_script_id")?.unwrap_or(0);
-            let type_script_id: Option<i64> = prev_row.try_get("type_script_id")?;
-            let type_hash: Option<String> = prev_row.try_get("type_hash")?;
+    struct ResolvedPrevCell {
+        prev_cell_id: i64,
+        prev_block_id: i64,
+        prev_tx_id: i64,
+        prev_cell_index: i32,
+        capacity: i64,
+        occupied_capacity: i64,
+        cell_type_i32: i32,
+        address_id: i64,
+        lock_script_id: i64,
+        type_script_id: Option<i64>,
+        type_hash: Option<String>,
+        data_hash_hex: Option<String>,
+        prev_dao: String,
+        lock_code_hash_hex: String,
+        lock_hash_type: String,
+        type_code_hash_hex: Option<String>,
+        type_hash_type: Option<String>,
+        type_args_hex: Option<String>,
+        data_bytes: Option<Vec<u8>>,
+    }
+
+    let mut consumed_cells: Vec<ConsumedCellInfo> = Vec::with_capacity(normal_inputs.len());
+    let timestamp_bd = BigDecimal::from(timestamp);
+
+    for chunk in normal_inputs.chunks(APPLY_BATCH_SIZE) {
+        let req_hashes: Vec<Vec<u8>> = chunk
+            .iter()
+            .map(|i| i.prev_tx_hash_bytes.clone())
+            .collect();
+        let req_indices: Vec<i32> = chunk.iter().map(|i| i.prev_index).collect();
+
+        let prev_rows = sqlx::query(
+            "SELECT co.tx_hash, co.cell_index, \
+                    co.id, co.block_id::bigint AS prev_block_id, co.ckb_transaction_id AS prev_tx_id, \
+                    co.capacity::bigint AS capacity, \
+                    COALESCE(co.occupied_capacity, 0)::bigint AS occupied_capacity, \
+                    COALESCE(co.cell_type, 0) AS cell_type, co.address_id::bigint AS address_id, \
+                    co.lock_script_id, co.type_script_id, co.type_hash, co.data_hash, \
+                    COALESCE(co.dao, b.dao, '') AS dao, \
+                    ls.code_hash AS lock_code_hash, COALESCE(ls.hash_type, 'type') AS lock_hash_type, \
+                    ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
+                    substring(cd.data FROM 1 FOR 8) AS cell_data \
+             FROM UNNEST($1::bytea[], $2::integer[]) AS req(tx_hash, cell_index) \
+             JOIN cell_outputs co \
+               ON co.tx_hash = req.tx_hash AND co.cell_index = req.cell_index AND co.status = $3 \
+             LEFT JOIN blocks b ON b.id = co.block_id::bigint \
+             LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+             LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
+             LEFT JOIN cell_data cd ON cd.cell_output_id = co.id AND co.cell_type = 2",
+        )
+        .bind(&req_hashes)
+        .bind(&req_indices)
+        .bind(CELL_STATUS_LIVE)
+        .fetch_all(&mut *db_tx)
+        .await
+        .context("failed to bulk load consumed cell_outputs")?;
+
+        let mut resolved_map: HashMap<(Vec<u8>, i32), ResolvedPrevCell> =
+            HashMap::with_capacity(prev_rows.len());
+        for prev_row in prev_rows {
+            let key_hash: Vec<u8> = prev_row.try_get("tx_hash")?;
+            let key_idx: i32 = prev_row.try_get("cell_index")?;
             let data_hash_hex = prev_row
                 .try_get::<Option<Vec<u8>>, _>("data_hash")?
                 .map(|b| decode_hex_bytea(&b));
-            let prev_dao: String = prev_row.try_get("dao")?;
             let lock_code_hash_hex = prev_row
                 .try_get::<Option<Vec<u8>>, _>("lock_code_hash")?
                 .map(|b| format!("0x{}", hex::encode(&b)))
                 .unwrap_or_default();
-            let lock_hash_type: String = prev_row.try_get("lock_hash_type")?;
             let type_code_hash_hex = prev_row
                 .try_get::<Option<Vec<u8>>, _>("type_code_hash")?
                 .map(|b| format!("0x{}", hex::encode(&b)));
-            let type_hash_type: Option<String> = prev_row.try_get("type_hash_type")?;
-            let type_args_hex: Option<String> = prev_row.try_get("type_args")?;
-            let data_bytes: Option<Vec<u8>> = prev_row.try_get("cell_data")?;
+            resolved_map.insert(
+                (key_hash, key_idx),
+                ResolvedPrevCell {
+                    prev_cell_id: prev_row.try_get("id")?,
+                    prev_block_id: prev_row.try_get("prev_block_id")?,
+                    prev_tx_id: prev_row.try_get("prev_tx_id")?,
+                    prev_cell_index: key_idx,
+                    capacity: prev_row.try_get("capacity")?,
+                    occupied_capacity: prev_row.try_get("occupied_capacity")?,
+                    cell_type_i32: prev_row.try_get("cell_type")?,
+                    address_id: prev_row.try_get("address_id")?,
+                    lock_script_id: prev_row
+                        .try_get::<Option<i64>, _>("lock_script_id")?
+                        .unwrap_or(0),
+                    type_script_id: prev_row.try_get("type_script_id")?,
+                    type_hash: prev_row.try_get("type_hash")?,
+                    data_hash_hex,
+                    prev_dao: prev_row.try_get("dao")?,
+                    lock_code_hash_hex,
+                    lock_hash_type: prev_row.try_get("lock_hash_type")?,
+                    type_code_hash_hex,
+                    type_hash_type: prev_row.try_get("type_hash_type")?,
+                    type_args_hex: prev_row.try_get("type_args")?,
+                    data_bytes: prev_row.try_get("cell_data")?,
+                },
+            );
+        }
 
-            // Transition live -> dead (PG routes across partitions automatically).
-            sqlx::query(
-                "UPDATE cell_outputs \
-                 SET status = $1, consumed_by_id = $2, consumed_block_timestamp = $3, updated_at = NOW() \
-                 WHERE id = $4 AND status = $5",
-            )
-            .bind(CELL_STATUS_DEAD)
-            .bind(BigDecimal::from(tx_id))
-            .bind(BigDecimal::from(timestamp))
-            .bind(prev_cell_id)
-            .bind(CELL_STATUS_LIVE)
-            .execute(&mut *db_tx)
-            .await
-            .context("failed to mark cell_output dead")?;
+        let mut upd_pairs: Vec<(i64, BigDecimal)> = Vec::with_capacity(chunk.len());
+        let mut ins_tx_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut ins_prev_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+        let mut ins_prev_hashes: Vec<Vec<u8>> = Vec::with_capacity(chunk.len());
+        let mut ins_prev_indices: Vec<i32> = Vec::with_capacity(chunk.len());
+        let mut ins_sinces: Vec<BigDecimal> = Vec::with_capacity(chunk.len());
+        let mut ins_indices: Vec<i32> = Vec::with_capacity(chunk.len());
+        let mut ins_cell_types: Vec<i32> = Vec::with_capacity(chunk.len());
 
-            sqlx::query(
-                "INSERT INTO cell_inputs \
-                    (ckb_transaction_id, block_id, previous_cell_output_id, from_cell_base, \
-                     previous_tx_hash, previous_index, since, index, cell_type, created_at, updated_at) \
-                 VALUES ($1, $2, $3, false, $4, $5, $6, $7, $8, NOW(), NOW())",
-            )
-            .bind(tx_id)
-            .bind(block_id)
-            .bind(prev_cell_id)
-            .bind(prev_tx_hash_hex.as_bytes())
-            .bind(prev_index)
-            .bind(&since_bd)
-            .bind(inp_idx as i32)
-            .bind(cell_type_i32)
-            .execute(&mut *db_tx)
-            .await
-            .context("failed to insert cell_input")?;
+        for inp in chunk {
+            let prev = resolved_map
+                .remove(&(inp.prev_tx_hash_bytes.clone(), inp.prev_index))
+                .ok_or_else(|| {
+                    anyhow!(
+                        "missing live previous cell_output {}:{} for block {block_num} tx {}",
+                        inp.prev_tx_hash_hex,
+                        inp.prev_index,
+                        inp.tx_index
+                    )
+                })?;
+
+            upd_pairs.push((prev.prev_cell_id, BigDecimal::from(inp.tx_id)));
+            ins_tx_ids.push(inp.tx_id);
+            ins_prev_ids.push(prev.prev_cell_id);
+            ins_prev_hashes.push(inp.prev_tx_hash_hex.as_bytes().to_vec());
+            ins_prev_indices.push(inp.prev_index);
+            ins_sinces.push(inp.since_bd.clone());
+            ins_indices.push(inp.inp_idx);
+            ins_cell_types.push(prev.cell_type_i32);
 
             consumed_cells.push(ConsumedCellInfo {
-                prev_cell_id,
-                prev_block_id,
-                prev_tx_id,
-                prev_cell_index,
-                spending_tx_id: tx_id,
-                spending_tx_index: tx_index as i32,
-                input_index: inp_idx as i32,
-                capacity,
-                occupied_capacity,
-                cell_type,
-                address_id,
-                lock_script_id,
-                lock_code_hash_hex,
-                lock_hash_type,
-                type_script_id,
-                type_hash,
-                type_code_hash_hex,
-                type_hash_type,
-                type_args_hex,
-                data_hash_hex,
-                dao: prev_dao,
-                data_bytes,
+                prev_cell_id: prev.prev_cell_id,
+                prev_block_id: prev.prev_block_id,
+                prev_tx_id: prev.prev_tx_id,
+                prev_cell_index: prev.prev_cell_index,
+                spending_tx_id: inp.tx_id,
+                spending_tx_index: inp.tx_index as i32,
+                input_index: inp.inp_idx,
+                capacity: prev.capacity,
+                occupied_capacity: prev.occupied_capacity,
+                cell_type: CellType::from_i32(prev.cell_type_i32),
+                address_id: prev.address_id,
+                lock_script_id: prev.lock_script_id,
+                lock_code_hash_hex: prev.lock_code_hash_hex,
+                lock_hash_type: prev.lock_hash_type,
+                type_script_id: prev.type_script_id,
+                type_hash: prev.type_hash,
+                type_code_hash_hex: prev.type_code_hash_hex,
+                type_hash_type: prev.type_hash_type,
+                type_args_hex: prev.type_args_hex,
+                data_hash_hex: prev.data_hash_hex,
+                dao: prev.prev_dao,
+                data_bytes: prev.data_bytes,
             });
         }
+
+        // Transition live -> dead in ascending `id` order (PG routes across partitions automatically).
+        upd_pairs.sort_unstable_by_key(|(id, _)| *id);
+        let upd_ids: Vec<i64> = upd_pairs.iter().map(|(id, _)| *id).collect();
+        let upd_consumed_by: Vec<BigDecimal> = upd_pairs.into_iter().map(|(_, cb)| cb).collect();
+
+        sqlx::query(
+            "UPDATE cell_outputs co \
+             SET status = $1, consumed_by_id = v.consumed_by_id, \
+                 consumed_block_timestamp = $2, updated_at = NOW() \
+             FROM UNNEST($3::bigint[], $4::numeric[]) AS v(id, consumed_by_id) \
+             WHERE co.id = v.id AND co.status = $5",
+        )
+        .bind(CELL_STATUS_DEAD)
+        .bind(&timestamp_bd)
+        .bind(&upd_ids)
+        .bind(&upd_consumed_by)
+        .bind(CELL_STATUS_LIVE)
+        .execute(&mut *db_tx)
+        .await
+        .context("failed to bulk mark cell_outputs dead")?;
+
+        sqlx::query(
+            "INSERT INTO cell_inputs \
+                (ckb_transaction_id, block_id, previous_cell_output_id, from_cell_base, \
+                 previous_tx_hash, previous_index, since, index, cell_type, created_at, updated_at) \
+             SELECT v.tx_id, $1, v.prev_id, false, v.prev_hash, v.prev_idx, \
+                    v.since, v.idx, v.cell_type, NOW(), NOW() \
+             FROM UNNEST( \
+                 $2::bigint[], $3::bigint[], $4::bytea[], $5::integer[], \
+                 $6::numeric[], $7::integer[], $8::integer[] \
+             ) AS v(tx_id, prev_id, prev_hash, prev_idx, since, idx, cell_type)",
+        )
+        .bind(block_id)
+        .bind(&ins_tx_ids)
+        .bind(&ins_prev_ids)
+        .bind(&ins_prev_hashes)
+        .bind(&ins_prev_indices)
+        .bind(&ins_sinces)
+        .bind(&ins_indices)
+        .bind(&ins_cell_types)
+        .execute(&mut *db_tx)
+        .await
+        .context("failed to bulk insert cell_inputs")?;
     }
 
     // 9. Resolve and insert `cell_dependencies` (with per-block memoization).
@@ -1047,24 +1255,29 @@ pub async fn apply_block(
         .await
         .context("failed to update ckb_transaction fee/tags")?;
 
-        // Insert `account_books` and increment `addresses.ckb_transactions_count`.
+        // Bulk-insert `account_books` in 500-row batches and increment `addresses.ckb_transactions_count`.
         let mut sorted_addrs: Vec<(i64, i128)> = addr_income.into_iter().collect();
         sorted_addrs.sort_unstable_by_key(|(aid, _)| *aid);
-        for (aid, income) in sorted_addrs {
+        for chunk in sorted_addrs.chunks(APPLY_BATCH_SIZE) {
+            let ab_aids: Vec<i64> = chunk.iter().map(|(aid, _)| *aid).collect();
+            let ab_incomes: Vec<BigDecimal> =
+                chunk.iter().map(|(_, inc)| BigDecimal::from(*inc)).collect();
             sqlx::query(
                 "INSERT INTO account_books (address_id, ckb_transaction_id, income, block_number, tx_index) \
-                 VALUES ($1, $2, $3, $4, $5) \
+                 SELECT v.aid, $1, v.inc, $2, $3 \
+                 FROM UNNEST($4::bigint[], $5::numeric[]) AS v(aid, inc) \
                  ON CONFLICT (address_id, ckb_transaction_id) DO UPDATE SET income = EXCLUDED.income",
             )
-            .bind(aid)
             .bind(tx_id)
-            .bind(BigDecimal::from(income))
             .bind(block_num)
             .bind(tx_index as i32)
+            .bind(&ab_aids)
+            .bind(&ab_incomes)
             .execute(&mut *db_tx)
             .await
-            .context("failed to insert account_book")?;
-
+            .context("failed to bulk insert account_books")?;
+        }
+        for (aid, _) in sorted_addrs {
             address_deltas.entry(aid).or_default().ckb_transactions_count += 1;
         }
 

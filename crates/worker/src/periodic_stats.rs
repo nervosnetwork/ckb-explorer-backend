@@ -399,7 +399,9 @@ pub async fn refresh_statistic_info_4h(pool: &PgPool) -> Result<()> {
 
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 20 * 86_400 * 1000;
     let boundary_num: Option<i64> = sqlx::query_scalar(
-        "SELECT number FROM blocks WHERE timestamp <= $1 ORDER BY timestamp DESC LIMIT 1",
+        "SELECT number FROM blocks \
+         WHERE timestamp <= $1 AND timestamp IS NOT NULL \
+         ORDER BY timestamp DESC NULLS LAST LIMIT 1",
     )
     .bind(cutoff_ms)
     .fetch_optional(pool)

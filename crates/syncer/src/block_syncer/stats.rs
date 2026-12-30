@@ -193,11 +193,13 @@ pub async fn refresh_light_statistic_infos(conn: &mut PgConnection, cfg: &Config
         return Ok(());
     };
 
-    // 1. transactions_last_24hrs: anchor by `index_blocks_on_timestamp` DESC (1 lookup) then scan
-    //    the hot sequential tail on `index_blocks_on_number` (with 100-block jitter margin).
+    // 1. transactions_last_24hrs: anchor by `index_blocks_on_timestamp` (DESC NULLS LAST, 1 lookup)
+    //    then scan the hot sequential tail on `index_blocks_on_number` (with 100-block jitter margin).
     let cutoff_ms = chrono::Utc::now().timestamp_millis() - 24 * 3600 * 1000;
     let boundary_num: Option<i64> = sqlx::query_scalar(
-        "SELECT number FROM blocks WHERE timestamp <= $1 ORDER BY timestamp DESC LIMIT 1",
+        "SELECT number FROM blocks \
+         WHERE timestamp <= $1 AND timestamp IS NOT NULL \
+         ORDER BY timestamp DESC NULLS LAST LIMIT 1",
     )
     .bind(cutoff_ms)
     .fetch_optional(&mut *conn)
