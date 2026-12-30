@@ -447,41 +447,78 @@ pub async fn reconcile_reverted_preexisting_contracts(
     ids.sort_unstable();
     ids.dedup();
 
+    let contract_rows = sqlx::query(
+        "SELECT id, deployed_cell_output_id, type_hash, data_hash, \
+                COALESCE(is_lock_script, false) AS is_lock, \
+                COALESCE(is_type_script, false) AS is_type, \
+                COALESCE(verified, false) AS verified \
+         FROM contracts WHERE id = ANY($1) ORDER BY id",
+    )
+    .bind(&ids)
+    .fetch_all(&mut **db_tx)
+    .await?;
+
+    let mut deployed_ids: Vec<i64> = contract_rows
+        .iter()
+        .filter_map(|r| r.try_get::<Option<i64>, _>("deployed_cell_output_id").ok().flatten())
+        .collect();
+    deployed_ids.sort_unstable();
+    deployed_ids.dedup();
+
+    // Materialize `deployed_cell_output_id -> contract_cell_id[]` once up front so the EXISTS
+    // checks below filter `cell_dependencies.contract_cell_id = ANY($1)` directly via
+    // `index_on_cell_dependencies_contract_cell_block_tx` / `index_cell_dependencies_on_tx_id_and_cell_id_and_dep_type`,
+    // avoiding PostgreSQL's EXISTS + Hash Join Seq Scan trap on `cell_dependencies` during reorgs.
+    let mut dep_cells_by_deployed: HashMap<i64, Vec<i64>> = HashMap::new();
+    if !deployed_ids.is_empty() {
+        let cdop_rows = sqlx::query(
+            "SELECT deployed_cell_output_id, contract_cell_id \
+             FROM cell_deps_out_points \
+             WHERE deployed_cell_output_id = ANY($1) AND contract_cell_id IS NOT NULL",
+        )
+        .bind(&deployed_ids)
+        .fetch_all(&mut **db_tx)
+        .await?;
+        for r in cdop_rows {
+            let did: i64 = r.try_get("deployed_cell_output_id")?;
+            let ccid: i64 = r.try_get("contract_cell_id")?;
+            dep_cells_by_deployed.entry(did).or_default().push(ccid);
+        }
+        for v in dep_cells_by_deployed.values_mut() {
+            v.sort_unstable();
+            v.dedup();
+        }
+    }
+
     let mut flipped_ids: HashSet<i64> = HashSet::new();
 
-    for cid in ids {
-        let Some(row) = sqlx::query(
-            "SELECT deployed_cell_output_id, type_hash, data_hash, \
-                    COALESCE(is_lock_script, false) AS is_lock, \
-                    COALESCE(is_type_script, false) AS is_type, \
-                    COALESCE(verified, false) AS verified \
-             FROM contracts WHERE id = $1 LIMIT 1",
-        )
-        .bind(cid)
-        .fetch_optional(&mut **db_tx)
-        .await?
-        else {
-            continue;
-        };
-
+    for row in contract_rows {
+        let cid: i64 = row.try_get("id")?;
         let deployed_id: Option<i64> = row.try_get("deployed_cell_output_id")?;
         let Some(did) = deployed_id else {
             continue;
         };
         let verified: bool = row.try_get("verified")?;
+        let dep_cell_ids: &[i64] = dep_cells_by_deployed
+            .get(&did)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
 
         // Check only committed dependencies (`cd.block_number IS NOT NULL`) so pending/rejected
         // mempool rows (including reverted txs re-entering the mempool) never block cleanup.
-        let still_referenced: bool = sqlx::query_scalar(
-            "SELECT EXISTS( \
-                SELECT 1 FROM cell_dependencies cd \
-                JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
-                WHERE cdop.deployed_cell_output_id = $1 AND cd.block_number IS NOT NULL \
-             )",
-        )
-        .bind(did)
-        .fetch_one(&mut **db_tx)
-        .await?;
+        let still_referenced: bool = if dep_cell_ids.is_empty() {
+            false
+        } else {
+            sqlx::query_scalar(
+                "SELECT EXISTS( \
+                    SELECT 1 FROM cell_dependencies cd \
+                    WHERE cd.contract_cell_id = ANY($1) AND cd.block_number IS NOT NULL \
+                 )",
+            )
+            .bind(dep_cell_ids)
+            .fetch_one(&mut **db_tx)
+            .await?
+        };
 
         if !still_referenced {
             if !verified {
@@ -494,18 +531,22 @@ pub async fn reconcile_reverted_preexisting_contracts(
                     .execute(&mut **db_tx)
                     .await?;
             }
-            sqlx::query(
-                "DELETE FROM cell_deps_out_points cdop \
-                 WHERE cdop.deployed_cell_output_id = $1 \
-                   AND NOT EXISTS ( \
-                       SELECT 1 FROM cell_dependencies cd \
-                       WHERE cd.contract_cell_id = cdop.contract_cell_id \
-                         AND cd.block_number IS NOT NULL \
-                   )",
-            )
-            .bind(did)
-            .execute(&mut **db_tx)
-            .await?;
+            if !dep_cell_ids.is_empty() {
+                sqlx::query(
+                    "DELETE FROM cell_deps_out_points cdop \
+                     WHERE cdop.contract_cell_id = ANY($1) \
+                       AND cdop.deployed_cell_output_id = $2 \
+                       AND NOT EXISTS ( \
+                           SELECT 1 FROM cell_dependencies cd \
+                           WHERE cd.contract_cell_id = cdop.contract_cell_id \
+                             AND cd.block_number IS NOT NULL \
+                       )",
+                )
+                .bind(dep_cell_ids)
+                .bind(did)
+                .execute(&mut **db_tx)
+                .await?;
+            }
             continue;
         }
 
@@ -541,16 +582,15 @@ pub async fn reconcile_reverted_preexisting_contracts(
             sqlx::query_scalar(
                 "SELECT EXISTS( \
                     SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
                     JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
                     JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
                     JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-                    WHERE cdop.deployed_cell_output_id = $1 \
+                    WHERE cd.contract_cell_id = ANY($1) \
                       AND cd.block_number IS NOT NULL \
                       AND ls.code_hash = ANY($2) \
                  )",
             )
-            .bind(did)
+            .bind(dep_cell_ids)
             .bind(&raw_hashes)
             .fetch_one(&mut **db_tx)
             .await?
@@ -561,25 +601,23 @@ pub async fn reconcile_reverted_preexisting_contracts(
             sqlx::query_scalar(
                 "SELECT EXISTS( \
                     SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
                     JOIN cell_outputs co ON co.ckb_transaction_id = cd.ckb_transaction_id \
                          AND co.status IN (0, 1) \
                     JOIN type_scripts ts ON ts.id = co.type_script_id \
-                    WHERE cdop.deployed_cell_output_id = $1 \
+                    WHERE cd.contract_cell_id = ANY($1) \
                       AND cd.block_number IS NOT NULL \
                       AND ts.code_hash = ANY($2) \
                  ) OR EXISTS( \
                     SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
                     JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
                     JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
                     JOIN type_scripts ts ON ts.id = co.type_script_id \
-                    WHERE cdop.deployed_cell_output_id = $1 \
+                    WHERE cd.contract_cell_id = ANY($1) \
                       AND cd.block_number IS NOT NULL \
                       AND ts.code_hash = ANY($2) \
                  )",
             )
-            .bind(did)
+            .bind(dep_cell_ids)
             .bind(&raw_hashes)
             .fetch_one(&mut **db_tx)
             .await?
