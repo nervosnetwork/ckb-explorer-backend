@@ -806,6 +806,21 @@ async fn worker_all_8_groups_end_to_end_pg() {
     assert_eq!(reclass_ct, 20, "live cell must be retroactively reclassified to ssri (20)");
 
     // === 5. Group B-5: 24h sliding windows + Contract stats ===
+    // Also seed a verified lock contract (matching `normal_ls_id` code_hash `[0x9bu8; 32]`) to verify
+    // single-pass `live_ls` batch `addresses_count` computation alongside `is_type` contracts.
+    let lock_code_hex = format!("0x{}", hex::encode([0x9bu8; 32]));
+    let lock_contract_id: i64 = sqlx::query_scalar(
+        "INSERT INTO contracts \
+            (deployed_cell_output_id, type_hash, is_lock_script, is_type_script, verified, name, \
+             created_at, updated_at) \
+         VALUES ($1, $2, true, false, true, 'MockSecpLock', NOW(), NOW()) RETURNING id",
+    )
+    .bind(dao_dep_cell_id)
+    .bind(lock_code_hex.as_bytes())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     let _ = refresh_udts_h24(&pool).await.expect("refresh_udts_h24");
     let _ = refresh_token_collections_h24(&pool)
         .await
@@ -813,13 +828,22 @@ async fn worker_all_8_groups_end_to_end_pg() {
     let c_upd = refresh_contracts_stats(&pool)
         .await
         .expect("refresh_contracts_stats");
-    assert_eq!(c_upd, 1);
+    assert_eq!(c_upd, 2);
     let c_h24: i32 = sqlx::query_scalar("SELECT h24_ckb_transactions_count FROM contracts WHERE id = $1")
         .bind(contract_id)
         .fetch_one(&pool)
         .await
         .unwrap();
     assert_eq!(c_h24, 1);
+    let lock_addr_cnt: i32 = sqlx::query_scalar("SELECT addresses_count FROM contracts WHERE id = $1")
+        .bind(lock_contract_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        lock_addr_cnt, 1,
+        "single-pass lock contract addresses_count must count distinct live lock_script_ids"
+    );
 
     // === 6. Group B-6: DAO Unclaimed Compensation + Average Deposit Time ===
     // Regression check (P0 #14 + Pass-5 P1 #12): seed a former depositor address with recent Phase-2
