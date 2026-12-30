@@ -111,11 +111,19 @@ async fn btc_query(State(s): State<AppState>, body_bytes: axum::body::Bytes) -> 
     }
     let mut out = Map::new();
     let mut rpc_seq: i64 = 0;
+    let mut any_cache_or_rpc_reachable = false;
     let try_signet = s.cfg.net_mode != "mainnet" && s.btc_signet.is_some();
+    let is_json_rpc_error = |err_s: &str| -> bool {
+        serde_json::from_str::<Value>(err_s)
+            .ok()
+            .and_then(|v| v.get("code")?.as_i64())
+            .is_some()
+    };
     for t in &txids {
         let ckey = format!("btc_raw_tx_rpc:{t}");
         if let Some(v) = s.cache.get(&ckey).await {
             if let Ok(parsed) = serde_json::from_str::<Value>(&v) {
+                any_cache_or_rpc_reachable = true;
                 let key = parsed
                     .pointer("/result/txid")
                     .and_then(|x| x.as_str())
@@ -130,15 +138,34 @@ async fn btc_query(State(s): State<AppState>, body_bytes: axum::body::Bytes) -> 
         let mut res = Err(String::new());
         if try_signet {
             if let Some(signet) = &s.btc_signet {
-                if let Ok(v) = signet.call("getrawtransaction", params.clone()).await {
-                    if !v.is_null() {
+                match signet.call("getrawtransaction", params.clone()).await {
+                    Ok(v) if !v.is_null() => {
+                        any_cache_or_rpc_reachable = true;
                         res = Ok(v);
                     }
+                    Ok(_) => {
+                        any_cache_or_rpc_reachable = true;
+                    }
+                    Err(ref e) if is_json_rpc_error(e) => {
+                        any_cache_or_rpc_reachable = true;
+                    }
+                    Err(_) => {}
                 }
             }
         }
         if res.is_err() {
-            res = s.btc.call("getrawtransaction", params).await;
+            match s.btc.call("getrawtransaction", params).await {
+                Ok(v) => {
+                    any_cache_or_rpc_reachable = true;
+                    res = Ok(v);
+                }
+                Err(e) => {
+                    if is_json_rpc_error(&e) {
+                        any_cache_or_rpc_reachable = true;
+                    }
+                    res = Err(e);
+                }
+            }
         }
         if let Ok(v) = res {
             if !v.is_null() {
@@ -156,6 +183,12 @@ async fn btc_query(State(s): State<AppState>, body_bytes: axum::body::Bytes) -> 
                 out.insert(key, envelope);
             }
         }
+    }
+    if !txids.is_empty() && out.is_empty() && !any_cache_or_rpc_reachable {
+        return axum::response::IntoResponse::into_response((
+            axum::http::StatusCode::NOT_FOUND,
+            json(serde_json::json!({})),
+        ));
     }
     json(Value::Object(out))
 }
@@ -1612,14 +1645,29 @@ async fn tx_rgb_digest(State(s): State<AppState>, Path(id): Path<String>) -> Res
             let conf_i64: i64 = if let Some(cached) = s.cache.get(&ckey).await {
                 cached.parse().unwrap_or(0)
             } else {
-                let c = match s
-                    .btc
-                    .call("getrawtransaction", serde_json::json!([&btc_txid, 2]))
-                    .await
-                {
-                    Ok(v) => v.get("confirmations").and_then(|x| x.as_i64()).unwrap_or(0),
-                    Err(_) => 0,
-                };
+                let params = serde_json::json!([&btc_txid, 2]);
+                let mut rpc_val: Option<Value> = None;
+                if s.cfg.net_mode != "mainnet" {
+                    if let Some(signet) = &s.btc_signet {
+                        if let Ok(v) = signet.call("getrawtransaction", params.clone()).await {
+                            if !v.is_null() {
+                                rpc_val = Some(v);
+                            }
+                        }
+                    }
+                }
+                if rpc_val.is_none() {
+                    if let Ok(v) = s.btc.call("getrawtransaction", params).await {
+                        if !v.is_null() {
+                            rpc_val = Some(v);
+                        }
+                    }
+                }
+                let c = rpc_val
+                    .as_ref()
+                    .and_then(|v| v.get("confirmations"))
+                    .and_then(|x| x.as_i64())
+                    .unwrap_or(0);
                 s.cache.set(&ckey, &c.to_string(), 30).await;
                 c
             };
@@ -3482,6 +3530,9 @@ async fn btc_addr_rgb_cells(
                 &p_cnt,
             ),
         );
+        let mut group_cells: Vec<(String, Vec<Map<String, Value>>)> =
+            Vec::with_capacity(groups.len());
+        let mut flat_cells: Vec<Map<String, Value>> = Vec::new();
         for g in &groups {
             let btx_id: i64 = get_str(g, "bitcoin_transaction_id").parse().unwrap_or(-1);
             let vout_idx: i64 = get_i64(g, "index");
@@ -3493,14 +3544,21 @@ async fn btc_addr_rgb_cells(
                 &[int(btx_id), int(vout_idx)],
             )
             .await;
+            flat_cells.extend(cells.iter().cloned());
+            group_cells.push((key, cells));
+        }
+        let enriched_items = crate::v1::serialize_cell_outputs_v1_items(&s, &flat_cells).await;
+        let mut enriched_iter = enriched_items.into_iter();
+        for (key, cells) in group_cells {
             let serialized: Vec<Value> = cells
                 .iter()
-                .map(|c| {
+                .filter_map(|_| enriched_iter.next())
+                .map(|(cid, attrs)| {
                     serde_json::json!({
                         "data": {
-                            "id": get_str(c, "id"),
+                            "id": cid,
                             "type": "cell_output",
-                            "attributes": cell_pick(c),
+                            "attributes": attrs,
                         }
                     })
                 })
@@ -4518,24 +4576,8 @@ async fn fiber_graph_node_show(State(s): State<AppState>, Path(id): Path<String>
         ),
     }
 }
-fn stringify_json_obj_values(v: &Value) -> Value {
-    match v {
-        Value::Object(m) => {
-            let mut out = Map::new();
-            for (k, val) in m {
-                let s = match val {
-                    Value::String(st) => Value::String(st.clone()),
-                    Value::Null => Value::Null,
-                    Value::Number(n) => Value::String(n.to_string()),
-                    Value::Bool(b) => Value::String(b.to_string()),
-                    other => other.clone(),
-                };
-                out.insert(k.clone(), s);
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
+fn format_fiber_update_info(v: Option<&Value>) -> Value {
+    crate::shaping::hash_value_to_s(v.cloned().unwrap_or(Value::Null))
 }
 
 async fn build_fiber_channel_tx_infos(
@@ -4637,7 +4679,7 @@ async fn build_fiber_channel_tx_infos(
         } else {
             all_bound(
                 s,
-                "SELECT type_hash, symbol, decimal, icon_file, published FROM udts WHERE type_hash = ANY($1)",
+                "SELECT type_hash, symbol, decimal, published FROM udts WHERE published = true AND type_hash = ANY($1)",
                 &[text_list(&udt_type_hashes)],
             )
             .await
@@ -4647,25 +4689,25 @@ async fn build_fiber_channel_tx_infos(
         };
     let cell_udt_info = |c: &Map<String, Value>| -> Value {
         let ct = get_i64(c, "cell_type");
-        if !matches!(ct, 3 | 15 | 17) {
+        if !matches!(ct, 3 | 15 | 17 | 20) {
             return Value::Null;
         }
         let th = get_str(c, "type_hash");
         let u = udt_by_hash.get(&th);
-        serde_json::json!({
+        crate::shaping::hash_value_to_s(serde_json::json!({
             "symbol": u.and_then(|x| x.get("symbol").cloned()).unwrap_or(Value::Null),
             "amount": trim_decimal_str(&get_str(c, "udt_amount")),
             "decimal": u.and_then(|x| x.get("decimal").cloned()).unwrap_or(Value::Null),
             "type_hash": if th.is_empty() { Value::Null } else { Value::String(th) },
-            "published": u.and_then(|x| x.get("published").cloned()).unwrap_or(Value::Bool(false)),
-            "icon_file": u.map(|x| rewrite_udt_icon_file(x.get("icon_file"))).unwrap_or(Value::Null),
-        })
+            "published": u.and_then(|x| x.get("published").cloned()) == Some(Value::Bool(true)),
+        }))
     };
     let mut closed_out_map: std::collections::HashMap<i64, Vec<Value>> = Default::default();
     for co in &closed_outputs {
         let ctid = get_i64(co, "ckb_transaction_id");
+        let cap_s = trim_decimal_str(&get_str(co, "capacity"));
         closed_out_map.entry(ctid).or_default().push(serde_json::json!({
-            "capacity": get_i64(co, "capacity"),
+            "capacity": if cap_s.is_empty() { "0".to_string() } else { cap_s },
             "udt_info": cell_udt_info(co),
             "address": co.get("addr").cloned().unwrap_or(Value::Null),
         }));
@@ -4681,11 +4723,15 @@ async fn build_fiber_channel_tx_infos(
         let open_tx = tx_map.get(&oid);
         let fcell = funding_map.get(&coid);
         let open_info = if let Some(tx) = open_tx {
+            let cap_s = fcell
+                .map(|c| trim_decimal_str(&get_str(c, "capacity")))
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "0".to_string());
             serde_json::json!({
                 "tx_hash": tx.get("tx_hash").cloned().unwrap_or(Value::Null),
                 "block_number": get_i64(tx, "block_number"),
                 "block_timestamp": get_i64(tx, "block_timestamp"),
-                "capacity": fcell.map(|c| get_i64(c, "capacity")).unwrap_or(0),
+                "capacity": cap_s,
                 "udt_info": fcell.map(cell_udt_info).unwrap_or(Value::Null),
                 "address": fcell.and_then(|c| c.get("addr").cloned()).unwrap_or(Value::Null),
             })
@@ -4886,16 +4932,16 @@ async fn fiber_node_x(s: AppState, id: String, q: Q, kind: &str) -> Response {
                 );
                 o.insert(
                     "update_info_of_node1".into(),
-                    stringify_json_obj_values(r.get("update_info_of_node1").unwrap_or(&Value::Null)),
+                    format_fiber_update_info(r.get("update_info_of_node1")),
                 );
                 o.insert(
                     "update_info_of_node2".into(),
-                    stringify_json_obj_values(r.get("update_info_of_node2").unwrap_or(&Value::Null)),
+                    format_fiber_update_info(r.get("update_info_of_node2")),
                 );
                 o.insert("created_timestamp".into(), Value::String(get_str(r, "created_timestamp")));
                 o.insert("fee_rate_of_node1".into(), Value::String(get_str(r, "fee_rate_of_node1")));
                 o.insert("fee_rate_of_node2".into(), Value::String(get_str(r, "fee_rate_of_node2")));
-                o.insert("capacity".into(), Value::String(get_str(r, "capacity")));
+                o.insert("capacity".into(), Value::String(trim_decimal_str(&get_str(r, "capacity"))));
                 o.insert(
                     "udt_cfg_info".into(),
                     udt_cfg_infos.get(&ch_id).cloned().unwrap_or(Value::Null),
@@ -5116,17 +5162,13 @@ async fn fiber_stats_index(State(s): State<AppState>) -> Response {
                             if th.is_empty() {
                                 serde_json::json!({ "symbol": "CKB", "amount": amt_s })
                             } else if let Some(u) = udts_map.get(th) {
-                                let pub_s = if u.get("published") == Some(&Value::Bool(true)) {
-                                    "true"
-                                } else {
-                                    "false"
-                                };
+                                let is_pub = u.get("published") == Some(&Value::Bool(true));
                                 serde_json::json!({
                                     "symbol": get_str(u, "symbol"),
                                     "amount": amt_s,
                                     "decimal": get_str(u, "decimal"),
                                     "type_hash": th,
-                                    "published": pub_s,
+                                    "published": is_pub,
                                 })
                             } else {
                                 serde_json::json!({
@@ -5134,7 +5176,7 @@ async fn fiber_stats_index(State(s): State<AppState>) -> Response {
                                     "amount": amt_s,
                                     "decimal": "",
                                     "type_hash": th,
-                                    "published": "false",
+                                    "published": false,
                                 })
                             }
                         })

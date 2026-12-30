@@ -1540,7 +1540,111 @@ async fn pg_github_issues_regressions() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert_eq!(j(r).await[0]["code"], 1026);
 
+    // Issue #46 regressions:
+    // 1) NEW-REGR-01/03/04/05: Fiber channel capacity != 0, update_info.enabled is bool, fiber_statistics.published is bool
+    sqlx::query(
+        "INSERT INTO fiber_graph_channels \
+            (id, channel_outpoint, node1, node2, created_timestamp, capacity, chain_hash, \
+             open_transaction_id, cell_output_id, address_id, update_info_of_node1, update_info_of_node2, \
+             created_at, updated_at) \
+         VALUES (920001, '0xoutpoint920', 'node-zeta-920', 'node-other-920', 1700000000000, 10000000000.00, '0xchain', \
+                 1, 1, 1, '{\"enabled\": false, \"fee_rate\": 1000, \"outbound_liquidity\": null}'::jsonb, \
+                 '{\"enabled\": true, \"fee_rate\": 500}'::jsonb, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/graph_nodes/node-zeta-920/graph_channels?page=1&page_size=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let fv = j(r).await;
+    let ch0 = &fv["data"]["fiber_graph_channels"][0];
+    assert_ne!(ch0["open_transaction_info"]["capacity"], serde_json::json!(0), "ch0={ch0}");
+    assert!(ch0["open_transaction_info"]["capacity"].is_string(), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node1"]["enabled"], serde_json::json!(false), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node1"]["outbound_liquidity"], serde_json::json!(""), "ch0={ch0}");
+    assert_eq!(ch0["update_info_of_node2"]["enabled"], serde_json::json!(true), "ch0={ch0}");
+
+    sqlx::query(
+        "INSERT INTO fiber_statistics \
+            (id, total_nodes, total_channels, total_capacity, mean_value_locked, mean_fee_rate, \
+             created_at_unixtimestamp, total_liquidity, created_at, updated_at) \
+         VALUES (920001, 2, 1, 10000000000, 10000000000, 1000, 1799999999, \
+                 jsonb_build_object($1, '500.0', '', '10000000000.0'), now(), now())",
+    )
+    .bind(format!("0x{:064x}", 920001u64))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/statistics")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let sv = j(r).await;
+    let liq_arr = sv["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["created_at_unixtimestamp"] == "1799999999")
+        .unwrap()["total_liquidity"]
+        .as_array()
+        .unwrap();
+    let udt_liq = liq_arr
+        .iter()
+        .find(|x| x["type_hash"] == format!("0x{:064x}", 920001u64))
+        .unwrap();
+    assert_eq!(udt_liq["published"], serde_json::json!(true), "udt_liq={udt_liq}");
+
+    // 2) NEW-REGR-08: distribution_data deduplicates repeated indicator keys
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/distribution_data/nodes_distribution-nodes_distribution"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let body_bytes = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
+    let body_str = std::str::from_utf8(&body_bytes).unwrap();
+    assert_eq!(
+        body_str.matches("\"nodes_distribution\"").count(),
+        1,
+        "duplicate key in distribution_data body: {body_str}"
+    );
+
+    // 3) V1-STAT-P0-3: statistic_info_charts uses block_number and numeric values
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/statistic_info_charts"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let cv = j(r).await;
+    if let Some(first_hr) = cv["data"]["attributes"]["hash_rate"].as_array().and_then(|a| a.first()) {
+        assert!(first_hr.get("block_number").is_some(), "first_hr={first_hr}");
+    }
+    if let Some(first_diff) = cv["data"]["attributes"]["difficulty"].as_array().and_then(|a| a.first()) {
+        assert!(first_diff.get("block_number").is_some(), "first_diff={first_diff}");
+    }
+
     for q in [
+        "DELETE FROM fiber_statistics WHERE id = 920001",
+        "DELETE FROM fiber_graph_channels WHERE id = 920001",
         "DELETE FROM reject_reasons WHERE id = 920001",
         "DELETE FROM ckb_transactions WHERE id = 920001",
         "DELETE FROM addresses WHERE id = 920001",

@@ -553,10 +553,8 @@ async fn fetch_cell_enrichment(
             "omiga_inscription_info" => {
                 want_omiga_info = true;
             }
-            "m_nft_issuer" | "m_nft_class" => {
-                if !cid.is_empty() {
-                    data_cell_ids.push(cid.clone());
-                }
+            "m_nft_issuer" | "m_nft_class" if !cid.is_empty() => {
+                data_cell_ids.push(cid.clone());
             }
             "m_nft_token" if !tsid.is_empty() => {
                 want_m_nft_token_ts_ids.push(tsid);
@@ -1295,6 +1293,49 @@ fn cell_output_serializer_attrs(
         "lock_script": lock_script,
         "extra_info": extra_info,
     })
+}
+
+/// Batch-serialize `cell_outputs` rows with full `CellOutputSerializer` enrichment
+/// (reused by both V1 `address_live_cells` and V2 `bitcoin_addresses/:id/rgb_cells`).
+pub(crate) async fn serialize_cell_outputs_v1_items(
+    s: &AppState,
+    rows: &[Map<String, Value>],
+) -> Vec<(Value, Value)> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let row_refs: Vec<&Map<String, Value>> = rows.iter().collect();
+    let block_ids: Vec<String> = rows
+        .iter()
+        .map(|r| get_str(r, "block_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    let (enr, block_numbers) = tokio::join!(
+        fetch_cell_enrichment(s, &row_refs, true),
+        async {
+            if block_ids.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                all_bound(
+                    s,
+                    "SELECT id, number FROM blocks WHERE id = ANY($1)",
+                    &[int_list(&block_ids)],
+                )
+                .await
+                .into_iter()
+                .map(|r| (get_str(&r, "id"), get_str(&r, "number")))
+                .collect()
+            }
+        }
+    );
+    rows.iter()
+        .map(|r| {
+            (
+                row_id(r),
+                cell_output_serializer_attrs(r, &enr, &block_numbers, &s.cfg),
+            )
+        })
+        .collect()
 }
 
 /// Fast indexed display_inputs / display_outputs loader (matches Rails `DisplayCells` shape).
@@ -3193,39 +3234,7 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         }
     };
 
-    let row_refs: Vec<&Map<String, Value>> = rows.iter().collect();
-    let block_ids: Vec<String> = rows
-        .iter()
-        .map(|r| get_str(r, "block_id"))
-        .filter(|x| !x.is_empty())
-        .collect();
-    let (enr, block_numbers) = tokio::join!(
-        fetch_cell_enrichment(&s, &row_refs, true),
-        async {
-            if block_ids.is_empty() {
-                std::collections::HashMap::new()
-            } else {
-                all_bound(
-                    &s,
-                    "SELECT id, number FROM blocks WHERE id = ANY($1)",
-                    &[int_list(&block_ids)],
-                )
-                .await
-                .into_iter()
-                .map(|r| (get_str(&r, "id"), get_str(&r, "number")))
-                .collect()
-            }
-        }
-    );
-    let items = rows
-        .iter()
-        .map(|r| {
-            (
-                row_id(r),
-                cell_output_serializer_attrs(r, &enr, &block_numbers, &s.cfg),
-            )
-        })
-        .collect();
+    let items = serialize_cell_outputs_v1_items(&s, &rows).await;
     with_cache_control(
         json(v1_list(items, "cell_output", meta_v1(page, per, total))),
         CC,
@@ -3838,7 +3847,8 @@ async fn suggest_hex_matches(s: &AppState, key: &str, stop_at_first: bool) -> Ve
     let raw_txid = key.strip_prefix("0x").unwrap_or(key);
     if let Some(bt) = one_bound(
         s,
-        "SELECT id, convert_from(txid, 'UTF8') AS txid FROM bitcoin_transactions WHERE txid = $1 LIMIT 1",
+        "SELECT id, convert_from(txid, 'UTF8') AS txid, convert_from(tx_hash, 'UTF8') AS tx_hash \
+         FROM bitcoin_transactions WHERE txid = $1 LIMIT 1",
         &[bytes(raw_txid.as_bytes().to_vec())],
     )
     .await
@@ -3858,7 +3868,7 @@ async fn suggest_hex_matches(s: &AppState, key: &str, stop_at_first: bool) -> Ve
             "bitcoin_transaction",
             serde_json::json!({
                 "txid": bt.get("txid").cloned().unwrap_or(Value::Null),
-                "transaction_hash": ckb_tx_hash.clone(),
+                "transaction_hash": bt.get("tx_hash").cloned().unwrap_or(Value::Null),
                 "ckb_transaction_hash": ckb_tx_hash,
             }),
         );
@@ -3922,8 +3932,20 @@ async fn suggest(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
             }
         } else if is_valid_hex {
             let matches = suggest_hex_matches(&s, &key, true).await;
-            if let Some(first) = matches.into_iter().next() {
-                return json(serde_json::json!({ "data": first }));
+            if !matches.is_empty() {
+                // Branch 9 (`token_collection` by `sn`) returns an array in Rails
+                // (`TokenCollectionSerializer.new(token_collections)`), whereas branches 1-8 return a single object.
+                let is_collection_list = matches
+                    .first()
+                    .and_then(|v| v.get("type"))
+                    .and_then(|t| t.as_str())
+                    == Some("token_collection");
+                if is_collection_list {
+                    return json(serde_json::json!({ "data": matches }));
+                }
+                if let Some(first) = matches.into_iter().next() {
+                    return json(serde_json::json!({ "data": first }));
+                }
             }
         } else if let Ok(mut a) = find_address(&s, &key).await {
             let (ua, sp, special_addr, btc, lock_script) = address_extras(&s, &a).await;
@@ -4337,24 +4359,57 @@ async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
     let _ = q;
     let rows = all(
         &s,
-        "SELECT epoch_number, hash_rate, difficulty, uncle_rate FROM epoch_statistics ORDER BY epoch_number ASC",
+        "SELECT epoch_number, epoch_length, largest_block_number, hash_rate, difficulty, uncle_rate \
+         FROM epoch_statistics ORDER BY epoch_number ASC",
     )
     .await;
+    let parse_num_val = |v: Option<&Value>| -> Value {
+        let Some(val) = v else {
+            return Value::Null;
+        };
+        match val {
+            Value::Number(_) => val.clone(),
+            Value::String(st) => {
+                let t = st.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    Value::Number(i.into())
+                } else if let Ok(f) = t.parse::<f64>() {
+                    serde_json::Number::from_f64(f)
+                        .map(Value::Number)
+                        .unwrap_or_else(|| val.clone())
+                } else {
+                    val.clone()
+                }
+            }
+            _ => val.clone(),
+        }
+    };
     let hash_rate: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let ep = get_i64(r, "epoch_number");
+            let blk = r
+                .get("largest_block_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| ep.saturating_mul(get_i64(r, "epoch_length").max(1)));
             serde_json::json!({
-                "epoch_number": get_i64(r, "epoch_number"),
-                "hash_rate": r.get("hash_rate").cloned().unwrap_or(Value::Null),
+                "block_number": blk,
+                "hash_rate": parse_num_val(r.get("hash_rate")),
             })
         })
         .collect();
     let difficulty: Vec<Value> = rows
         .iter()
         .map(|r| {
+            let ep = get_i64(r, "epoch_number");
+            let blk = r
+                .get("largest_block_number")
+                .and_then(|v| v.as_i64())
+                .unwrap_or_else(|| ep.saturating_mul(get_i64(r, "epoch_length").max(1)));
             serde_json::json!({
-                "epoch_number": get_i64(r, "epoch_number"),
-                "difficulty": r.get("difficulty").cloned().unwrap_or(Value::Null),
+                "epoch_number": ep,
+                "block_number": blk,
+                "difficulty": parse_num_val(r.get("difficulty")),
             })
         })
         .collect();
@@ -4363,7 +4418,7 @@ async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
         .map(|r| {
             serde_json::json!({
                 "epoch_number": get_i64(r, "epoch_number"),
-                "uncle_rate": r.get("uncle_rate").cloned().unwrap_or(Value::Null),
+                "uncle_rate": parse_num_val(r.get("uncle_rate")),
             })
         })
         .collect();
@@ -4569,10 +4624,9 @@ async fn contract_show(State(s): State<AppState>, Path(id): Path<String>) -> Res
     json(v1_data(&cid, "nervos_dao", a))
 }
 /// Compute exact count of committed DAO transactions without repeated 11s full GIN scans.
-/// Stores an immutable `(anchor_id, anchor_count)` 5,000 tx IDs behind the tip in Redis (24h TTL)
-/// and advances the anchor incrementally over small PK ranges (`id > old_anchor AND id <= new_anchor`),
-/// adding the live tail `id > anchor_id` (< 5ms via primary key index).
-async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
+/// Returns `Some(count)` only when every underlying DB query succeeded so transient DB errors
+/// never poison the 10s short cache or the response page cache.
+async fn count_dao_contract_txs_incremental(s: &AppState) -> Option<i64> {
     const SHORT_KEY: &str = "dao_contract_txs_count_short:v1";
     const ANCHOR_KEY: &str = "dao_contract_txs_count_anchor:v1";
     const SAFE_LAG: i64 = 5_000;
@@ -4580,16 +4634,19 @@ async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
 
     if let Some(cached) = s.cache_get(SHORT_KEY).await {
         if let Ok(c) = cached.parse::<i64>() {
-            return c;
+            return Some(c);
         }
     }
 
-    let latest_id: i64 = one_sql(
+    let latest_id: i64 = try_all_bound(
         s,
         "SELECT COALESCE(MAX(id), 0) AS m FROM ckb_transactions_committed",
+        &[],
     )
     .await
-    .map(|r| get_i64(&r, "m"))
+    .ok()?
+    .first()
+    .map(|r| get_i64(r, "m"))
     .unwrap_or(0);
 
     if latest_id <= SAFE_LAG {
@@ -4598,10 +4655,9 @@ async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
             "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.tags @> ARRAY['dao']::varchar[]",
             &[],
         )
-        .await
-        .unwrap_or(0);
+        .await?;
         s.cache_put(SHORT_KEY, &total.to_string(), 10).await;
-        return total;
+        return Some(total);
     }
 
     let parsed_anchor: Option<(i64, i64)> = s.cache_get(ANCHOR_KEY).await.and_then(|raw| {
@@ -4636,15 +4692,12 @@ async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
         Some(pair) => pair,
         None => {
             let new_aid = latest_id - SAFE_LAG;
-            let Some(acnt) = count_bound_opt(
+            let acnt = count_bound_opt(
                 s,
                 "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.id <= $1 AND t.tags @> ARRAY['dao']::varchar[]",
                 &[int(new_aid)],
             )
-            .await
-            else {
-                return 0;
-            };
+            .await?;
             let payload = serde_json::json!({ "anchor_id": new_aid, "anchor_count": acnt });
             s.cache_put(ANCHOR_KEY, &payload.to_string(), 86_400).await;
             (new_aid, acnt)
@@ -4656,11 +4709,10 @@ async fn count_dao_contract_txs_incremental(s: &AppState) -> i64 {
         "SELECT count(*) AS c FROM ckb_transactions_committed t WHERE t.id > $1 AND t.tags @> ARRAY['dao']::varchar[]",
         &[int(anchor_id)],
     )
-    .await
-    .unwrap_or(0);
+    .await?;
     let total = anchor_count + tail;
     s.cache_put(SHORT_KEY, &total.to_string(), 10).await;
-    total
+    Some(total)
 }
 
 async fn contract_txs(
@@ -4725,14 +4777,17 @@ async fn contract_txs(
     let cnt_sql = format!(
         "SELECT count(*) AS c FROM ckb_transactions_committed t{extra_join} WHERE {where_sql}"
     );
-    let (rows, total) = tokio::join!(all_bound(&s, &list_sql, &params), async {
+    let (rows_res, total_opt) = tokio::join!(try_all_bound(&s, &list_sql, &params), async {
         if !has_filter {
             return count_dao_contract_txs_incremental(&s).await;
         }
-        count_bound(&s, &cnt_sql, &params).await
+        count_bound_opt(&s, &cnt_sql, &params).await
     });
+    let queries_ok = rows_res.is_ok() && total_opt.is_some();
+    let rows = rows_res.unwrap_or_default();
+    let total = total_opt.unwrap_or(0);
     let resp = txs_json(&s, rows, page, per, total).await;
-    if !has_filter && page <= 5 && per <= 25 && resp.status() == axum::http::StatusCode::OK {
+    if queries_ok && !has_filter && page <= 5 && per <= 25 && resp.status() == axum::http::StatusCode::OK {
         let (parts, body) = resp.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await {
             if bytes.len() <= 2 * 1024 * 1024 {
@@ -4768,7 +4823,7 @@ async fn dao_contract_txs(
             422,
         );
     }
-    let Ok(r) = find_tx(&s, &id).await else {
+    let Ok(mut r) = find_tx(&s, &id).await else {
         return e(
             1006,
             "Transaction Not Found",
@@ -4776,6 +4831,7 @@ async fn dao_contract_txs(
             404,
         );
     };
+    attach_reject_reason(&s, &mut r).await;
     let txid: i64 = get_str(&r, "id").parse().unwrap_or(-1);
     let has_dao_out = count_bound(
         &s,
@@ -5277,7 +5333,11 @@ async fn distribution(
         "created_at_unixtimestamp",
         &Value::String(get_str(&row, "created_at_unixtimestamp")),
     );
+    let mut seen_dist_keys: std::collections::HashSet<&str> = std::collections::HashSet::new();
     for key in valid_keys {
+        if !seen_dist_keys.insert(key) {
+            continue;
+        }
         match key {
             "updated_at" => {}
             "miner_address_distribution" => {

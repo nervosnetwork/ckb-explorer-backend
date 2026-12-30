@@ -27,3 +27,63 @@ jobs:
 
       - name: Run unit & contract tests
         run: cargo test --workspace
+
+  pg-integration:
+    name: PostgreSQL Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout reference PostgreSQL schema
+        uses: actions/checkout@v4
+        with:
+          repository: nervosnetwork/ckb-explorer
+          ref: develop
+          path: _ref_schema
+          sparse-checkout: |
+            db/structure.sql
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Seed PostgreSQL test databases
+        env:
+          PGPASSWORD: postgres
+        run: |
+          for db in ckb_explorer_test ckb_syncer_test ckb_block_syncer_test ckb_block_syncer_vcr_test ckb_worker_test; do
+            psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db;"
+            psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -q -f _ref_schema/db/structure.sql
+          done
+          psql -h 127.0.0.1 -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f tests/parity/seed.sql
+
+      - name: Run API PostgreSQL integration tests
+        env:
+          TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_explorer_test
+        run: |
+          cargo test -p ckb-explorer-api --test pg_contract -- --ignored
+          cargo test -p ckb-explorer-api --test pg_all_routes -- --ignored
+
+      - name: Run Syncer & Worker PostgreSQL integration tests
+        env:
+          SYNCER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_syncer_test
+          SYNCER_BLOCK_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_block_syncer_test
+          SYNCER_VCR_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_block_syncer_vcr_test
+          WORKER_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_worker_test
+        run: |
+          cargo test -p ckb-explorer-syncer --tests
+          cargo test -p ckb-explorer-worker --tests

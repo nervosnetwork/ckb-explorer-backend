@@ -73,6 +73,7 @@ During shadow-traffic verification (`diff-sidecar`), these items will legitimate
   - Requires a valid, reachable `REDIS_URL` at startup (fail-fast; no silent in-process memory cache fallback and no Memcached client).
   - Runs against an isolated Redis instance (`ckb-explorer-rust-redis`) in production so API caching cannot trigger OOM on Sidekiq's Redis.
   - Does not embed per-pod `Rack::Cache`, so `/api/v1/market_data` always reflects current chain state (with `unmade_dao_interests` cached in Redis for 24h).
+  - Short-TTL Redis caching is used on expensive NervosDAO aggregate endpoints to protect RDS under production traffic: `GET /api/v1/dao_depositors` (60s), `GET /api/v1/contract_transactions/nervos_dao` (10s for unfiltered pages `<= 5` + 24h incremental anchor count; DB errors are never cached).
 
 ---
 
@@ -141,4 +142,4 @@ The following Rails/Rack framework quirks and unused edges from the full source 
 - **Framework-specific headers**: Rails/Rack headers (`X-Request-Id`, `X-Runtime`, Rails 7 default HTML security headers, `Content-Transfer-Encoding: binary` on CSVs, `Last-Modified`/`If-Modified-Since` alongside weak SHA-256 `ETag`) are omitted; edge security headers and rate limiting (`Rack::Attack`) are handled at the Nginx/Ingress layer.
 - **Unused `GET /api/v1/block_statistics/:id`**: Not used by `ckb-explorer-frontend` or active API clients.
 - **Rails `NullAddress` & `AddressHashInvalidError` edge cases on non-UDT address lookups**: Unindexed/invalid addresses on general V1 address endpoints return `404` (`1010`), while `address_udt_transactions` enforces `422` (`1009`/`1025`).
-- **V2 `numeric(N,0)` JSON string vs integer & repeated `foo[]=a&foo[]=b` array query params**: Comma-separated parameters (`tags=a,b`, `notes=a,b`, `indicators=a,b`) are supported everywhere; `BigDecimal` columns follow the canonical string encoding in §3.
+- **V1/V2 `numeric(N,0)` JSON string vs integer & repeated `foo[]=a&foo[]=b` array query params**: Multi-value list filters use comma-separated query parameters (`tags=a,b`, `notes=a,b`, `indicators=a,b`) rather than Rails `foo[]=` bracket syntax; PostgreSQL `numeric` columns (including V1 `daily_statistics/:id.knowledge_size` and V2 `numeric(N,0)` fields) are emitted as JSON strings.

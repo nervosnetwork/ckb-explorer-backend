@@ -167,6 +167,25 @@ async fn external_clients_via_mock_servers() {
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(j(r).await, json!({}));
 
+    // NEW-REGR-02: Full Bitcoin RPC transport outage (e.g. HTTP 502 HTML) must return 404 {}
+    let down_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(502).set_body_string("Bad Gateway"))
+        .mount(&down_rpc)
+        .await;
+    let mut state_down = state.clone();
+    state_down.btc = Arc::new(HttpExternal::with_url(down_rpc.uri()));
+    let app_down = build_router(state_down);
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/v2/bitcoin_transactions")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"txids":["unreachable-txid"]}"#))
+        .unwrap();
+    let r = app_down.oneshot(req).await.unwrap();
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(j(r).await, json!({}));
+
     let mut state_testnet = state.clone();
     state_testnet.cfg.net_mode = "testnet".into();
     state_testnet.btc_signet = Some(Arc::new(HttpExternal::with_url(err_rpc.uri())));

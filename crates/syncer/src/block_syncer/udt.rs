@@ -350,31 +350,29 @@ pub async fn ensure_udts_for_block(
                     }
                 }
             }
-            CellType::MNftToken => {
-                if ts.args_hex.len() >= 50 {
-                    let class_args = &ts.args_hex[..50];
-                    let class_code_bytes = hex::decode(
-                        cfg.token_class_script_code_hash
-                            .trim_start_matches("0x"),
-                    )
-                    .unwrap_or_default();
-                    let class_data: Option<Vec<u8>> = sqlx::query_scalar(
-                        "SELECT cd.data FROM type_scripts ts \
-                         JOIN cell_outputs co ON co.type_script_id = ts.id \
-                         JOIN cell_data cd ON cd.cell_output_id = co.id \
-                         WHERE ts.code_hash = $1 AND ts.args = $2 AND co.status IN (0, 1) \
-                         ORDER BY co.status ASC, co.id DESC LIMIT 1",
-                    )
-                    .bind(&class_code_bytes)
-                    .bind(class_args)
-                    .fetch_optional(&mut **db_tx)
-                    .await?;
-                    if let Some(raw) = class_data {
-                        if let Some(parsed) = parse_token_class_data(&raw) {
-                            full_name = parsed.name;
-                            icon_file = parsed.renderer;
-                            published = true;
-                        }
+            CellType::MNftToken if ts.args_hex.len() >= 50 => {
+                let class_args = &ts.args_hex[..50];
+                let class_code_bytes = hex::decode(
+                    cfg.token_class_script_code_hash
+                        .trim_start_matches("0x"),
+                )
+                .unwrap_or_default();
+                let class_data: Option<Vec<u8>> = sqlx::query_scalar(
+                    "SELECT cd.data FROM type_scripts ts \
+                     JOIN cell_outputs co ON co.type_script_id = ts.id \
+                     JOIN cell_data cd ON cd.cell_output_id = co.id \
+                     WHERE ts.code_hash = $1 AND ts.args = $2 AND co.status IN (0, 1) \
+                     ORDER BY co.status ASC, co.id DESC LIMIT 1",
+                )
+                .bind(&class_code_bytes)
+                .bind(class_args)
+                .fetch_optional(&mut **db_tx)
+                .await?;
+                if let Some(raw) = class_data {
+                    if let Some(parsed) = parse_token_class_data(&raw) {
+                        full_name = parsed.name;
+                        icon_file = parsed.renderer;
+                        published = true;
                     }
                 }
             }
