@@ -807,8 +807,23 @@ async fn worker_all_8_groups_end_to_end_pg() {
 
     // === 5. Group B-5: 24h sliding windows + Contract stats ===
     // Also seed a verified lock contract (matching `normal_ls_id` code_hash `[0x9bu8; 32]`) to verify
-    // single-pass `live_ls` batch `addresses_count` computation alongside `is_type` contracts.
+    // single-pass `addresses.balance > 0` batch `addresses_count` computation alongside `is_type` contracts.
     let lock_code_hex = format!("0x{}", hex::encode([0x9bu8; 32]));
+    // Seed one active address (`balance > 0`) and one empty address (`balance = 0`) for `normal_ls_id`
+    // to verify only addresses with positive live balance are counted.
+    sqlx::query(
+        "INSERT INTO addresses (address_hash, lock_hash, lock_script_id, balance, visible, created_at, updated_at) \
+         VALUES ($1, $2, $3, 100000000000, true, NOW(), NOW()), \
+                ($4, $5, $3, 0, true, NOW(), NOW())",
+    )
+    .bind(b"ckt1q_mock_secp_active".as_slice())
+    .bind(b"0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b01".as_slice())
+    .bind(normal_ls_id)
+    .bind(b"ckt1q_mock_secp_empty".as_slice())
+    .bind(b"0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b02".as_slice())
+    .execute(&pool)
+    .await
+    .unwrap();
     let lock_contract_id: i64 = sqlx::query_scalar(
         "INSERT INTO contracts \
             (deployed_cell_output_id, type_hash, is_lock_script, is_type_script, verified, name, \
@@ -842,8 +857,14 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .unwrap();
     assert_eq!(
         lock_addr_cnt, 1,
-        "single-pass lock contract addresses_count must count distinct live lock_script_ids"
+        "single-pass lock contract addresses_count must count only addresses with balance > 0"
     );
+    sqlx::query("DELETE FROM addresses WHERE address_hash IN ($1, $2)")
+        .bind(b"ckt1q_mock_secp_active".as_slice())
+        .bind(b"ckt1q_mock_secp_empty".as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // === 6. Group B-6: DAO Unclaimed Compensation + Average Deposit Time ===
     // Regression check (P0 #14 + Pass-5 P1 #12): seed a former depositor address with recent Phase-2

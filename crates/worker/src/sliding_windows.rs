@@ -267,21 +267,22 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         });
     }
 
-    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass over
-    // `cell_outputs_live_lock_script_id_idx` (index-only distinct `lock_script_id`, which is 1:1
-    // with `address_id` — eliminating ~25 repeated full scans / 92s total).
+    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass via
+    // `addresses` (`index_addresses_on_balance` WHERE `balance > 0`) joined to `lock_scripts`,
+    // instead of scanning millions of `cell_outputs_live` rows + disk-spilling `DISTINCT`
+    // (63.5s on Testnet). Every live CKB cell has capacity >= 61 CKB > 0 and every address has
+    // a unique `lock_script_id`, so `addresses.balance > 0` matches distinct live lock addresses
+    // 1:1 while scanning ~30x fewer rows with no `DISTINCT` aggregation.
     let mut lock_addr_counts: std::collections::HashMap<Vec<u8>, i64> =
         std::collections::HashMap::new();
     if !all_lock_hashes.is_empty() {
         let rows = sqlx::query(
             "SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
-             FROM ( \
-                 SELECT DISTINCT lock_script_id \
-                 FROM cell_outputs \
-                 WHERE status = 0 AND lock_script_id IS NOT NULL \
-             ) live_ls \
-             JOIN lock_scripts ls ON ls.id = live_ls.lock_script_id \
-             WHERE ls.code_hash = ANY($1) \
+             FROM addresses a \
+             JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+             WHERE a.balance > 0 \
+               AND a.lock_script_id IS NOT NULL \
+               AND ls.code_hash = ANY($1) \
              GROUP BY ls.code_hash",
         )
         .bind(&all_lock_hashes)
