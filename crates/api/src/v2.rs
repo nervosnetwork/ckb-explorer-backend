@@ -4332,28 +4332,60 @@ async fn script_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
     }
     let limit = s.cfg.query_default_limit.max(1);
     let restrict_clause = if q.get("restrict").map(|v| v.as_str()) == Some("true") {
-        " AND cd.is_used = true"
+        " AND is_used = true"
     } else {
         ""
     };
-    let base_sql = format!(
-        "SELECT t.* FROM ckb_transactions t JOIN cell_dependencies cd ON cd.ckb_transaction_id = t.id WHERE cd.contract_cell_id = ANY($1){restrict_clause} ORDER BY cd.block_number DESC NULLS LAST, cd.tx_index DESC NULLS LAST LIMIT {limit}"
+    // Fetch top `limit` committed tx IDs in ONE zero-sort LATERAL scan per `contract_cell_id`
+    // using `index_on_cell_dependencies_contract_cell_block_tx (contract_cell_id, block_number DESC, tx_index DESC)`.
+    // Filtering `block_number IS NOT NULL` + `DESC` (instead of `DESC NULLS LAST`) lets PostgreSQL
+    // read the index in order and stop at `LIMIT`, avoiding a 10s+ full sort of all contract txs.
+    let top_cd_sql = format!(
+        "SELECT cd.ckb_transaction_id \
+         FROM UNNEST($1::bigint[]) AS cc(cid) \
+         CROSS JOIN LATERAL ( \
+             SELECT ckb_transaction_id, block_number, tx_index \
+             FROM cell_dependencies \
+             WHERE contract_cell_id = cc.cid \
+               AND block_number IS NOT NULL{restrict_clause} \
+             ORDER BY block_number DESC, tx_index DESC \
+             LIMIT {limit} \
+         ) cd \
+         ORDER BY cd.block_number DESC, cd.tx_index DESC \
+         LIMIT {limit}"
     );
-    let offset = (page - 1).max(0) * per;
-    let rows = all_bound(
-        &s,
-        &format!(
-            "SELECT * FROM ({base_sql}) sub ORDER BY block_number DESC, tx_index DESC LIMIT {per} OFFSET {offset}"
-        ),
-        &[int_list(&cell_ids)],
-    )
-    .await;
-    let total = count_bound(
-        &s,
-        &format!("SELECT count(*) AS c FROM ({base_sql}) sub"),
-        &[int_list(&cell_ids)],
-    )
-    .await;
+    let top_cd_rows = all_bound(&s, &top_cd_sql, &[int_list(&cell_ids)]).await;
+    let top_tx_ids: Vec<String> = top_cd_rows
+        .iter()
+        .map(|r| get_str(r, "ckb_transaction_id"))
+        .filter(|x| !x.is_empty())
+        .collect();
+    let total = top_tx_ids.len() as i64;
+    let offset = ((page - 1).max(0) * per) as usize;
+    let per_usize = per.max(0) as usize;
+    let page_tx_ids: Vec<String> = if offset < top_tx_ids.len() {
+        top_tx_ids[offset..(offset + per_usize).min(top_tx_ids.len())].to_vec()
+    } else {
+        vec![]
+    };
+    let rows = if page_tx_ids.is_empty() {
+        vec![]
+    } else {
+        let fetched = all_bound(
+            &s,
+            "SELECT * FROM ckb_transactions WHERE id = ANY($1) AND tx_status = 2",
+            &[int_list(&page_tx_ids)],
+        )
+        .await;
+        let by_id: std::collections::HashMap<String, Map<String, Value>> = fetched
+            .into_iter()
+            .map(|r| (get_str(&r, "id"), r))
+            .collect();
+        page_tx_ids
+            .iter()
+            .filter_map(|id| by_id.get(id).cloned())
+            .collect()
+    };
     let mut items = Vec::new();
     for r in &rows {
         items.push(script_tx_item(&s, r).await);

@@ -578,49 +578,176 @@ pub async fn reconcile_reverted_preexisting_contracts(
             continue;
         }
 
-        let still_lock: bool = if is_lock {
-            sqlx::query_scalar(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
-                    JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
-                    JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-                    WHERE cd.contract_cell_id = ANY($1) \
-                      AND cd.block_number IS NOT NULL \
-                      AND ls.code_hash = ANY($2) \
+        // Two-stage role check:
+        // Stage 1 inspects the 50 most recent committed `cell_dependencies` per `contract_cell_id`
+        // via a zero-sort scan of `index_on_cell_dependencies_contract_cell_block_tx`, materializing
+        // `cell_inputs` (`index_cell_inputs_on_ckb_transaction_id_and_index`) so PostgreSQL can NEVER
+        // start from `lock_scripts -> cell_outputs_dead` (which scanned 500k old dead cells and took
+        // 139.25s on a Testnet reorg when a lock script code_hash had an older deployment).
+        // When every `contract_cell_id` has < 50 rows, Stage 1 is exhaustive and Stage 2 is skipped.
+        const RECENT_CD_LIMIT: i64 = 50;
+        let mut recent_tx_ids: Vec<i64> = Vec::new();
+        let mut recent_exhaustive = true;
+        if is_lock || is_type {
+            for &ccid in dep_cell_ids {
+                let txs: Vec<i64> = sqlx::query_scalar(
+                    "SELECT ckb_transaction_id \
+                     FROM cell_dependencies \
+                     WHERE contract_cell_id = $1 AND block_number IS NOT NULL \
+                     ORDER BY block_number DESC, tx_index DESC \
+                     LIMIT $2",
+                )
+                .bind(ccid)
+                .bind(RECENT_CD_LIMIT)
+                .fetch_all(&mut **db_tx)
+                .await?;
+                if (txs.len() as i64) >= RECENT_CD_LIMIT {
+                    recent_exhaustive = false;
+                }
+                recent_tx_ids.extend(txs);
+            }
+            recent_tx_ids.sort_unstable();
+            recent_tx_ids.dedup();
+        }
+
+        let still_lock: bool = if is_lock && !recent_tx_ids.is_empty() {
+            let recent_hit: bool = sqlx::query_scalar(
+                "WITH tx_prev_cells AS MATERIALIZED ( \
+                    SELECT DISTINCT previous_cell_output_id \
+                    FROM cell_inputs \
+                    WHERE ckb_transaction_id = ANY($1) \
+                      AND previous_cell_output_id IS NOT NULL \
+                 ), \
+                 tx_locks AS MATERIALIZED ( \
+                    SELECT DISTINCT co.lock_script_id \
+                    FROM tx_prev_cells p \
+                    JOIN cell_outputs co ON co.id = p.previous_cell_output_id AND co.status = 1 \
+                    WHERE co.lock_script_id IS NOT NULL \
+                 ) \
+                 SELECT EXISTS( \
+                    SELECT 1 FROM tx_locks tl \
+                    JOIN lock_scripts ls ON ls.id = tl.lock_script_id \
+                    WHERE ls.code_hash = ANY($2) \
                  )",
             )
-            .bind(dep_cell_ids)
+            .bind(&recent_tx_ids)
             .bind(&raw_hashes)
             .fetch_one(&mut **db_tx)
-            .await?
+            .await?;
+
+            if recent_hit {
+                true
+            } else if recent_exhaustive {
+                false
+            } else {
+                // Stage 2 fallback: guard on whether any dead cell with these code_hashes exists at all.
+                let any_dead_lock: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM lock_scripts ls \
+                        JOIN cell_outputs co ON co.lock_script_id = ls.id AND co.status = 1 \
+                        WHERE ls.code_hash = ANY($1) \
+                     )",
+                )
+                .bind(&raw_hashes)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                if !any_dead_lock {
+                    false
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS( \
+                            SELECT 1 FROM cell_dependencies cd \
+                            JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
+                            JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
+                            JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+                            WHERE cd.contract_cell_id = ANY($1) \
+                              AND cd.block_number IS NOT NULL \
+                              AND ls.code_hash = ANY($2) \
+                         )",
+                    )
+                    .bind(dep_cell_ids)
+                    .bind(&raw_hashes)
+                    .fetch_one(&mut **db_tx)
+                    .await?
+                }
+            }
         } else {
             false
         };
-        let still_type: bool = if is_type {
-            sqlx::query_scalar(
-                "SELECT EXISTS( \
-                    SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_outputs co ON co.ckb_transaction_id = cd.ckb_transaction_id \
-                         AND co.status IN (0, 1) \
-                    JOIN type_scripts ts ON ts.id = co.type_script_id \
-                    WHERE cd.contract_cell_id = ANY($1) \
-                      AND cd.block_number IS NOT NULL \
-                      AND ts.code_hash = ANY($2) \
-                 ) OR EXISTS( \
-                    SELECT 1 FROM cell_dependencies cd \
-                    JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
-                    JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
-                    JOIN type_scripts ts ON ts.id = co.type_script_id \
-                    WHERE cd.contract_cell_id = ANY($1) \
-                      AND cd.block_number IS NOT NULL \
-                      AND ts.code_hash = ANY($2) \
+        let still_type: bool = if is_type && !recent_tx_ids.is_empty() {
+            let recent_hit: bool = sqlx::query_scalar(
+                "WITH tx_prev_cells AS MATERIALIZED ( \
+                    SELECT DISTINCT previous_cell_output_id \
+                    FROM cell_inputs \
+                    WHERE ckb_transaction_id = ANY($1) \
+                      AND previous_cell_output_id IS NOT NULL \
+                 ), \
+                 tx_types AS MATERIALIZED ( \
+                    SELECT DISTINCT co.type_script_id \
+                    FROM cell_outputs co \
+                    WHERE co.ckb_transaction_id = ANY($1) \
+                      AND co.status IN (0, 1) \
+                      AND co.type_script_id IS NOT NULL \
+                    UNION \
+                    SELECT DISTINCT co.type_script_id \
+                    FROM tx_prev_cells p \
+                    JOIN cell_outputs co ON co.id = p.previous_cell_output_id AND co.status = 1 \
+                    WHERE co.type_script_id IS NOT NULL \
+                 ) \
+                 SELECT EXISTS( \
+                    SELECT 1 FROM tx_types tt \
+                    JOIN type_scripts ts ON ts.id = tt.type_script_id \
+                    WHERE ts.code_hash = ANY($2) \
                  )",
             )
-            .bind(dep_cell_ids)
+            .bind(&recent_tx_ids)
             .bind(&raw_hashes)
             .fetch_one(&mut **db_tx)
-            .await?
+            .await?;
+
+            if recent_hit {
+                true
+            } else if recent_exhaustive {
+                false
+            } else {
+                let any_type_cell: bool = sqlx::query_scalar(
+                    "SELECT EXISTS( \
+                        SELECT 1 FROM type_scripts ts \
+                        JOIN cell_outputs co ON co.type_script_id = ts.id AND co.status IN (0, 1) \
+                        WHERE ts.code_hash = ANY($1) \
+                     )",
+                )
+                .bind(&raw_hashes)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                if !any_type_cell {
+                    false
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT EXISTS( \
+                            SELECT 1 FROM cell_dependencies cd \
+                            JOIN cell_outputs co ON co.ckb_transaction_id = cd.ckb_transaction_id \
+                                 AND co.status IN (0, 1) \
+                            JOIN type_scripts ts ON ts.id = co.type_script_id \
+                            WHERE cd.contract_cell_id = ANY($1) \
+                              AND cd.block_number IS NOT NULL \
+                              AND ts.code_hash = ANY($2) \
+                         ) OR EXISTS( \
+                            SELECT 1 FROM cell_dependencies cd \
+                            JOIN cell_inputs ci ON ci.ckb_transaction_id = cd.ckb_transaction_id \
+                            JOIN cell_outputs co ON co.id = ci.previous_cell_output_id AND co.status = 1 \
+                            JOIN type_scripts ts ON ts.id = co.type_script_id \
+                            WHERE cd.contract_cell_id = ANY($1) \
+                              AND cd.block_number IS NOT NULL \
+                              AND ts.code_hash = ANY($2) \
+                         )",
+                    )
+                    .bind(dep_cell_ids)
+                    .bind(&raw_hashes)
+                    .fetch_one(&mut **db_tx)
+                    .await?
+                }
+            }
         } else {
             false
         };
