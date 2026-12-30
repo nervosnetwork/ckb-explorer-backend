@@ -737,26 +737,40 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
         dirty_udt_ids.extend_from_slice(&target_udt_ids);
     }
 
-    // 4. Recompute `amount` for active/new UDTs in small 50-UDT chunks via a single-pass
-    //    `type_scripts.script_hash -> cell_outputs.type_script_id` index scan across committed partitions.
-    for chunk in dirty_udt_ids.chunks(50) {
-        let amt_rows = sqlx::query(
-            "SELECT u.id AS udt_id, \
-                    GREATEST( \
-                        COALESCE(SUM(co.udt_amount) FILTER (WHERE co.status = 1), 0), \
-                        COALESCE(SUM(co.udt_amount), 0) \
-                    )::numeric(40,0) AS amt \
-             FROM udts u \
-             JOIN type_scripts ts ON ts.script_hash = u.type_hash \
-             JOIN cell_outputs co ON co.type_script_id = ts.id AND co.status IN (0, 1) \
-             WHERE u.id = ANY($1) \
-             GROUP BY u.id",
-        )
-        .bind(chunk)
-        .fetch_all(pool)
-        .await?;
-        for r in amt_rows {
-            amounts.insert(r.try_get("udt_id")?, r.try_get("amt")?);
+    // 4. Recompute `amount` for active/new UDTs by first resolving `(udt_id, type_script_id)`
+    //    and querying `cell_outputs WHERE type_script_id = $1 AND status IN (0, 1)` per UDT.
+    //    Passing 30-50 UDTs in a single `JOIN cell_outputs` caused PostgreSQL to pick a Hash Join
+    //    with a full sequential scan of `cell_outputs_dead` (142.75s on Testnet); querying each
+    //    `type_script_id` directly guarantees `cell_outputs_{live,dead}_type_script_id_idx` scans.
+    if !dirty_udt_ids.is_empty() {
+        let mut ts_pairs: Vec<(i64, i64)> = Vec::with_capacity(dirty_udt_ids.len());
+        for chunk in dirty_udt_ids.chunks(500) {
+            let rows = sqlx::query(
+                "SELECT u.id AS udt_id, ts.id AS ts_id \
+                 FROM udts u \
+                 JOIN type_scripts ts ON ts.script_hash = u.type_hash \
+                 WHERE u.id = ANY($1)",
+            )
+            .bind(chunk)
+            .fetch_all(pool)
+            .await?;
+            for r in rows {
+                ts_pairs.push((r.try_get("udt_id")?, r.try_get("ts_id")?));
+            }
+        }
+        for (uid, ts_id) in ts_pairs {
+            let amt: BigDecimal = sqlx::query_scalar(
+                "SELECT GREATEST( \
+                            COALESCE(SUM(udt_amount) FILTER (WHERE status = 1), 0), \
+                            COALESCE(SUM(udt_amount), 0) \
+                        )::numeric(40,0) \
+                 FROM cell_outputs \
+                 WHERE type_script_id = $1 AND status IN (0, 1)",
+            )
+            .bind(ts_id)
+            .fetch_one(pool)
+            .await?;
+            amounts.insert(uid, amt);
         }
     }
 
@@ -1121,14 +1135,23 @@ async fn find_day_boundary_block(
     ended_at_ms: i64,
     is_start: bool,
 ) -> Result<Option<DayBlockRow>> {
+    // Materialize the 1-day timestamp slice via `index_blocks_on_timestamp` (~10k rows) before
+    // ordering by `number`. Writing `WHERE timestamp BETWEEN $1 AND $2 ORDER BY number ASC LIMIT 1`
+    // directly fooled PostgreSQL into scanning `index_blocks_on_number` from block #0 (692s!).
     let sql = if is_start {
-        "SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
-                COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
-         FROM blocks WHERE timestamp BETWEEN $1 AND $2 ORDER BY number ASC LIMIT 1"
+        "WITH day_blocks AS MATERIALIZED ( \
+            SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
+                   COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
+            FROM blocks WHERE timestamp BETWEEN $1 AND $2 \
+         ) \
+         SELECT * FROM day_blocks ORDER BY number ASC LIMIT 1"
     } else {
-        "SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
-                COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
-         FROM blocks WHERE timestamp BETWEEN $1 AND $2 ORDER BY number DESC LIMIT 1"
+        "WITH day_blocks AS MATERIALIZED ( \
+            SELECT number, timestamp, epoch, COALESCE(start_number, 0)::bigint AS start_number, \
+                   COALESCE(length, 0)::bigint AS length, COALESCE(dao, '') AS dao \
+            FROM blocks WHERE timestamp BETWEEN $1 AND $2 \
+         ) \
+         SELECT * FROM day_blocks ORDER BY number DESC LIMIT 1"
     };
     let row = sqlx::query(sql)
         .bind(started_at_ms)
@@ -1436,40 +1459,42 @@ pub fn compute_estimated_apc(epoch_number: i64, epoch_index: i64, epoch_length: 
 }
 
 async fn compute_address_balance_distribution(pool: &PgPool) -> Result<Value> {
+    // Compute all 9 balance buckets in ONE single pass via `index_addresses_on_balance`
+    // (`WHERE visible = true AND balance > 0`) instead of 9 separate scans (64.3s on Testnet).
     // Emit JSON numbers (not strings!) matching Ruby DailyStatistic JSONB schema.
-    let bounds: [(i64, Option<i64>, i64); 9] = [
-        (0, Some(100), 100),
-        (100, Some(1_000), 1_000),
-        (1_000, Some(10_000), 10_000),
-        (10_000, Some(100_000), 100_000),
-        (100_000, Some(1_000_000), 1_000_000),
-        (1_000_000, Some(10_000_000), 10_000_000),
-        (10_000_000, Some(100_000_000), 100_000_000),
-        (100_000_000, Some(1_000_000_000), 1_000_000_000),
-        (1_000_000_000, None, 10_000_000_000),
+    let row = sqlx::query(
+        "SELECT \
+            COUNT(*) FILTER (WHERE balance <= 10000000000)::bigint AS b0, \
+            COUNT(*) FILTER (WHERE balance > 10000000000 AND balance <= 100000000000)::bigint AS b1, \
+            COUNT(*) FILTER (WHERE balance > 100000000000 AND balance <= 1000000000000)::bigint AS b2, \
+            COUNT(*) FILTER (WHERE balance > 1000000000000 AND balance <= 10000000000000)::bigint AS b3, \
+            COUNT(*) FILTER (WHERE balance > 10000000000000 AND balance <= 100000000000000)::bigint AS b4, \
+            COUNT(*) FILTER (WHERE balance > 100000000000000 AND balance <= 1000000000000000)::bigint AS b5, \
+            COUNT(*) FILTER (WHERE balance > 1000000000000000 AND balance <= 10000000000000000)::bigint AS b6, \
+            COUNT(*) FILTER (WHERE balance > 10000000000000000 AND balance <= 100000000000000000)::bigint AS b7, \
+            COUNT(*) FILTER (WHERE balance > 100000000000000000)::bigint AS b8 \
+         FROM addresses \
+         WHERE visible = true AND balance > 0",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    let labels: [i64; 9] = [
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+        10_000_000_000,
     ];
+    let cols = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7", "b8"];
     let mut out = Vec::with_capacity(9);
     let mut cumulative = 0i64;
-    for (low_ckb, high_ckb, label) in bounds {
-        let low_sh = BigDecimal::from((low_ckb as i128) * 100_000_000);
-        let cnt: i64 = if let Some(h) = high_ckb {
-            let high_sh = BigDecimal::from((h as i128) * 100_000_000);
-            sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM addresses \
-                 WHERE visible = true AND balance > $1 AND balance <= $2",
-            )
-            .bind(&low_sh)
-            .bind(&high_sh)
-            .fetch_one(pool)
-            .await?
-        } else {
-            sqlx::query_scalar(
-                "SELECT COUNT(*)::bigint FROM addresses WHERE visible = true AND balance > $1",
-            )
-            .bind(&low_sh)
-            .fetch_one(pool)
-            .await?
-        };
+    for (label, col) in labels.into_iter().zip(cols) {
+        let cnt: i64 = row.try_get(col)?;
         cumulative += cnt;
         out.push(json!([label, cnt, cumulative]));
     }
@@ -1605,48 +1630,59 @@ async fn compute_ckb_hodl_wave(pool: &PgPool, cfg: &Config, t_ms: i64) -> Result
         ("latest_day", Some(d1_ms), t_ms - 1, None),
     ];
 
+    // Compute all 8 age buckets in ONE single pass over `cell_outputs_live` + ONE single pass over
+    // `cell_outputs_dead` (`consumed_block_timestamp >= t_ms` via `cell_outputs_dead_consumed_block_timestamp_idx`)
+    // instead of 8 separate pairs of scans (11.5s on Testnet).
+    let row = sqlx::query(
+        "SELECT \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp <= $1), 0)::text AS b0, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $2 AND $3), 0)::text AS b1, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $4 AND $5), 0)::text AS b2, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $6 AND $7), 0)::text AS b3, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $8 AND $9), 0)::text AS b4, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $10 AND $11), 0)::text AS b5, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $12 AND $13), 0)::text AS b6, \
+            COALESCE(SUM(capacity) FILTER (WHERE block_timestamp BETWEEN $14 AND $15), 0)::text AS b7 \
+         FROM ( \
+            SELECT capacity, block_timestamp FROM cell_outputs \
+            WHERE status = 0 AND block_timestamp <= $15 \
+            UNION ALL \
+            SELECT capacity, block_timestamp FROM cell_outputs \
+            WHERE status = 1 AND consumed_block_timestamp >= $16 AND block_timestamp <= $15 \
+         ) u",
+    )
+    .bind(BigDecimal::from(y3_ms - 1))
+    .bind(BigDecimal::from(y3_ms))
+    .bind(BigDecimal::from(y1_ms - 1))
+    .bind(BigDecimal::from(y1_ms))
+    .bind(BigDecimal::from(m6_ms - 1))
+    .bind(BigDecimal::from(m6_ms))
+    .bind(BigDecimal::from(m3_ms - 1))
+    .bind(BigDecimal::from(m3_ms))
+    .bind(BigDecimal::from(m1_ms - 1))
+    .bind(BigDecimal::from(m1_ms))
+    .bind(BigDecimal::from(w1_ms - 1))
+    .bind(BigDecimal::from(w1_ms))
+    .bind(BigDecimal::from(d1_ms - 1))
+    .bind(BigDecimal::from(d1_ms))
+    .bind(BigDecimal::from(t_ms - 1))
+    .bind(BigDecimal::from(t_ms))
+    .fetch_one(pool)
+    .await?;
+
+    let cols = ["b0", "b1", "b2", "b3", "b4", "b5", "b6", "b7"];
     let mut map = serde_json::Map::new();
     let mut total_shannons: i128 = 0;
 
-    for (key, from_opt, to_ms, gate_ms) in buckets {
+    for ((key, _from_opt, _to_ms, gate_ms), col) in buckets.into_iter().zip(cols) {
         if let Some(boundary) = gate_ms {
             if genesis_ts > boundary {
                 map.insert(key.to_string(), json!(0.0));
                 continue;
             }
         }
-        let shannons = if let Some(from_ms) = from_opt {
-            let s: String = sqlx::query_scalar(
-                "SELECT ( \
-                    COALESCE((SELECT SUM(capacity) FROM cell_outputs \
-                              WHERE status = 0 AND block_timestamp BETWEEN $1 AND $2), 0) + \
-                    COALESCE((SELECT SUM(capacity) FROM cell_outputs \
-                              WHERE status = 1 AND block_timestamp BETWEEN $1 AND $2 \
-                                AND consumed_block_timestamp >= $3), 0) \
-                 )::text",
-            )
-            .bind(BigDecimal::from(from_ms))
-            .bind(BigDecimal::from(to_ms))
-            .bind(BigDecimal::from(t_ms))
-            .fetch_one(pool)
-            .await?;
-            parse_i128_decimal(&s).unwrap_or(0)
-        } else {
-            let s: String = sqlx::query_scalar(
-                "SELECT ( \
-                    COALESCE((SELECT SUM(capacity) FROM cell_outputs \
-                              WHERE status = 0 AND block_timestamp <= $1), 0) + \
-                    COALESCE((SELECT SUM(capacity) FROM cell_outputs \
-                              WHERE status = 1 AND block_timestamp <= $1 \
-                                AND consumed_block_timestamp >= $2), 0) \
-                 )::text",
-            )
-            .bind(BigDecimal::from(to_ms))
-            .bind(BigDecimal::from(t_ms))
-            .fetch_one(pool)
-            .await?;
-            parse_i128_decimal(&s).unwrap_or(0)
-        };
+        let s: String = row.try_get(col)?;
+        let shannons = parse_i128_decimal(&s).unwrap_or(0);
         total_shannons += shannons;
         let ckb = (BigDecimal::from(shannons) / BigDecimal::from(100_000_000i64))
             .with_scale(8)
