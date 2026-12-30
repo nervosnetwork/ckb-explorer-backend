@@ -1,5 +1,5 @@
 use crate::block_syncer::contracts::apply_contracts;
-use crate::block_syncer::dao::{apply_dao, compute_withdrawing_cell_interest};
+use crate::block_syncer::dao::{apply_dao, compute_withdrawing_cell_interest, ensure_dao_contract};
 use crate::block_syncer::delta::{
     apply_address_deltas, apply_table_record_counts, AddressDelta, BlockSyncOutcome,
     ConsumedCellInfo, CreatedCellInfo, Direction, CELL_STATUS_DEAD, CELL_STATUS_LIVE,
@@ -17,7 +17,8 @@ use crate::cell_classifier::{cal_cell_min_capacity, parse_udt_amount, CellClassi
 use crate::ckb_rpc::CkbSyncRpc;
 use crate::codecs::{
     base_reward, block_serialized_size_without_uncle_proposals, compact_to_difficulty,
-    encode_ckb_array_hash, parse_cellbase_witness, parse_ckb_node_version, parse_epoch_u64,
+    decode_hex_bytea, encode_ckb_array_hash, parse_cellbase_witness, parse_ckb_node_version,
+    parse_epoch_u64,
 };
 use crate::tx_parser::{hash_type_byte, parse_script, ParsedScript, SYSTEM_TX_HASH};
 use anyhow::{anyhow, Context, Result};
@@ -40,6 +41,8 @@ pub struct PrefetchedBlockData {
 }
 
 /// Fetch a block and its required auxiliary RPC metadata (median time, cycles, epoch, target economic state).
+/// Propagates all RPC transport/protocol errors so transient hiccups trigger a clean retry instead of
+/// committing corrupted zero/NULL fields.
 pub async fn prefetch_block_data<R: CkbSyncRpc>(
     rpc: &R,
     conn: &mut PgConnection,
@@ -51,45 +54,60 @@ pub async fn prefetch_block_data<R: CkbSyncRpc>(
     let epoch_raw = u64::from(block.header.inner.epoch);
     let (epoch_num, _epoch_idx, epoch_len) = parse_epoch_u64(epoch_raw);
 
-    let epoch_view = if epoch_raw == 0 || epoch_len == 0 || block_num >= 12 {
-        rpc.get_epoch_by_number(epoch_num).await.ok().flatten()
-    } else {
-        None
-    };
-
-    let median_timestamp = rpc
-        .get_block_median_time(&block_hash_hex)
-        .await
-        .ok()
-        .flatten()
-        .unwrap_or(0) as i64;
-
-    let cycles = if block.transactions.len() > 1 {
-        rpc.get_block_cycles(&block_hash_hex).await.ok().flatten()
-    } else {
-        None
-    };
-
     // Target block for reward issuance is `number - (proposal_window + 1)` (i.e., `number - 11`).
     let target_block_num = (block_num as i64) - (cfg.proposal_window as i64) - 1;
-    let target_economic_state = if target_block_num >= 1 {
+    let target_hash_hex: Option<String> = if target_block_num >= 1 {
         let target_hash_bytes: Option<Vec<u8>> =
             sqlx::query_scalar("SELECT block_hash FROM blocks WHERE number = $1 LIMIT 1")
                 .bind(target_block_num)
                 .fetch_optional(&mut *conn)
                 .await?;
-        if let Some(th_bytes) = target_hash_bytes {
-            let th_hex = format!("0x{}", hex::encode(&th_bytes));
-            match rpc.get_block_economic_state(&th_hex).await {
-                Ok(Some(es)) => Some((target_block_num, es)),
-                _ => None,
-            }
-        } else {
-            None
-        }
+        target_hash_bytes.map(|b| format!("0x{}", hex::encode(&b)))
     } else {
         None
     };
+
+    let need_epoch = epoch_raw == 0 || epoch_len == 0 || block_num >= 12;
+    let need_cycles = block.transactions.len() > 1;
+
+    let epoch_fut = async {
+        if need_epoch {
+            rpc.get_epoch_by_number(epoch_num)
+                .await
+                .with_context(|| format!("get_epoch_by_number({epoch_num}) failed"))
+        } else {
+            Ok(None)
+        }
+    };
+    let median_fut = async {
+        rpc.get_block_median_time(&block_hash_hex)
+            .await
+            .with_context(|| format!("get_block_median_time({block_hash_hex}) failed"))
+    };
+    let cycles_fut = async {
+        if need_cycles {
+            rpc.get_block_cycles(&block_hash_hex)
+                .await
+                .with_context(|| format!("get_block_cycles({block_hash_hex}) failed"))
+        } else {
+            Ok(None)
+        }
+    };
+    let econ_fut = async {
+        if let Some(th_hex) = target_hash_hex.as_deref() {
+            let es = rpc
+                .get_block_economic_state(th_hex)
+                .await
+                .with_context(|| format!("get_block_economic_state({th_hex}) failed"))?;
+            Ok(es.map(|e| (target_block_num, e)))
+        } else {
+            Ok(None)
+        }
+    };
+
+    let (epoch_view, median_ts_opt, cycles, target_economic_state) =
+        tokio::try_join!(epoch_fut, median_fut, cycles_fut, econ_fut)?;
+    let median_timestamp = median_ts_opt.unwrap_or(0) as i64;
 
     Ok(PrefetchedBlockData {
         block,
@@ -162,7 +180,14 @@ pub async fn apply_block(
 
     let mut cell_consumed: i64 = 0;
     let mut total_cell_capacity: i128 = 0;
-    for tx in &block.transactions {
+    for (tx_idx, tx) in block.transactions.iter().enumerate() {
+        if tx.inner.outputs.len() != tx.inner.outputs_data.len() {
+            return Err(anyhow!(
+                "block {block_num} tx {tx_idx}: outputs.len() ({}) != outputs_data.len() ({})",
+                tx.inner.outputs.len(),
+                tx.inner.outputs_data.len()
+            ));
+        }
         for (out, data) in tx.inner.outputs.iter().zip(tx.inner.outputs_data.iter()) {
             cell_consumed = cell_consumed.saturating_add(cal_cell_min_capacity(
                 out.lock.args.as_bytes().len(),
@@ -196,7 +221,11 @@ pub async fn apply_block(
         prev_ts.map(|pt| timestamp - pt).unwrap_or(0)
     };
 
-    // 1. Insert `blocks` row.
+    // 1. Insert `blocks` row (`extension` is a jsonb column storing `"0x..."` hex string or NULL).
+    let extension_json: Option<serde_json::Value> = block
+        .extension
+        .as_ref()
+        .map(|e| serde_json::Value::String(format!("0x{}", hex::encode(e.as_bytes()))));
     let block_id: i64 = sqlx::query_scalar(
         "INSERT INTO blocks \
             (block_hash, number, parent_hash, timestamp, transactions_root, proposals_hash, \
@@ -205,10 +234,10 @@ pub async fn apply_block(
              secondary_reward, total_transaction_fee, ckb_transactions_count, total_cell_capacity, \
              dao, epoch, start_number, length, compact_target, difficulty, nonce, block_time, \
              block_size, median_timestamp, reward_status, received_tx_fee, received_tx_fee_status, \
-             target_block_reward_status, live_cell_changes, ckb_node_version, created_at, updated_at) \
+             target_block_reward_status, live_cell_changes, ckb_node_version, extension, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18, \
                  0, 0, $19, $20, $21, $22, $23, $24, $25, $26, $27, $28, $29, $30, $31, 0, $32, \
-                 $33, 0, $34, NOW(), NOW()) \
+                 $33, 0, $34, $35, NOW(), NOW()) \
          RETURNING id",
     )
     .bind(&block_hash_bytes)
@@ -253,9 +282,14 @@ pub async fn apply_block(
     .bind(RECEIVED_TX_FEE_PENDING)
     .bind(REWARD_STATUS_PENDING)
     .bind(ckb_node_version.as_deref())
+    .bind(&extension_json)
     .fetch_one(&mut *db_tx)
     .await
     .with_context(|| format!("failed to insert block {block_num}"))?;
+
+    if block_num == 0 {
+        let _ = ensure_dao_contract(&mut db_tx).await?;
+    }
 
     // 2. Insert `uncle_blocks`.
     for uncle in &block.uncles {
@@ -637,11 +671,12 @@ pub async fn apply_block(
                         COALESCE(co.occupied_capacity, 0)::bigint AS occupied_capacity, \
                         COALESCE(co.cell_type, 0) AS cell_type, co.address_id::bigint AS address_id, \
                         co.lock_script_id, co.type_script_id, co.type_hash, co.data_hash, \
-                        COALESCE(co.dao, '') AS dao, \
+                        COALESCE(co.dao, b.dao, '') AS dao, \
                         ls.code_hash AS lock_code_hash, COALESCE(ls.hash_type, 'type') AS lock_hash_type, \
                         ts.code_hash AS type_code_hash, ts.hash_type AS type_hash_type, ts.args AS type_args, \
                         cd.data AS cell_data \
                  FROM cell_outputs co \
+                 LEFT JOIN blocks b ON b.id = co.block_id \
                  LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
                  LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
                  LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
@@ -673,13 +708,7 @@ pub async fn apply_block(
             let type_hash: Option<String> = prev_row.try_get("type_hash")?;
             let data_hash_hex = prev_row
                 .try_get::<Option<Vec<u8>>, _>("data_hash")?
-                .map(|b| {
-                    if b.starts_with(b"0x") {
-                        String::from_utf8(b.clone()).unwrap_or_else(|_| format!("0x{}", hex::encode(&b)))
-                    } else {
-                        format!("0x{}", hex::encode(&b))
-                    }
-                });
+                .map(|b| decode_hex_bytea(&b));
             let prev_dao: String = prev_row.try_get("dao")?;
             let lock_code_hash_hex = prev_row
                 .try_get::<Option<Vec<u8>>, _>("lock_code_hash")?
@@ -753,42 +782,54 @@ pub async fn apply_block(
         }
     }
 
-    // 9. Resolve and insert `cell_dependencies`.
+    // 9. Resolve and insert `cell_dependencies` (with per-block memoization).
+    let mut dep_cell_cache: HashMap<(Vec<u8>, i32), i64> = HashMap::new();
     for (tx_index, tx) in block.transactions.iter().enumerate() {
         let tx_id = tx_ids[tx_index];
         for cd in &tx.inner.cell_deps {
-            let dep_hash_bytes = cd.out_point.tx_hash.as_bytes();
+            let dep_hash_bytes = cd.out_point.tx_hash.as_bytes().to_vec();
             let dep_idx = u32::from(cd.out_point.index) as i32;
             let dep_type = match cd.dep_type {
                 DepType::Code => 0i32,
                 DepType::DepGroup => 1i32,
             };
-            let contract_cell_id: Option<i64> = sqlx::query_scalar(
-                "SELECT id FROM cell_outputs \
-                 WHERE tx_hash = $1 AND cell_index = $2 AND status IN (0, 1) \
-                 ORDER BY status ASC LIMIT 1",
-            )
-            .bind(dep_hash_bytes)
-            .bind(dep_idx)
-            .fetch_optional(&mut *db_tx)
-            .await?;
-            if let Some(ccid) = contract_cell_id {
-                sqlx::query(
-                    "INSERT INTO cell_dependencies \
-                        (ckb_transaction_id, dep_type, contract_cell_id, block_number, tx_index, \
-                         contract_analyzed, is_used) \
-                     VALUES ($1, $2, $3, $4, $5, false, true) \
-                     ON CONFLICT (ckb_transaction_id, contract_cell_id, dep_type) DO NOTHING",
+            let cache_key = (dep_hash_bytes.clone(), dep_idx);
+            let ccid = if let Some(&cached) = dep_cell_cache.get(&cache_key) {
+                cached
+            } else {
+                let contract_cell_id: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM cell_outputs \
+                     WHERE tx_hash = $1 AND cell_index = $2 AND status IN (0, 1) \
+                     ORDER BY status ASC LIMIT 1",
                 )
-                .bind(tx_id)
-                .bind(dep_type)
-                .bind(ccid)
-                .bind(block_num)
-                .bind(tx_index as i32)
-                .execute(&mut *db_tx)
-                .await
-                .context("failed to insert cell_dependency")?;
-            }
+                .bind(&dep_hash_bytes)
+                .bind(dep_idx)
+                .fetch_optional(&mut *db_tx)
+                .await?;
+                let Some(found) = contract_cell_id else {
+                    return Err(anyhow!(
+                        "missing cell_dep 0x{}:{dep_idx} in block {block_num} tx {tx_index}",
+                        hex::encode(&dep_hash_bytes)
+                    ));
+                };
+                dep_cell_cache.insert(cache_key, found);
+                found
+            };
+            sqlx::query(
+                "INSERT INTO cell_dependencies \
+                    (ckb_transaction_id, dep_type, contract_cell_id, block_number, tx_index, \
+                     contract_analyzed, is_used) \
+                 VALUES ($1, $2, $3, $4, $5, false, true) \
+                 ON CONFLICT (ckb_transaction_id, contract_cell_id, dep_type) DO NOTHING",
+            )
+            .bind(tx_id)
+            .bind(dep_type)
+            .bind(ccid)
+            .bind(block_num)
+            .bind(tx_index as i32)
+            .execute(&mut *db_tx)
+            .await
+            .context("failed to insert cell_dependency")?;
         }
     }
 
@@ -904,7 +945,7 @@ pub async fn apply_block(
         let (capacity_involved, tx_fee) = if is_cellbase {
             (None, 0i64)
         } else {
-            let fee = (in_cap_sum + dao_interest_sum - out_cap_sum).max(0) as i64;
+            let fee = (in_cap_sum + dao_interest_sum - out_cap_sum) as i64;
             (Some(BigDecimal::from(in_cap_sum)), fee)
         };
         total_tx_fee += tx_fee as i128;
@@ -1057,8 +1098,8 @@ pub async fn apply_block(
     // 19. Update `table_record_counts`.
     apply_table_record_counts(&mut db_tx, normal_tx_count, Direction::Forward).await?;
 
-    // 20. Upsert `epoch_statistics` immediately upon epoch completion.
-    if epoch_len > 0 && (block_num as u64) == epoch_start + epoch_len - 1 {
+    // 20. Upsert `epoch_statistics` immediately upon epoch completion (epoch > 0, matching Ruby).
+    if epoch_num > 0 && epoch_len > 0 && (block_num as u64) == epoch_start + epoch_len - 1 {
         let _ = maybe_upsert_epoch_statistic(&mut db_tx, epoch_num as i64, epoch_len as i64).await?;
     }
 
@@ -1171,19 +1212,37 @@ async fn upsert_lock_script(
     if let Some(&id) = cache.get(&ls.script_hash_hex) {
         return Ok(id);
     }
-    let id: i64 = sqlx::query_scalar(
+    if let Some(existing) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM lock_scripts WHERE script_hash = $1 LIMIT 1",
+    )
+    .bind(&ls.script_hash_hex)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    {
+        cache.insert(ls.script_hash_hex.clone(), existing);
+        return Ok(existing);
+    }
+    let inserted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO lock_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, NOW(), NOW()) \
-         ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
+         ON CONFLICT (script_hash) DO NOTHING \
          RETURNING id",
     )
     .bind(&ls.args_hex)
     .bind(&ls.code_hash_bytes)
     .bind(&ls.hash_type)
     .bind(&ls.script_hash_hex)
-    .fetch_one(&mut **db_tx)
+    .fetch_optional(&mut **db_tx)
     .await
-    .context("failed to upsert lock_script")?;
+    .context("failed to insert lock_script")?;
+    let id = match inserted {
+        Some(id) => id,
+        None => sqlx::query_scalar("SELECT id FROM lock_scripts WHERE script_hash = $1 LIMIT 1")
+            .bind(&ls.script_hash_hex)
+            .fetch_one(&mut **db_tx)
+            .await
+            .context("failed to load lock_script after conflict")?,
+    };
     cache.insert(ls.script_hash_hex.clone(), id);
     Ok(id)
 }
@@ -1196,19 +1255,37 @@ async fn upsert_type_script(
     if let Some(&id) = cache.get(&ts.script_hash_hex) {
         return Ok(id);
     }
-    let id: i64 = sqlx::query_scalar(
+    if let Some(existing) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM type_scripts WHERE script_hash = $1 LIMIT 1",
+    )
+    .bind(&ts.script_hash_hex)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    {
+        cache.insert(ts.script_hash_hex.clone(), existing);
+        return Ok(existing);
+    }
+    let inserted: Option<i64> = sqlx::query_scalar(
         "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, NOW(), NOW()) \
-         ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
+         ON CONFLICT (script_hash) DO NOTHING \
          RETURNING id",
     )
     .bind(&ts.args_hex)
     .bind(&ts.code_hash_bytes)
     .bind(&ts.hash_type)
     .bind(&ts.script_hash_hex)
-    .fetch_one(&mut **db_tx)
+    .fetch_optional(&mut **db_tx)
     .await
-    .context("failed to upsert type_script")?;
+    .context("failed to insert type_script")?;
+    let id = match inserted {
+        Some(id) => id,
+        None => sqlx::query_scalar("SELECT id FROM type_scripts WHERE script_hash = $1 LIMIT 1")
+            .bind(&ts.script_hash_hex)
+            .fetch_one(&mut **db_tx)
+            .await
+            .context("failed to load type_script after conflict")?,
+    };
     cache.insert(ts.script_hash_hex.clone(), id);
     Ok(id)
 }
@@ -1223,6 +1300,21 @@ async fn upsert_address(
 ) -> Result<i64> {
     if let Some(&id) = cache.get(lock_hash_hex) {
         return Ok(id);
+    }
+    if let Some(row) = sqlx::query(
+        "SELECT id, lock_script_id, block_timestamp FROM addresses WHERE lock_hash = $1 LIMIT 1",
+    )
+    .bind(lock_hash_hex.as_bytes())
+    .fetch_optional(&mut **db_tx)
+    .await?
+    {
+        let existing_id: i64 = row.try_get("id")?;
+        let ls_id: Option<i64> = row.try_get("lock_script_id")?;
+        let bts: Option<i64> = row.try_get("block_timestamp")?;
+        if ls_id.is_some() && bts.is_some() {
+            cache.insert(lock_hash_hex.to_string(), existing_id);
+            return Ok(existing_id);
+        }
     }
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO addresses (address_hash, lock_hash, lock_script_id, block_timestamp, created_at, updated_at) \

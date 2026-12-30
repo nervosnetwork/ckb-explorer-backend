@@ -23,4 +23,3 @@ hex.workspace = true
 k256.workspace = true
 blake2b_simd.workspace = true
 sha2.workspace = true
-rand_core.workspace = true

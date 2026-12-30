@@ -1,16 +1,24 @@
 use anyhow::{Context, Result};
-use bigdecimal::BigDecimal;
+use bigdecimal::{BigDecimal, RoundingMode, ToPrimitive};
 use ckb_explorer_core::Config;
 use sqlx::{PgConnection, Postgres, Row, Transaction};
 
-/// Upsert `epoch_statistics` for `epoch_number` if all blocks of the epoch are present.
+/// Format a `BigDecimal` ratio to Ruby-compatible precision (max 18 fractional digits, stripped trailing zeros)
+/// instead of Rust `BigDecimal`'s default 100-digit division output.
+fn format_ratio(bd: BigDecimal) -> String {
+    bd.with_scale_round(18, RoundingMode::HalfUp)
+        .normalized()
+        .to_plain_string()
+}
+
+/// Upsert `epoch_statistics` for `epoch_number` (> 0) if all blocks of the epoch are present.
 /// Exact parity with `Charts::EpochStatisticGenerator` and `EpochStatistic#reset!`.
 pub async fn maybe_upsert_epoch_statistic(
     db_tx: &mut Transaction<'_, Postgres>,
     epoch_number: i64,
     epoch_length: i64,
 ) -> Result<bool> {
-    if epoch_length <= 0 {
+    if epoch_number <= 0 || epoch_length <= 0 {
         return Ok(false);
     }
     let block_count: i64 =
@@ -52,17 +60,14 @@ pub async fn maybe_upsert_epoch_statistic(
         .map(|d| d.with_scale(0).to_string())
         .unwrap_or_else(|| "0".to_string());
     let uncle_rate = if block_count > 0 {
-        (BigDecimal::from(total_uncles) / BigDecimal::from(block_count)).to_plain_string()
+        format_ratio(BigDecimal::from(total_uncles) / BigDecimal::from(block_count))
     } else {
         "0".to_string()
     };
     let hash_rate = if epoch_time > 0 {
         difficulty
             .as_ref()
-            .map(|d| {
-                ((d * BigDecimal::from(epoch_length)) / BigDecimal::from(epoch_time))
-                    .to_plain_string()
-            })
+            .map(|d| format_ratio((d * BigDecimal::from(epoch_length)) / BigDecimal::from(epoch_time)))
             .unwrap_or_else(|| "0".to_string())
     } else {
         "0".to_string()
@@ -178,8 +183,10 @@ pub async fn refresh_light_statistic_infos(conn: &mut PgConnection, cfg: &Config
         .bind(tip_number)
         .fetch_one(&mut *conn)
         .await?;
-        let total_ms = (tpm_ts[0] - tpm_ts[1]) as f64;
-        Some(((tx_cnt as f64) / (total_ms / 60_000.0)).trunc() as i64)
+        let total_ms = tpm_ts[0] - tpm_ts[1];
+        let per_min = (BigDecimal::from(tx_cnt) * BigDecimal::from(60_000i64))
+            / BigDecimal::from(total_ms);
+        per_min.with_scale_round(0, RoundingMode::Down).to_i64()
     } else {
         None
     };

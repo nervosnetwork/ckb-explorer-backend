@@ -113,30 +113,44 @@ pub async fn run_cota_step<C: CotaRpcClient>(
     }
 
     // Verify aggregator health (`get_aggregator_info`) before fetching blocks.
+    // CoTA Aggregator returns JSON integers (or numeric strings); fail closed if any field is missing
+    // or out of sync!
     let info = client.call("get_aggregator_info", json!([])).await?;
-    let idx_n = info.get("indexer_block_number").and_then(|v| v.as_str());
-    let node_n = info.get("node_block_number").and_then(|v| v.as_str());
-    let sync_n = info.get("syncer_block_number").and_then(|v| v.as_str());
-    if idx_n != node_n || node_n != sync_n {
-        tracing::warn!(
-            indexer = ?idx_n,
-            node = ?node_n,
-            syncer = ?sync_n,
-            "CoTA aggregator syncers out of sync; backing off"
-        );
-        return Ok(CotaStepOutcome::AggregatorLagging);
+    let parse_blk = |k: &str| -> Option<u64> {
+        info.get(k)
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok())))
+    };
+    let idx_n = parse_blk("indexer_block_number");
+    let node_n = parse_blk("node_block_number");
+    let sync_n = parse_blk("syncer_block_number");
+    match (idx_n, node_n, sync_n) {
+        (Some(a), Some(b), Some(c)) if a == b && b == c => {}
+        _ => {
+            tracing::warn!(
+                indexer = ?idx_n,
+                node = ?node_n,
+                syncer = ?sync_n,
+                "CoTA aggregator syncers out of sync or missing block numbers; backing off"
+            );
+            return Ok(CotaStepOutcome::AggregatorLagging);
+        }
     }
 
     let end_block = (last_block + max_blocks).min(tip);
     let mut processed = 0usize;
 
     for block_num in (last_block + 1)..=end_block {
-        // Quick DB check: only query CoTA Aggregator if this block contains cota_registry (9) or cota_regular (10) cells.
+        // Quick DB check: query CoTA Aggregator if this block contains cota_registry (9) or cota_regular (10)
+        // cells in EITHER outputs OR inputs.
         let has_cota: bool = sqlx::query_scalar(
             "SELECT EXISTS( \
                 SELECT 1 FROM cell_outputs co \
                 JOIN ckb_transactions ct ON ct.id = co.ckb_transaction_id \
                 WHERE ct.block_number = $1 AND ct.tx_status = 2 AND co.cell_type IN (9, 10) \
+             ) OR EXISTS( \
+                SELECT 1 FROM cell_inputs ci \
+                JOIN ckb_transactions ct ON ct.id = ci.ckb_transaction_id \
+                WHERE ct.block_number = $1 AND ct.tx_status = 2 AND ci.cell_type IN (9, 10) \
              )",
         )
         .bind(block_num)
@@ -195,12 +209,26 @@ async fn import_cota_transactions<C: CotaRpcClient>(
         let Some(tx_hash_hex) = t.get("tx_hash").and_then(|v| v.as_str()) else {
             continue;
         };
-        let tx_type = t.get("tx_type").and_then(|v| v.as_str()).unwrap_or("transfer");
+        let tx_type = t
+            .get("type")
+            .or_else(|| t.get("tx_type"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("transfer");
         let from_addr_str = t.get("from").and_then(|v| v.as_str());
         let to_addr_str = t.get("to").and_then(|v| v.as_str());
 
-        let coll_id = find_or_create_cota_collection(&mut db_tx, client, cota_id).await?;
-        touched_collections.insert(coll_id);
+        let Ok(tx_hash_bytes) = hex::decode(tx_hash_hex.trim_start_matches("0x")) else {
+            continue;
+        };
+        let ckb_tx_id: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM ckb_transactions WHERE tx_hash = $1 AND tx_status = 2 LIMIT 1",
+        )
+        .bind(&tx_hash_bytes)
+        .fetch_optional(&mut *db_tx)
+        .await?;
+        let Some(ckb_tx_id) = ckb_tx_id else {
+            continue;
+        };
 
         let Some(token_id_bd) = hex_to_bigdecimal(token_index_hex) else {
             continue;
@@ -216,6 +244,18 @@ async fn import_cota_transactions<C: CotaRpcClient>(
             None
         };
 
+        let coll_id = find_or_create_cota_collection(&mut db_tx, client, cota_id).await?;
+        touched_collections.insert(coll_id);
+
+        let coll_id_i32 = i32::try_from(coll_id).context("token_collections.id overflows i32")?;
+        let ckb_tx_id_i32 = i32::try_from(ckb_tx_id).context("ckb_transactions.id overflows i32")?;
+        let to_id_i32 = to_id
+            .map(|id| i32::try_from(id).context("addresses.id overflows i32"))
+            .transpose()?;
+        let from_id_i32 = from_id
+            .map(|id| i32::try_from(id).context("addresses.id overflows i32"))
+            .transpose()?;
+
         let item_id: i64 = sqlx::query_scalar(
             "INSERT INTO token_items (collection_id, token_id, owner_id, status, created_at, updated_at) \
              VALUES ($1, $2, $3, 1, NOW(), NOW()) \
@@ -225,30 +265,18 @@ async fn import_cota_transactions<C: CotaRpcClient>(
                 updated_at = NOW() \
              RETURNING id",
         )
-        .bind(coll_id as i32)
+        .bind(coll_id_i32)
         .bind(&token_id_bd)
-        .bind(to_id.map(|id| id as i32))
+        .bind(to_id_i32)
         .fetch_one(&mut *db_tx)
         .await?;
 
-        let Ok(tx_hash_bytes) = hex::decode(tx_hash_hex.trim_start_matches("0x")) else {
-            continue;
-        };
-        let ckb_tx_id: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM ckb_transactions WHERE tx_hash = $1 AND tx_status = 2 LIMIT 1",
-        )
-        .bind(&tx_hash_bytes)
-        .fetch_optional(&mut *db_tx)
-        .await?;
-        let Some(ckb_tx_id) = ckb_tx_id else {
-            continue;
-        };
-
+        let item_id_i32 = i32::try_from(item_id).context("token_items.id overflows i32")?;
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM token_transfers WHERE item_id = $1 AND transaction_id = $2)",
         )
-        .bind(item_id as i32)
-        .bind(ckb_tx_id as i32)
+        .bind(item_id_i32)
+        .bind(ckb_tx_id_i32)
         .fetch_one(&mut *db_tx)
         .await?;
 
@@ -258,10 +286,10 @@ async fn import_cota_transactions<C: CotaRpcClient>(
                 "INSERT INTO token_transfers (item_id, from_id, to_id, transaction_id, action, created_at, updated_at) \
                  VALUES ($1, $2, $3, $4, $5, NOW(), NOW())",
             )
-            .bind(item_id as i32)
-            .bind(from_id.map(|id| id as i32))
-            .bind(to_id.map(|id| id as i32))
-            .bind(ckb_tx_id as i32)
+            .bind(item_id_i32)
+            .bind(from_id_i32)
+            .bind(to_id_i32)
+            .bind(ckb_tx_id_i32)
             .bind(action)
             .execute(&mut *db_tx)
             .await?;
@@ -303,11 +331,11 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
     let define_info = client
         .call("get_define_info", json!({ "cota_id": cota_id }))
         .await
-        .unwrap_or(Value::Null);
+        .with_context(|| format!("CoTA get_define_info({cota_id}) failed"))?;
     let issuer_info = client
         .call("get_issuer_info_by_cota_id", json!({ "cota_id": cota_id }))
         .await
-        .unwrap_or(Value::Null);
+        .with_context(|| format!("CoTA get_issuer_info_by_cota_id({cota_id}) failed"))?;
 
     let name = define_info
         .get("name")
@@ -341,7 +369,7 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
     // Best-effort mint cell lookup via get_history_transactions (mirrors FetchCotaWorker#find_cell_id)
     let mut cell_id: Option<i32> = None;
     let mut type_script_id: Option<i32> = None;
-    for page in 0..10 {
+    for page in 0..100 {
         let Ok(hist) = client
             .call(
                 "get_history_transactions",
@@ -362,10 +390,12 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
         if arr.is_empty() {
             break;
         }
-        if let Some(mint) = arr
-            .iter()
-            .find(|x| x.get("tx_type").and_then(|v| v.as_str()) == Some("mint"))
-        {
+        if let Some(mint) = arr.iter().find(|x| {
+            x.get("type")
+                .or_else(|| x.get("tx_type"))
+                .and_then(|v| v.as_str())
+                == Some("mint")
+        }) {
             if let Some(th) = mint.get("tx_hash").and_then(|v| v.as_str()) {
                 if let Ok(raw) = hex::decode(th.trim_start_matches("0x")) {
                     if let Some(row) = sqlx::query(
@@ -435,23 +465,51 @@ async fn find_or_create_address_by_hash(
         return Ok(Some(id));
     }
 
-    let hrp = addr.split_once('1').map(|(h, _)| h).unwrap_or(if is_mainnet { "ckb" } else { "ckt" });
-    let ckb2021 = bech32_decode(addr)
-        .and_then(|p| payload_script_for_hrp(hrp, &p))
-        .and_then(|(ch, ht, args)| {
-            let arr: [u8; 32] = ch.try_into().ok()?;
-            Some(ckb2021_address(&arr, ht, &args, is_mainnet))
-        })
-        .unwrap_or_else(|| addr.to_string());
+    let hrp = addr
+        .split_once('1')
+        .map(|(h, _)| h)
+        .unwrap_or(if is_mainnet { "ckb" } else { "ckt" });
+    let decoded_script = bech32_decode(addr).and_then(|p| payload_script_for_hrp(hrp, &p));
+
+    let (ckb2021, lock_script_id) = if let Some((ch, ht, args)) = decoded_script {
+        let arr: [u8; 32] = ch.as_slice().try_into().unwrap_or([0u8; 32]);
+        let full_addr = ckb2021_address(&arr, ht, &args, is_mainnet);
+        let ht_str = match ht {
+            0 => "data",
+            1 => "type",
+            2 => "data1",
+            4 => "data2",
+            _ => "type",
+        };
+        let args_hex = format!("0x{}", hex::encode(&args));
+        let ls_id: i64 = sqlx::query_scalar(
+            "INSERT INTO lock_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, NOW(), NOW()) \
+             ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
+             RETURNING id",
+        )
+        .bind(&args_hex)
+        .bind(&ch)
+        .bind(ht_str)
+        .bind(&lock_hash)
+        .fetch_one(&mut **db_tx)
+        .await?;
+        (full_addr, Some(ls_id))
+    } else {
+        (addr.to_string(), None)
+    };
 
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO addresses (address_hash, lock_hash, block_timestamp, created_at, updated_at) \
-         VALUES ($1, $2, 0, NOW(), NOW()) \
-         ON CONFLICT (lock_hash) DO UPDATE SET updated_at = NOW() \
+        "INSERT INTO addresses (address_hash, lock_hash, lock_script_id, block_timestamp, created_at, updated_at) \
+         VALUES ($1, $2, $3, 0, NOW(), NOW()) \
+         ON CONFLICT (lock_hash) DO UPDATE SET \
+            lock_script_id = COALESCE(addresses.lock_script_id, EXCLUDED.lock_script_id), \
+            updated_at = NOW() \
          RETURNING id",
     )
     .bind(ckb2021.as_bytes())
     .bind(lock_hash.as_bytes())
+    .bind(lock_script_id)
     .fetch_one(&mut **db_tx)
     .await?;
     Ok(Some(id))

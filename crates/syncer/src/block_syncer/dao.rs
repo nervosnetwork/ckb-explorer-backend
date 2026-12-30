@@ -13,7 +13,7 @@ use std::str::FromStr;
 const DAO_CONTRACT_ID: i64 = 1;
 
 /// Ensure singleton `dao_contracts` row (`id = 1`) exists.
-async fn ensure_dao_contract(db_tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
+pub async fn ensure_dao_contract(db_tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
     let existing: Option<i64> = sqlx::query_scalar("SELECT id FROM dao_contracts WHERE id = $1")
         .bind(DAO_CONTRACT_ID)
         .fetch_optional(&mut **db_tx)
@@ -153,15 +153,35 @@ pub async fn apply_dao(
         .await
         .context("failed to mark deposit dao_event consumed")?;
 
+        // Match the corresponding Phase-1 `nervos_dao_withdrawing` output cell in the same tx
+        // so Phase-2 consumption matches reliably by `cell_output_id` even when `input_index != output_index`.
+        let matching_withdrawing_output_id: Option<i64> = created_cells
+            .iter()
+            .find(|o| {
+                o.ckb_transaction_id == cell.spending_tx_id
+                    && o.cell_type == CellType::NervosDaoWithdrawing
+                    && o.cell_index == cell.input_index
+            })
+            .or_else(|| {
+                created_cells.iter().find(|o| {
+                    o.ckb_transaction_id == cell.spending_tx_id
+                        && o.cell_type == CellType::NervosDaoWithdrawing
+                        && o.capacity == cell.capacity
+                        && o.address_id == cell.address_id
+                })
+            })
+            .map(|o| o.id);
+
         let val_bd = BigDecimal::from(cell.capacity);
         sqlx::query(
             "INSERT INTO dao_events \
                 (block_id, ckb_transaction_id, address_id, contract_id, event_type, value, \
-                 status, block_timestamp, cell_index, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, NOW(), NOW()) \
+                 status, block_timestamp, cell_index, cell_output_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NOW(), NOW()) \
              ON CONFLICT (block_id, ckb_transaction_id, cell_index, event_type) DO UPDATE SET \
                 value = EXCLUDED.value, \
                 status = EXCLUDED.status, \
+                cell_output_id = COALESCE(EXCLUDED.cell_output_id, dao_events.cell_output_id), \
                 updated_at = NOW()",
         )
         .bind(block_id)
@@ -173,6 +193,7 @@ pub async fn apply_dao(
         .bind(DAO_STATUS_PROCESSED)
         .bind(&ts_bd)
         .bind(cell.input_index)
+        .bind(matching_withdrawing_output_id)
         .execute(&mut **db_tx)
         .await
         .context("failed to insert withdraw_from_dao event")?;
@@ -187,10 +208,11 @@ pub async fn apply_dao(
         address_deltas.entry(cell.address_id).or_default().interest += interest as i128;
         claimed_delta += interest as i128;
 
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE dao_events \
              SET consumed_transaction_id = $1, consumed_block_timestamp = $2, updated_at = NOW() \
-             WHERE block_id = $3 AND ckb_transaction_id = $4 AND cell_index = $5 AND event_type = $6",
+             WHERE block_id = $3 AND ckb_transaction_id = $4 AND event_type = $6 \
+               AND (cell_output_id = $7 OR (cell_output_id IS NULL AND cell_index = $5))",
         )
         .bind(cell.spending_tx_id)
         .bind(&ts_bd)
@@ -198,9 +220,34 @@ pub async fn apply_dao(
         .bind(cell.prev_tx_id)
         .bind(cell.prev_cell_index)
         .bind(DAO_EVENT_WITHDRAW)
+        .bind(cell.prev_cell_id)
         .execute(&mut **db_tx)
         .await
         .context("failed to mark withdraw dao_event consumed")?;
+
+        if updated.rows_affected() == 0 {
+            // Fallback for legacy Rails withdraw_from_dao rows where cell_output_id IS NULL and input_index != output_index.
+            sqlx::query(
+                "UPDATE dao_events \
+                 SET consumed_transaction_id = $1, consumed_block_timestamp = $2, updated_at = NOW() \
+                 WHERE id = ( \
+                    SELECT id FROM dao_events \
+                    WHERE block_id = $3 AND ckb_transaction_id = $4 AND event_type = $5 \
+                      AND address_id = $6 AND value = $7 AND consumed_transaction_id IS NULL \
+                    ORDER BY id ASC LIMIT 1 \
+                 )",
+            )
+            .bind(cell.spending_tx_id)
+            .bind(&ts_bd)
+            .bind(cell.prev_block_id)
+            .bind(cell.prev_tx_id)
+            .bind(DAO_EVENT_WITHDRAW)
+            .bind(cell.address_id)
+            .bind(BigDecimal::from(cell.capacity))
+            .execute(&mut **db_tx)
+            .await
+            .context("failed to fallback-mark legacy withdraw dao_event consumed")?;
+        }
 
         let val_bd = BigDecimal::from(interest);
         sqlx::query(

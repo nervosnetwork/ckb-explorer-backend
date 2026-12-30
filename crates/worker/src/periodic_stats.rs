@@ -15,16 +15,27 @@ const IGNORED_CKB_ALERT_MSG: &str =
 /// Reads dirty UDTs from BOTH PostgreSQL (`udts.updated_at >= last_run`) and (if `REDIS_URL` is configured)
 /// legacy Redis set `udt_holder_allocation` — eliminating Redis as a required dependency!
 pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Result<usize> {
+    // Capture `run_started_at` BEFORE scanning so any UDT or BTC mapping updated mid-run is picked up next tick.
+    let run_started_at = chrono::Utc::now();
     let mut dirty_hashes: HashSet<String> = HashSet::new();
 
-    // 1. Discover dirty UDTs from PG since last run (or all published xudt/omiga on first run)
+    // 1. Discover dirty UDTs from PG since last run (including UDTs whose holders received new BTC address mappings)
     let last_run = get_watermark_with_updated_at(pool, WATERMARK_HOLDER_ALLOC).await?;
-    let pg_dirty: Vec<String> = if let Some((_, since)) = last_run {
+    let pg_dirty: Vec<String> = if let Some((last_ts, _)) = last_run {
+        let since = chrono::DateTime::from_timestamp(last_ts, 0)
+            .unwrap_or(run_started_at)
+            .naive_utc();
         sqlx::query_scalar(
             "SELECT type_hash FROM udts \
-             WHERE udt_type IN (4, 5, 6) AND published = true AND updated_at >= $1",
+             WHERE udt_type IN (4, 5, 6) AND published = true AND updated_at >= $1 \
+             UNION \
+             SELECT DISTINCT u.type_hash \
+             FROM udts u \
+             JOIN udt_accounts ua ON ua.udt_id = u.id \
+             JOIN bitcoin_address_mappings bam ON bam.ckb_address_id = ua.address_id \
+             WHERE u.udt_type IN (4, 5, 6) AND u.published = true AND bam.updated_at >= $1",
         )
-        .bind(since.naive_utc())
+        .bind(since)
         .fetch_all(pool)
         .await?
     } else {
@@ -81,7 +92,7 @@ pub async fn refresh_udt_holder_allocations(pool: &PgPool, cfg: &Config) -> Resu
     set_watermark(
         pool,
         WATERMARK_HOLDER_ALLOC,
-        chrono::Utc::now().timestamp(),
+        run_started_at.timestamp(),
     )
     .await?;
     Ok(updated)
@@ -224,7 +235,7 @@ pub async fn refresh_bitcoin_statistics(pool: &PgPool) -> Result<()> {
 
     let addr_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM bitcoin_addresses \
-         WHERE created_at BETWEEN to_timestamp($1) AND to_timestamp($2)",
+         WHERE created_at BETWEEN (to_timestamp($1) AT TIME ZONE 'UTC') AND (to_timestamp($2) AT TIME ZONE 'UTC')",
     )
     .bind(start_secs as f64)
     .bind(end_secs as f64)
@@ -233,7 +244,7 @@ pub async fn refresh_bitcoin_statistics(pool: &PgPool) -> Result<()> {
 
     let tx_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*)::bigint FROM bitcoin_transactions \
-         WHERE created_at BETWEEN to_timestamp($1) AND to_timestamp($2)",
+         WHERE created_at BETWEEN (to_timestamp($1) AT TIME ZONE 'UTC') AND (to_timestamp($2) AT TIME ZONE 'UTC')",
     )
     .bind(start_secs as f64)
     .bind(end_secs as f64)
@@ -272,16 +283,31 @@ pub async fn refresh_bitcoin_statistics(pool: &PgPool) -> Result<()> {
 
 /// Hourly refresh of materialized views `average_block_time_by_hour` & `rolling_avg_block_time`
 /// (replaces `AverageBlockTimeGenerator`).
+/// Only falls back to non-concurrent refresh when PostgreSQL reports that the materialized view
+/// is not yet populated (`0A000`/`55000` with `"not populated"`), so timeouts or transient errors
+/// NEVER acquire an `ACCESS EXCLUSIVE` lock blocking live APIs!
 pub async fn refresh_average_block_time_views(pool: &PgPool) -> Result<()> {
     for view in ["average_block_time_by_hour", "rolling_avg_block_time"] {
         let concurrent = format!("REFRESH MATERIALIZED VIEW CONCURRENTLY {view}");
-        if sqlx::query(&concurrent).execute(pool).await.is_err() {
-            // Fallback for unpopulated materialized view on fresh databases
-            let plain = format!("REFRESH MATERIALIZED VIEW {view}");
-            sqlx::query(&plain)
-                .execute(pool)
-                .await
-                .with_context(|| format!("failed to refresh materialized view {view}"))?;
+        if let Err(err) = sqlx::query(&concurrent).execute(pool).await {
+            let is_unpopulated = matches!(
+                &err,
+                sqlx::Error::Database(db_err)
+                    if matches!(db_err.code().as_deref(), Some("0A000") | Some("55000"))
+                        && db_err.message().contains("not populated")
+            );
+            if is_unpopulated {
+                tracing::info!(view, "materialized view unpopulated; running initial non-concurrent refresh");
+                let plain = format!("REFRESH MATERIALIZED VIEW {view}");
+                sqlx::query(&plain)
+                    .execute(pool)
+                    .await
+                    .with_context(|| format!("failed initial refresh of materialized view {view}"))?;
+            } else {
+                return Err(err).with_context(|| {
+                    format!("failed to concurrently refresh materialized view {view}")
+                });
+            }
         }
     }
     Ok(())
@@ -289,10 +315,16 @@ pub async fn refresh_average_block_time_views(pool: &PgPool) -> Result<()> {
 
 /// Hourly `statistic_infos` refresh: `blockchain_info` (from CKB RPC) and `transaction_fee_rates` (last 10k txs).
 pub async fn refresh_statistic_info_hourly(pool: &PgPool, cfg: &Config) -> Result<()> {
-    let blockchain_info = fetch_filtered_blockchain_info(&cfg.ckb_node_url).await.ok();
+    let blockchain_info = match fetch_filtered_blockchain_info(&cfg.ckb_node_url).await {
+        Ok(info) => Some(info),
+        Err(err) => {
+            tracing::warn!(error = %err, "get_blockchain_info RPC failed; keeping previous value");
+            None
+        }
+    };
 
     let fee_rows = sqlx::query(
-        "SELECT id, EXTRACT(EPOCH FROM created_at)::bigint AS ts, transaction_fee, bytes, confirmation_time \
+        "SELECT id, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint AS ts, transaction_fee, bytes, confirmation_time \
          FROM ckb_transactions \
          WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND confirmation_time > 0 \
          ORDER BY id DESC LIMIT 10000",

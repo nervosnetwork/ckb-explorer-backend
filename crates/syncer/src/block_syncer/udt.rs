@@ -1,6 +1,7 @@
 use crate::block_syncer::delta::{
     collect_affected_udt_keys, ConsumedCellInfo, CreatedCellInfo, Direction, CELL_STATUS_LIVE,
 };
+use crate::block_syncer::tokens::upsert_token_collection;
 use crate::cell_classifier::CellType;
 use crate::codecs::{
     compute_xudt_tags, hex_to_bigdecimal, parse_nrc_721_args, parse_nrc_721_factory_data,
@@ -97,7 +98,8 @@ pub async fn preprocess_omiga_infos(
     Ok(omiga_hashes)
 }
 
-/// Upsert `nrc_factory_cells` for any `nrc_721_factory` outputs in the block.
+/// Upsert `nrc_factory_cells` AND immediately upsert the corresponding `token_collections` row
+/// (with `creator_id = cell.address_id`), matching Ruby `NrcFactoryCell` `after_create`/`after_update`.
 pub async fn process_nrc_factory_outputs(
     db_tx: &mut Transaction<'_, Postgres>,
     cfg: &Config,
@@ -116,7 +118,7 @@ pub async fn process_nrc_factory_outputs(
             continue;
         };
         // Rails NrcFactoryCell stores code_hash as ASCII "0x..." bytes in bytea.
-        sqlx::query(
+        let factory_id: i64 = sqlx::query_scalar(
             "INSERT INTO nrc_factory_cells \
                 (code_hash, hash_type, args, name, symbol, base_token_uri, extra_data, created_at, updated_at) \
              VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) \
@@ -125,7 +127,8 @@ pub async fn process_nrc_factory_outputs(
                 symbol = EXCLUDED.symbol, \
                 base_token_uri = EXCLUDED.base_token_uri, \
                 extra_data = EXCLUDED.extra_data, \
-                updated_at = NOW()",
+                updated_at = NOW() \
+             RETURNING id",
         )
         .bind(ts.code_hash_hex.as_bytes())
         .bind(&ts.hash_type)
@@ -134,9 +137,33 @@ pub async fn process_nrc_factory_outputs(
         .bind(&parsed.symbol)
         .bind(&parsed.base_token_uri)
         .bind(&parsed.extra_data)
-        .execute(&mut **db_tx)
+        .fetch_one(&mut **db_tx)
         .await
         .context("failed to upsert nrc_factory_cells")?;
+
+        let factory_id_i32 = i32::try_from(factory_id).context("nrc_factory_cells.id overflows i32")?;
+        let creator_id_i32 = i32::try_from(cell.address_id).context("addresses.id overflows i32")?;
+        let ts_id_i32 = cell
+            .type_script_id
+            .map(|id| i32::try_from(id).context("type_scripts.id overflows i32"))
+            .transpose()?;
+        let sym_trunc: String = parsed.symbol.chars().take(16).collect();
+
+        let _ = upsert_token_collection(
+            db_tx,
+            cfg,
+            "nrc721",
+            &ts.script_hash_hex,
+            ts_id_i32,
+            Some(factory_id_i32),
+            Some(creator_id_i32),
+            Some(cell.block_timestamp),
+            Some(&parsed.name),
+            Some(&sym_trunc),
+            None,
+            Some(&parsed.base_token_uri),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -165,8 +192,20 @@ pub async fn ensure_udts_for_block(
         }
     }
 
+    // Process `OmigaInscriptionInfo` cells BEFORE `OmigaInscription` cells so that same-block
+    // inscription mints always inherit metadata/udt_id from the info cell first.
+    let ordered_cells: Vec<&CreatedCellInfo> = created_cells
+        .iter()
+        .filter(|c| c.cell_type == CellType::OmigaInscriptionInfo)
+        .chain(
+            created_cells
+                .iter()
+                .filter(|c| c.cell_type != CellType::OmigaInscriptionInfo),
+        )
+        .collect();
+
     let mut seen_type_hashes: HashSet<String> = HashSet::new();
-    for cell in created_cells {
+    for cell in ordered_cells {
         if !cell.cell_type.creates_udt_row() {
             continue;
         }
@@ -390,12 +429,13 @@ pub async fn ensure_udts_for_block(
                 cell.cell_type == CellType::Xudt,
                 cfg,
             );
+            let udt_id_i32 = i32::try_from(udt_id).context("udts.id overflows i32")?;
             sqlx::query(
                 "INSERT INTO xudt_tags (udt_id, udt_type_hash, tags, created_at, updated_at) \
                  VALUES ($1, $2, $3, NOW(), NOW()) \
                  ON CONFLICT (udt_id) DO UPDATE SET tags = EXCLUDED.tags, updated_at = NOW()",
             )
-            .bind(udt_id as i32)
+            .bind(udt_id_i32)
             .bind(&target_type_hash)
             .bind(&tags)
             .execute(&mut **db_tx)
@@ -514,7 +554,8 @@ pub async fn sync_udt_accounts_and_totals(
         }
     }
 
-    // Recompute exact `udts` aggregate columns for every touched type_hash (replaces UpdateUdtInfoWorker).
+    // Recompute exact `udts` aggregate columns ONLY for fungible UDTs (udt_type IN (0, 4, 5, 6)),
+    // matching Ruby `UpdateUdtInfoWorker` / `NewNodeDataProcessor` (NFTs use token_collections).
     let mut hashes: Vec<String> = touched_type_hashes.into_iter().collect();
     hashes.sort();
     for th in hashes {
@@ -524,7 +565,7 @@ pub async fn sync_udt_accounts_and_totals(
                 addresses_count = (SELECT COUNT(*)::bigint FROM udt_accounts WHERE type_hash = u.type_hash), \
                 ckb_transactions_count = (SELECT COUNT(*)::bigint FROM udt_transactions WHERE udt_id = u.id), \
                 updated_at = NOW() \
-             WHERE u.type_hash = $1",
+             WHERE u.type_hash = $1 AND u.udt_type IN (0, 4, 5, 6)",
         )
         .bind(&th)
         .execute(&mut **db_tx)

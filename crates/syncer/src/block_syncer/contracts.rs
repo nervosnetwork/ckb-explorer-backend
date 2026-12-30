@@ -2,7 +2,7 @@ use crate::block_syncer::delta::{
     apply_contract_counter_deltas, ConsumedCellInfo, ContractCounterDelta, CreatedCellInfo,
     Direction,
 };
-use crate::codecs::parse_dep_group_out_points;
+use crate::codecs::{decode_hex_bytea, parse_dep_group_out_points};
 use anyhow::{Context, Result};
 use bigdecimal::BigDecimal;
 use sqlx::{Postgres, Row, Transaction};
@@ -62,6 +62,7 @@ pub async fn apply_contracts(
     .context("failed to load cell_dependencies for contract analysis")?;
 
     let mut analyzed_dep_ids: Vec<(i64, bool)> = Vec::with_capacity(deps.len());
+    let mut newly_initialized_contract_ids: HashSet<i64> = HashSet::new();
 
     for dep in &deps {
         let dep_id: i64 = dep.try_get("id")?;
@@ -84,8 +85,13 @@ pub async fn apply_contracts(
                     contract_cell_id,
                 )
                 .await?;
-                if discover_contract_if_referenced(db_tx, &cell, locks, types).await? {
+                if let Some((cid, needs_reinit)) =
+                    discover_contract_if_referenced(db_tx, &cell, locks, types).await?
+                {
                     is_used = true;
+                    if needs_reinit {
+                        newly_initialized_contract_ids.insert(cid);
+                    }
                 }
             }
         } else if dep_type == 1 {
@@ -120,8 +126,13 @@ pub async fn apply_contracts(
                         )
                         .await?;
                         if let Some(cell) = load_dep_cell_meta(db_tx, deployed_id).await? {
-                            if discover_contract_if_referenced(db_tx, &cell, locks, types).await? {
+                            if let Some((cid, needs_reinit)) =
+                                discover_contract_if_referenced(db_tx, &cell, locks, types).await?
+                            {
                                 is_used = true;
+                                if needs_reinit {
+                                    newly_initialized_contract_ids.insert(cid);
+                                }
                             }
                         }
                     }
@@ -141,8 +152,19 @@ pub async fn apply_contracts(
         .await?;
     }
 
-    // Apply symmetric `+delta` to contract counters
-    let deltas = compute_contract_counter_deltas(db_tx, tx_ids, created_cells, consumed_cells).await?;
+    // Initialize newly discovered or role-flipped contracts directly from exact current DB state
+    // (which already reflects this block's cell_outputs and cell_dependencies) so pre-existing
+    // cells never drive counters negative!
+    if !newly_initialized_contract_ids.is_empty() {
+        recompute_contract_counters_from_db(db_tx, &newly_initialized_contract_ids).await?;
+    }
+
+    // Apply symmetric `+delta` only to already-existing contracts whose role did not flip.
+    let mut deltas =
+        compute_contract_counter_deltas(db_tx, tx_ids, created_cells, consumed_cells).await?;
+    for cid in &newly_initialized_contract_ids {
+        deltas.remove(cid);
+    }
     apply_contract_counter_deltas(db_tx, &deltas, Direction::Forward).await?;
     Ok(())
 }
@@ -326,7 +348,7 @@ async fn load_dep_cell_meta(
     let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_bytes));
     let data_hash_hex = r
         .try_get::<Option<Vec<u8>>, _>("data_hash")?
-        .map(decode_hex_bytea);
+        .map(|b| decode_hex_bytea(&b));
     let lock_code_hash_hex = r
         .try_get::<Option<Vec<u8>>, _>("lock_code_hash")?
         .map(|b| format!("0x{}", hex::encode(&b)))
@@ -344,13 +366,101 @@ async fn load_dep_cell_meta(
     }))
 }
 
-fn decode_hex_bytea(b: Vec<u8>) -> String {
-    if b.starts_with(b"0x") {
-        if let Ok(s) = String::from_utf8(b.clone()) {
-            return s;
+async fn recompute_contract_counters_from_db(
+    db_tx: &mut Transaction<'_, Postgres>,
+    contract_ids: &HashSet<i64>,
+) -> Result<()> {
+    let mut ids: Vec<i64> = contract_ids.iter().copied().collect();
+    ids.sort_unstable();
+
+    for cid in ids {
+        let Some(row) = sqlx::query(
+            "SELECT deployed_cell_output_id, type_hash, data_hash, \
+                    COALESCE(is_lock_script, false) AS is_lock, \
+                    COALESCE(is_type_script, false) AS is_type \
+             FROM contracts WHERE id = $1 LIMIT 1",
+        )
+        .bind(cid)
+        .fetch_optional(&mut **db_tx)
+        .await?
+        else {
+            continue;
+        };
+
+        let deployed_id: Option<i64> = row.try_get("deployed_cell_output_id")?;
+        let th: Option<Vec<u8>> = row.try_get("type_hash")?;
+        let dh: Option<Vec<u8>> = row.try_get("data_hash")?;
+        let is_lock: bool = row.try_get("is_lock")?;
+        let is_type: bool = row.try_get("is_type")?;
+
+        let mut code_hash_raws: Vec<Vec<u8>> = Vec::new();
+        for raw in [th, dh].into_iter().flatten() {
+            let hex_str = decode_hex_bytea(&raw);
+            if let Ok(decoded) = hex::decode(hex_str.trim_start_matches("0x")) {
+                if !code_hash_raws.contains(&decoded) {
+                    code_hash_raws.push(decoded);
+                }
+            }
         }
+
+        let (ref_cells, ref_cap): (i64, BigDecimal) = if code_hash_raws.is_empty() {
+            (0, BigDecimal::from(0u8))
+        } else if is_lock {
+            let r = sqlx::query(
+                "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
+                 FROM cell_outputs co \
+                 JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+                 WHERE co.status = 0 AND ls.code_hash = ANY($1)",
+            )
+            .bind(&code_hash_raws)
+            .fetch_one(&mut **db_tx)
+            .await?;
+            (r.try_get("cnt")?, r.try_get("cap")?)
+        } else if is_type {
+            let r = sqlx::query(
+                "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
+                 FROM cell_outputs co \
+                 JOIN type_scripts ts ON ts.id = co.type_script_id \
+                 WHERE co.status = 0 AND ts.code_hash = ANY($1)",
+            )
+            .bind(&code_hash_raws)
+            .fetch_one(&mut **db_tx)
+            .await?;
+            (r.try_get("cnt")?, r.try_get("cap")?)
+        } else {
+            (0, BigDecimal::from(0u8))
+        };
+
+        let tx_cnt: i64 = if let Some(did) = deployed_id {
+            sqlx::query_scalar(
+                "SELECT COUNT(DISTINCT cd.ckb_transaction_id)::bigint \
+                 FROM cell_dependencies cd \
+                 JOIN cell_deps_out_points cdop ON cdop.contract_cell_id = cd.contract_cell_id \
+                 WHERE cdop.deployed_cell_output_id = $1",
+            )
+            .bind(did)
+            .fetch_one(&mut **db_tx)
+            .await?
+        } else {
+            0
+        };
+
+        sqlx::query(
+            "UPDATE contracts SET \
+                referring_cells_count = $2, \
+                total_referring_cells_capacity = $3, \
+                ckb_transactions_count = $4, \
+                updated_at = NOW() \
+             WHERE id = $1",
+        )
+        .bind(cid)
+        .bind(BigDecimal::from(ref_cells))
+        .bind(&ref_cap)
+        .bind(BigDecimal::from(tx_cnt))
+        .execute(&mut **db_tx)
+        .await?;
     }
-    format!("0x{}", hex::encode(&b))
+    Ok(())
 }
 
 async fn upsert_cell_deps_out_point(
@@ -381,7 +491,7 @@ async fn discover_contract_if_referenced(
     cell: &DepCellMeta,
     lock_scripts: Option<&HashMap<String, String>>,
     type_scripts: Option<&HashMap<String, String>>,
-) -> Result<bool> {
+) -> Result<Option<(i64, bool)>> {
     let lock_by_data = cell
         .data_hash_hex
         .as_deref()
@@ -403,14 +513,30 @@ async fn discover_contract_if_referenced(
     let is_type_script = type_by_data.is_some() || type_by_type.is_some();
 
     if !is_lock_script && !is_type_script {
-        return Ok(false);
+        return Ok(None);
     }
 
     let hash_type = lock_by_data.or(type_by_data).map(|s| s.as_str());
     let is_zero_lock = cell.lock_code_hash_hex == ZERO_LOCK_CODE_HASH;
     let deployed_ts = cell.block_timestamp.map(BigDecimal::from);
 
-    sqlx::query(
+    let prev_state: Option<(i64, bool, bool)> = sqlx::query(
+        "SELECT id, COALESCE(is_lock_script, false) AS is_lock, COALESCE(is_type_script, false) AS is_type \
+         FROM contracts WHERE deployed_cell_output_id = $1 LIMIT 1",
+    )
+    .bind(cell.id)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    .map(|r| {
+        Ok::<_, sqlx::Error>((
+            r.try_get("id")?,
+            r.try_get("is_lock")?,
+            r.try_get("is_type")?,
+        ))
+    })
+    .transpose()?;
+
+    let cid: i64 = sqlx::query_scalar(
         "INSERT INTO contracts \
             (deployed_cell_output_id, type_hash, data_hash, deployed_block_timestamp, \
              deployed_args, is_zero_lock, is_lock_script, is_type_script, hash_type, \
@@ -421,7 +547,8 @@ async fn discover_contract_if_referenced(
             is_lock_script = COALESCE(contracts.is_lock_script, false) OR EXCLUDED.is_lock_script, \
             is_type_script = COALESCE(contracts.is_type_script, false) OR EXCLUDED.is_type_script, \
             hash_type = COALESCE(EXCLUDED.hash_type, contracts.hash_type), \
-            updated_at = NOW()",
+            updated_at = NOW() \
+         RETURNING id",
     )
     .bind(cell.id)
     .bind(cell.type_hash_hex.as_deref().map(|s| s.as_bytes()))
@@ -432,9 +559,16 @@ async fn discover_contract_if_referenced(
     .bind(is_lock_script)
     .bind(is_type_script)
     .bind(hash_type)
-    .execute(&mut **db_tx)
+    .fetch_one(&mut **db_tx)
     .await
     .context("failed to upsert contract")?;
 
-    Ok(true)
+    let needs_reinit = match prev_state {
+        None => true,
+        Some((_, old_lock, old_type)) => {
+            (!old_lock && is_lock_script) || (!old_type && is_type_script && !old_lock)
+        }
+    };
+
+    Ok(Some((cid, needs_reinit)))
 }

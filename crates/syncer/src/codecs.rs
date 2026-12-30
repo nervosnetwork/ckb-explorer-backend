@@ -4,14 +4,49 @@ use ckb_explorer_core::external::{bech32_decode, ckb2021_address, payload_script
 use ckb_explorer_core::Config;
 use ckb_jsonrpc_types::{BlockView, Script, ScriptHashType};
 use ckb_types::{packed, prelude::*};
-use std::str::FromStr;
 
 pub const DEFAULT_EPOCH_REWARD: u64 = 191_780_821_917_808;
 pub const HALVING_EPOCH: u64 = 8_760;
 
-/// Strip NUL bytes (`\0`) so PostgreSQL UTF-8 `varchar`/`text` never rejects binary garbage.
+/// Strip invalid UTF-8 sequences (without emitting U+FFFD), control chars,
+/// Unicode line/paragraph separators, zero-width spaces, and leading/trailing whitespace,
+/// matching `CkbUtils.sanitize_string`.
+pub fn sanitize_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len());
+    for chunk in bytes.utf8_chunks() {
+        for c in chunk.valid().chars() {
+            if !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{200B}') {
+                out.push(c);
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Sanitize a UTF-8 string matching `CkbUtils.sanitize_string`.
 pub fn sanitize_string(s: &str) -> String {
-    s.replace('\0', "")
+    s.chars()
+        .filter(|&c| {
+            !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}' | '\u{200B}' | '\u{FFFD}')
+        })
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+/// Safely decode a `bytea` 32-byte hash column that may store either 66-byte ASCII `"0x..."`
+/// or raw 32-byte binary. Requires exact 66-byte `"0x"` + 64 ASCII hex digits before treating
+/// as ASCII so raw 32-byte hashes starting with `0x30 0x78` are never misdecoded.
+pub fn decode_hex_bytea(b: &[u8]) -> String {
+    if b.len() == 66
+        && b.starts_with(b"0x")
+        && b[2..].iter().all(|c| c.is_ascii_hexdigit())
+    {
+        if let Ok(s) = std::str::from_utf8(b) {
+            return s.to_string();
+        }
+    }
+    format!("0x{}", hex::encode(b))
 }
 
 /// Encode Rails `CkbArrayHashType`: 2-byte LE count (`S!`) followed by concatenated raw item bytes.
@@ -72,61 +107,17 @@ pub fn calc_dao_interest(
     max_withdraw.saturating_sub(comp_cap) as i64
 }
 
-/// Exact `CkbUtils.compact_to_difficulty(compact_target)` matching CKB consensus & Ruby.
+/// Exact `CkbUtils.compact_to_difficulty(compact_target)` matching CKB consensus & Ruby
+/// using official `ckb_types::utilities::compact_to_difficulty` (exact integer floor division).
 pub fn compact_to_difficulty(compact_target: u32) -> BigDecimal {
-    let exponent = compact_target >> 24;
-    let mantissa = compact_target & 0x00ff_ffff;
-    let overflow = mantissa != 0 && exponent > 32;
-    if mantissa == 0 || overflow {
-        return BigDecimal::from(0u8);
-    }
-
-    // Compute target as a 256-bit integer (in 4 x u64 little-endian limbs or BigDecimal).
-    // Since compact_target <= 32 bytes, we compute target as exact big integer in 32-byte BE buffer.
-    let mut target_be = [0u8; 32];
-    if exponent <= 3 {
-        let shifted = mantissa >> (8 * (3 - exponent));
-        if shifted == 0 {
-            return BigDecimal::from(0u8);
-        }
-        let b = shifted.to_be_bytes();
-        target_be[28..32].copy_from_slice(&b);
-    } else {
-        let shift_bytes = (exponent - 3) as usize; // 1..=29
-        let mant_bytes = mantissa.to_be_bytes(); // [0, b2, b1, b0]
-        // Place mantissa at byte offset `32 - shift_bytes - 3 .. 32 - shift_bytes`
-        for i in 0..3 {
-            let pos = 32usize.checked_sub(shift_bytes + 3 - i);
-            if let Some(p) = pos {
-                target_be[p] = mant_bytes[i + 1];
-            } else if mant_bytes[i + 1] != 0 {
-                // Overflowed 256 bits
-                return BigDecimal::from(0u8);
-            }
-        }
-    }
-
-    // Convert 32-byte BE target to BigDecimal (exact integer)
-    let mut target_dec = BigDecimal::from(0u8);
+    let diff = ckb_types::utilities::compact_to_difficulty(compact_target);
+    let bytes = diff.to_be_bytes();
+    let mut acc = BigDecimal::from(0u8);
     let base_256 = BigDecimal::from(256u16);
-    for &byte in &target_be {
-        target_dec = target_dec * &base_256 + BigDecimal::from(byte);
+    for &byte in &bytes {
+        acc = acc * &base_256 + BigDecimal::from(byte);
     }
-    if target_dec == 0u8 {
-        return BigDecimal::from(0u8);
-    }
-    // 2^256
-    let two_256 = BigDecimal::from_str(
-        "115792089237316195423570985008687907853269984665640564039457584007913129639936",
-    )
-    .expect("valid 2^256");
-    if target_dec == 1u8 {
-        return two_256 - BigDecimal::from(1u8);
-    }
-    // Integer floor division 2^256 / target using exact BigInt via BigDecimal::with_scale(0)
-    // Note: BigDecimal division defaults to 100 digits precision, which exceeds 78 digits of 2^256,
-    // so truncating to scale 0 gives exact integer floor division!
-    (two_256 / target_dec).with_scale(0)
+    acc
 }
 
 /// Exact `CkbUtils.base_reward(block_number, epoch_number, epoch_start_number, epoch_length)`.
@@ -290,9 +281,7 @@ pub fn parse_omiga_inscription_info(data: &[u8]) -> Option<OmigaInscriptionInfoD
     let name = if name_len == 0 {
         None
     } else {
-        Some(sanitize_string(&String::from_utf8_lossy(
-            &data[pos..pos + name_len],
-        )))
+        Some(sanitize_bytes(&data[pos..pos + name_len]))
     };
     pos += name_len;
 
@@ -304,9 +293,7 @@ pub fn parse_omiga_inscription_info(data: &[u8]) -> Option<OmigaInscriptionInfoD
     let symbol = if symbol_len == 0 {
         None
     } else {
-        Some(sanitize_string(&String::from_utf8_lossy(
-            &data[pos..pos + symbol_len],
-        )))
+        Some(sanitize_bytes(&data[pos..pos + symbol_len]))
     };
     pos += symbol_len;
 
@@ -350,14 +337,14 @@ pub fn parse_unique_cell(data: &[u8]) -> Option<UniqueCellData> {
     if pos + name_len + 1 > data.len() {
         return None;
     }
-    let name = sanitize_string(&String::from_utf8_lossy(&data[pos..pos + name_len]));
+    let name = sanitize_bytes(&data[pos..pos + name_len]);
     pos += name_len;
     let symbol_len = data[pos] as usize;
     pos += 1;
     if pos + symbol_len > data.len() {
         return None;
     }
-    let symbol = sanitize_string(&String::from_utf8_lossy(&data[pos..pos + symbol_len]));
+    let symbol = sanitize_bytes(&data[pos..pos + symbol_len]);
     Some(UniqueCellData {
         decimal,
         name,
@@ -390,7 +377,7 @@ pub fn parse_token_class_data(data: &[u8]) -> Option<TokenClassData> {
     if pos + name_size + 2 > data.len() {
         return None;
     }
-    let name = sanitize_string(&String::from_utf8_lossy(&data[pos..pos + name_size]));
+    let name = sanitize_bytes(&data[pos..pos + name_size]);
     pos += name_size;
 
     let desc_size = u16::from_be_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
@@ -398,13 +385,13 @@ pub fn parse_token_class_data(data: &[u8]) -> Option<TokenClassData> {
     if pos + desc_size + 2 > data.len() {
         return None;
     }
-    let description = sanitize_string(&String::from_utf8_lossy(&data[pos..pos + desc_size]));
+    let description = sanitize_bytes(&data[pos..pos + desc_size]);
     pos += desc_size;
 
     let renderer_size = u16::from_be_bytes(data[pos..pos + 2].try_into().ok()?) as usize;
     pos += 2;
     let renderer_end = (pos + renderer_size).min(data.len());
-    let renderer = sanitize_string(&String::from_utf8_lossy(&data[pos..renderer_end]));
+    let renderer = sanitize_bytes(&data[pos..renderer_end]);
 
     Some(TokenClassData {
         version,
@@ -437,7 +424,7 @@ pub fn parse_nrc_721_factory_data(data: &[u8], header_prefix_hex: &str) -> Optio
     if pos + name_len + 2 > rest.len() {
         return None;
     }
-    let name = sanitize_string(&String::from_utf8_lossy(&rest[pos..pos + name_len]));
+    let name = sanitize_bytes(&rest[pos..pos + name_len]);
     pos += name_len;
 
     let symbol_len = u16::from_be_bytes(rest[pos..pos + 2].try_into().ok()?) as usize;
@@ -445,7 +432,7 @@ pub fn parse_nrc_721_factory_data(data: &[u8], header_prefix_hex: &str) -> Optio
     if pos + symbol_len + 2 > rest.len() {
         return None;
     }
-    let symbol = sanitize_string(&String::from_utf8_lossy(&rest[pos..pos + symbol_len]));
+    let symbol = sanitize_bytes(&rest[pos..pos + symbol_len]);
     pos += symbol_len;
 
     let uri_len = u16::from_be_bytes(rest[pos..pos + 2].try_into().ok()?) as usize;
@@ -453,7 +440,7 @@ pub fn parse_nrc_721_factory_data(data: &[u8], header_prefix_hex: &str) -> Optio
     if pos + uri_len > rest.len() {
         return None;
     }
-    let base_token_uri = sanitize_string(&String::from_utf8_lossy(&rest[pos..pos + uri_len]));
+    let base_token_uri = sanitize_bytes(&rest[pos..pos + uri_len]);
     pos += uri_len;
 
     let extra_data = hex::encode(&rest[pos..]);
@@ -507,12 +494,12 @@ pub fn parse_spore_cluster_data(data: &[u8]) -> Option<SporeClusterData> {
     if name_off + 4 > desc_off || desc_off + 4 > data.len() {
         return None;
     }
-    let mut name = sanitize_string(&String::from_utf8_lossy(&data[name_off + 4..desc_off]));
+    let mut name = sanitize_bytes(&data[name_off + 4..desc_off]);
     if name.chars().count() > 100 {
         let truncated: String = name.chars().take(97).collect();
         name = format!("{truncated}...");
     }
-    let description = sanitize_string(&String::from_utf8_lossy(&data[desc_off + 4..]));
+    let description = sanitize_bytes(&data[desc_off + 4..]);
     Some(SporeClusterData {
         name: Some(name),
         description: Some(description),
@@ -537,7 +524,7 @@ pub fn parse_spore_cell_data(data: &[u8]) -> Option<SporeCellData> {
     if ct_off + 4 > content_off || content_off + 4 > cluster_off || cluster_off > data.len() {
         return None;
     }
-    let content_type = sanitize_string(&String::from_utf8_lossy(&data[ct_off + 4..content_off]));
+    let content_type = sanitize_bytes(&data[ct_off + 4..content_off]);
     let content_hex = hex::encode(&data[content_off + 4..cluster_off]);
     let cluster_id = if cluster_off + 4 <= data.len() {
         let cid_bytes = &data[cluster_off + 4..];
@@ -585,11 +572,12 @@ pub fn compute_xudt_tags(
     cfg: &Config,
 ) -> Vec<String> {
     let sym = symbol.unwrap_or("");
-    let mut tags: Vec<String> = if !sym.is_empty() && !sym.is_ascii() {
+    let sym_present = !sym.trim().is_empty();
+    let mut tags: Vec<String> = if sym_present && !sym.is_ascii() {
         vec!["invalid".to_string()]
-    } else if !sym.is_empty() && !is_valid_xudt_symbol_visible(sym) {
+    } else if sym_present && !is_valid_xudt_symbol_visible(sym) {
         vec!["suspicious".to_string()]
-    } else if !sym.is_empty() && sym.len() > 60 {
+    } else if sym_present && sym.len() > 60 {
         vec!["out-of-length-range".to_string()]
     } else if args.len() == 74 {
         vec!["utility".to_string()]
@@ -761,6 +749,35 @@ mod tests {
             compact_to_difficulty(0x1e01_0000),
             BigDecimal::from(16_777_216u32)
         );
+        // Non-power-of-2 compact_target where exact quotient has fractional part > 0.5:
+        // 0x2001_0003 => mant=0x010003 = 65539, target = 65539 * 2^232
+        // 2^256 / target = 2^24 / 65539 = 16777216 / 65539 = 255.98828...
+        // Floor division MUST yield 255 (HalfEven rounding would wrongly yield 256!).
+        assert_eq!(compact_to_difficulty(0x2001_0003), BigDecimal::from(255u32));
+    }
+
+    #[test]
+    fn sanitizes_bytes_and_decodes_hex_bytea_safely() {
+        // Invalid UTF-8 bytes (0xff, 0xfe) stripped without U+FFFD, control chars & zero-width space removed, trimmed
+        let raw = b" \x00\x07Hello\xff\xfe\xe2\x80\x8bWorld\x1f \n";
+        assert_eq!(sanitize_bytes(raw), "HelloWorld");
+        assert_eq!(sanitize_string(" \u{FFFD}Hi\u{2028}\u{2029}\u{200B}\0 "), "Hi");
+
+        // 66-byte ASCII "0x..." decoded as-is
+        let ascii66 = format!("0x{}", "ab".repeat(32));
+        assert_eq!(decode_hex_bytea(ascii66.as_bytes()), ascii66);
+
+        // Raw 32-byte hash starting with 0x30 0x78 ("0x") MUST NOT be misdecoded as ASCII!
+        let mut raw32 = [0x11u8; 32];
+        raw32[0] = b'0';
+        raw32[1] = b'x';
+        assert_eq!(decode_hex_bytea(&raw32), format!("0x{}", hex::encode(raw32)));
+
+        // Whitespace-only symbol must be treated as blank (not "suspicious") in compute_xudt_tags
+        let cfg = Config::default();
+        let args74 = format!("0x{}", "aa".repeat(36)); // 74 chars -> "utility"
+        let tags = compute_xudt_tags(Some("   "), &args74, None, true, &cfg);
+        assert_eq!(tags, vec!["utility".to_string(), "rgb++".to_string()]);
     }
 
     #[test]

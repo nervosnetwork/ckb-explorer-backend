@@ -109,9 +109,14 @@ where
     }
 }
 
-/// Decode a `bytea` column that may hold either ASCII `"0x..."` or 32 raw binary bytes into `"0x..."`.
+/// Safely decode a `bytea` 32-byte hash column that may hold either 66-byte ASCII `"0x..."`
+/// or 32 raw binary bytes into `"0x..."`. Requires exact 66-byte `"0x"` + 64 ASCII hex digits
+/// so raw 32-byte hashes starting with `0x30 0x78` are never misdecoded.
 pub fn decode_hex_bytea(b: &[u8]) -> String {
-    if b.starts_with(b"0x") {
+    if b.len() == 66
+        && b.starts_with(b"0x")
+        && b[2..].iter().all(|c| c.is_ascii_hexdigit())
+    {
         if let Ok(s) = std::str::from_utf8(b) {
             return s.to_string();
         }

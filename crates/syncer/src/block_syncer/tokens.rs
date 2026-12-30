@@ -15,6 +15,10 @@ use ckb_types::H256;
 use sqlx::{Postgres, Row, Transaction};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+fn checked_i32(val: i64, field: &str) -> Result<i32> {
+    i32::try_from(val).with_context(|| format!("{field}={val} overflows i32"))
+}
+
 /// Inline replacement for `TokenTransferDetectWorker` + `TokenCollectionTagWorker`.
 /// Processes NFT mints, transfers, and burns in exact transaction order.
 pub async fn apply_tokens(
@@ -73,18 +77,21 @@ pub async fn apply_tokens(
             touched_collections.insert(collection_id);
 
             let (action, from_id) = if let Some(src) = source_tokens.remove(&ts_id) {
-                (TOKEN_TRANSFER_NORMAL, Some(src.address_id as i32))
+                (
+                    TOKEN_TRANSFER_NORMAL,
+                    Some(checked_i32(src.address_id, "token_transfers.from_id")?),
+                )
             } else {
                 (TOKEN_TRANSFER_MINT, None)
             };
 
             insert_token_transfer_if_absent(
                 db_tx,
-                item_id as i32,
-                tx_id as i32,
+                checked_i32(item_id, "token_transfers.item_id")?,
+                checked_i32(tx_id, "token_transfers.transaction_id")?,
                 action,
                 from_id,
-                Some(out.address_id as i32),
+                Some(checked_i32(out.address_id, "token_transfers.to_id")?),
             )
             .await?;
         }
@@ -94,7 +101,7 @@ pub async fn apply_tokens(
             let item_row = sqlx::query(
                 "SELECT id, collection_id FROM token_items WHERE type_script_id = $1 LIMIT 1",
             )
-            .bind(ts_id as i32)
+            .bind(checked_i32(ts_id, "token_items.type_script_id")?)
             .fetch_optional(&mut **db_tx)
             .await?;
             let Some(row) = item_row else {
@@ -106,10 +113,10 @@ pub async fn apply_tokens(
 
             insert_token_transfer_if_absent(
                 db_tx,
-                item_id as i32,
-                tx_id as i32,
+                checked_i32(item_id, "token_transfers.item_id")?,
+                checked_i32(tx_id, "token_transfers.transaction_id")?,
                 TOKEN_TRANSFER_DESTRUCTION,
-                Some(src.address_id as i32),
+                Some(checked_i32(src.address_id, "token_transfers.from_id")?),
                 None,
             )
             .await?;
@@ -135,7 +142,10 @@ pub async fn revert_tokens(
     if tip_tx_ids.is_empty() {
         return Ok(());
     }
-    let tx_ids_i32: Vec<i32> = tip_tx_ids.iter().map(|&id| id as i32).collect();
+    let tx_ids_i32: Vec<i32> = tip_tx_ids
+        .iter()
+        .map(|&id| checked_i32(id, "token_transfers.transaction_id"))
+        .collect::<Result<_>>()?;
 
     let rows = sqlx::query(
         "SELECT tt.item_id, ti.collection_id, ti.type_script_id \
@@ -200,17 +210,18 @@ pub async fn revert_tokens(
                  WHERE id = $1",
             )
             .bind(item_id)
-            .bind(live_cell_id as i32)
-            .bind(live_owner_id as i32)
+            .bind(checked_i32(live_cell_id, "token_items.cell_id")?)
+            .bind(checked_i32(live_owner_id, "token_items.owner_id")?)
             .bind(TOKEN_ITEM_NORMAL)
             .execute(&mut **db_tx)
             .await?;
         } else {
-            // No live cell remains after revert => item was minted in this block (or had no prior live cell).
+            // No live cell remains after revert => either item was first minted in this block (delete it),
+            // or this block re-minted a previously burned item (restore status = burnt).
             let has_prior_transfers: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM token_transfers WHERE item_id = $1)",
             )
-            .bind(item_id as i32)
+            .bind(checked_i32(item_id, "token_transfers.item_id")?)
             .fetch_one(&mut **db_tx)
             .await?;
             if !has_prior_transfers {
@@ -218,6 +229,14 @@ pub async fn revert_tokens(
                     .bind(item_id)
                     .execute(&mut **db_tx)
                     .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE token_items SET status = $2, updated_at = NOW() WHERE id = $1",
+                )
+                .bind(item_id)
+                .bind(TOKEN_ITEM_BURNT)
+                .execute(&mut **db_tx)
+                .await?;
             }
         }
     }
@@ -341,11 +360,11 @@ async fn find_or_create_token_item(
             updated_at = NOW() \
          RETURNING id",
     )
-    .bind(collection_id as i32)
+    .bind(checked_i32(collection_id, "token_items.collection_id")?)
     .bind(&token_id_bd)
-    .bind(cell.address_id as i32)
-    .bind(cell.id as i32)
-    .bind(type_script_id as i32)
+    .bind(checked_i32(cell.address_id, "token_items.owner_id")?)
+    .bind(checked_i32(cell.id, "token_items.cell_id")?)
+    .bind(checked_i32(type_script_id, "token_items.type_script_id")?)
     .bind(TOKEN_ITEM_NORMAL)
     .fetch_one(&mut **db_tx)
     .await
@@ -363,7 +382,7 @@ async fn find_or_create_mnft_collection(
         db_tx,
         &cfg.token_class_script_code_hash,
         "type",
-        class_args_hex,
+        Some(class_args_hex),
     )
     .await?;
     let Some((class_ts_id, class_script_hash)) = ts_id_and_hash else {
@@ -387,17 +406,19 @@ async fn find_or_create_mnft_collection(
         let aid: i64 = row.try_get("addr_id")?;
         let bts: Option<i64> = row.try_get("block_timestamp")?;
         let data: Option<Vec<u8>> = row.try_get("data")?;
+        let cid_i32 = checked_i32(cid, "token_collections.cell_id")?;
+        let aid_i32 = checked_i32(aid, "token_collections.creator_id")?;
         if let Some(parsed) = data.as_deref().and_then(parse_token_class_data) {
             (
-                Some(cid as i32),
-                Some(aid as i32),
+                Some(cid_i32),
+                Some(aid_i32),
                 bts,
                 Some(parsed.name),
                 Some(parsed.description),
                 Some(parsed.renderer),
             )
         } else {
-            (Some(cid as i32), Some(aid as i32), bts, None, None, None)
+            (Some(cid_i32), Some(aid_i32), bts, None, None, None)
         }
     } else {
         (None, None, None, None, None, None)
@@ -408,7 +429,7 @@ async fn find_or_create_mnft_collection(
         cfg,
         "m_nft",
         &class_script_hash,
-        Some(class_ts_id as i32),
+        Some(checked_i32(class_ts_id, "token_collections.type_script_id")?),
         cell_id,
         creator_id,
         block_ts,
@@ -427,7 +448,8 @@ async fn find_or_create_nrc721_collection(
     nrc: &crate::codecs::Nrc721ArgsData,
 ) -> Result<Option<i64>> {
     let ts_id_and_hash =
-        upsert_type_script_by_parts(db_tx, &nrc.code_hash, &nrc.hash_type, &nrc.args).await?;
+        upsert_type_script_by_parts(db_tx, &nrc.code_hash, &nrc.hash_type, Some(&nrc.args))
+            .await?;
     let Some((factory_ts_id, factory_script_hash)) = ts_id_and_hash else {
         return Ok(None);
     };
@@ -449,9 +471,36 @@ async fn find_or_create_nrc721_collection(
             .try_get::<Option<String>, _>("symbol")?
             .map(|x| sanitize_string(&x).chars().take(16).collect());
         let u: Option<String> = r.try_get("base_token_uri")?;
-        (Some(fid as i32), n, s, u)
+        (
+            Some(checked_i32(fid, "token_collections.cell_id")?),
+            n,
+            s,
+            u,
+        )
     } else {
         (None, None, None, None)
+    };
+
+    // Match Ruby NrcFactoryCell#last_cell for creator_id & block_timestamp.
+    let factory_cell = sqlx::query(
+        "SELECT address_id::bigint AS addr_id, block_timestamp::bigint AS block_timestamp \
+         FROM cell_outputs \
+         WHERE type_script_id = $1 AND status IN (0, 1) \
+         ORDER BY status ASC, id DESC LIMIT 1",
+    )
+    .bind(factory_ts_id)
+    .fetch_optional(&mut **db_tx)
+    .await?;
+
+    let (creator_id, block_ts) = if let Some(fc) = factory_cell {
+        let aid: i64 = fc.try_get("addr_id")?;
+        let bts: Option<i64> = fc.try_get("block_timestamp")?;
+        (
+            Some(checked_i32(aid, "token_collections.creator_id")?),
+            bts,
+        )
+    } else {
+        (None, None)
     };
 
     let coll_id = upsert_token_collection(
@@ -459,10 +508,10 @@ async fn find_or_create_nrc721_collection(
         cfg,
         "nrc721",
         &factory_script_hash,
-        Some(factory_ts_id as i32),
+        Some(checked_i32(factory_ts_id, "token_collections.type_script_id")?),
         cell_id,
-        None,
-        None,
+        creator_id,
+        block_ts,
         name.as_deref(),
         symbol.as_deref(),
         None,
@@ -520,9 +569,11 @@ async fn find_or_create_spore_collection(
                 cfg,
                 "spore",
                 &sn,
-                co_ts_id.map(|v| v as i32),
-                Some(co_id as i32),
-                Some(creator_id as i32),
+                co_ts_id
+                    .map(|v| checked_i32(v, "token_collections.type_script_id"))
+                    .transpose()?,
+                Some(checked_i32(co_id, "token_collections.cell_id")?),
+                Some(checked_i32(creator_id, "token_collections.creator_id")?),
                 block_ts,
                 name.as_deref(),
                 None,
@@ -534,12 +585,13 @@ async fn find_or_create_spore_collection(
         }
     }
 
-    // No cluster or cluster not found on-chain: fallback to the default "no-cluster" spore collection.
+    // No cluster or cluster not found on-chain: fallback to the default "no-cluster" spore collection
+    // with `type_scripts.args = NULL` (matching Ruby `TokenTransferDetectWorker#find_or_create_spore_collection`).
     let Some(first_cluster_code) = cfg.spore_cluster_code_hashes.first() else {
         return Ok(None);
     };
     let Some((ts_id, sn)) =
-        upsert_type_script_by_parts(db_tx, first_cluster_code, "data1", "0x").await?
+        upsert_type_script_by_parts(db_tx, first_cluster_code, "data1", None).await?
     else {
         return Ok(None);
     };
@@ -548,7 +600,7 @@ async fn find_or_create_spore_collection(
         cfg,
         "spore",
         &sn,
-        Some(ts_id as i32),
+        Some(checked_i32(ts_id, "token_collections.type_script_id")?),
         None,
         None,
         None,
@@ -562,7 +614,7 @@ async fn find_or_create_spore_collection(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn upsert_token_collection(
+pub async fn upsert_token_collection(
     db_tx: &mut Transaction<'_, Postgres>,
     cfg: &Config,
     standard: &str,
@@ -635,7 +687,7 @@ async fn upsert_type_script_by_parts(
     db_tx: &mut Transaction<'_, Postgres>,
     code_hash_hex: &str,
     hash_type: &str,
-    args_hex: &str,
+    args_hex: Option<&str>,
 ) -> Result<Option<(i64, String)>> {
     let Ok(code_bytes) = hex::decode(code_hash_hex.trim_start_matches("0x")) else {
         return Ok(None);
@@ -643,8 +695,14 @@ async fn upsert_type_script_by_parts(
     if code_bytes.len() != 32 {
         return Ok(None);
     }
-    let Ok(args_bytes) = hex::decode(args_hex.trim_start_matches("0x")) else {
-        return Ok(None);
+    let args_bytes = match args_hex {
+        Some(a) => {
+            let Ok(b) = hex::decode(a.trim_start_matches("0x")) else {
+                return Ok(None);
+            };
+            b
+        }
+        None => Vec::new(),
     };
     let h256 = H256::from_slice(&code_bytes).ok();
     let Some(h256) = h256 else {
@@ -656,13 +714,14 @@ async fn upsert_type_script_by_parts(
         args: JsonBytes::from_vec(args_bytes),
     };
     let parsed = parse_script(&script);
+    let stored_args: Option<&str> = args_hex.map(|_| parsed.args_hex.as_str());
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
          VALUES ($1, $2, $3, $4, NOW(), NOW()) \
          ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
          RETURNING id",
     )
-    .bind(&parsed.args_hex)
+    .bind(stored_args)
     .bind(&parsed.code_hash_bytes)
     .bind(&parsed.hash_type)
     .bind(&parsed.script_hash_hex)

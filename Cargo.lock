@@ -379,7 +379,6 @@ dependencies = [
  "hex",
  "k256",
  "lettre",
- "rand_core 0.9.5",
  "redis",
  "reqwest",
  "serde",
@@ -2003,7 +2002,6 @@ dependencies = [
  "tokio",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

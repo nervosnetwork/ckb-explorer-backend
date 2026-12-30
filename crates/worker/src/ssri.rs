@@ -1,9 +1,9 @@
 use crate::watermarks::decode_hex_bytea;
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use async_trait::async_trait;
 use bigdecimal::BigDecimal;
 use ckb_explorer_core::Config;
-use ckb_explorer_syncer::codecs::sanitize_string;
+use ckb_explorer_syncer::codecs::sanitize_bytes;
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;
@@ -73,13 +73,27 @@ impl SsriProbeClient for HttpSsriProbeClient {
                 [GET_METHODS_HEX, "0x0000000000000000", "0x0000000000000000"]
             ]
         });
-        let resp = self.client.post(&self.url).json(&body).send().await;
-        let Ok(resp) = resp else {
+        let resp = self
+            .client
+            .post(&self.url)
+            .json(&body)
+            .send()
+            .await
+            .context("SSRI run_script_level_code HTTP request failed")?;
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "SSRI run_script_level_code returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let val: Value = resp
+            .json()
+            .await
+            .context("SSRI run_script_level_code invalid JSON response")?;
+        // A JSON-RPC `error` object means the contract does not implement SSRI GET_METHODS (not a transport outage).
+        if val.get("error").is_some_and(|e| !e.is_null()) {
             return Ok(Vec::new());
-        };
-        let Ok(val) = resp.json::<Value>().await else {
-            return Ok(Vec::new());
-        };
+        }
         let Some(content) = val
             .pointer("/result/content")
             .and_then(|v| v.as_str())
@@ -115,7 +129,16 @@ impl SsriProbeClient for HttpSsriProbeClient {
             .send()
             .await
             .context("SSRI batch run_script_level_script failed")?;
-        let arr: Vec<Value> = resp.json().await.unwrap_or_default();
+        if !resp.status().is_success() {
+            return Err(anyhow!(
+                "SSRI batch run_script_level_script returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let arr: Vec<Value> = resp
+            .json()
+            .await
+            .context("SSRI batch run_script_level_script invalid JSON array")?;
         let mut info = SsriUdtInfo::default();
         for item in arr {
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -127,12 +150,12 @@ impl SsriProbeClient for HttpSsriProbeClient {
             match id {
                 1 => {
                     if let Ok(b) = hex::decode(raw_hex) {
-                        info.name = sanitize_string(String::from_utf8_lossy(&b).trim());
+                        info.name = sanitize_bytes(&b);
                     }
                 }
                 2 => {
                     if let Ok(b) = hex::decode(raw_hex) {
-                        info.symbol = sanitize_string(String::from_utf8_lossy(&b).trim());
+                        info.symbol = sanitize_bytes(&b);
                     }
                 }
                 3 => {
@@ -140,7 +163,7 @@ impl SsriProbeClient for HttpSsriProbeClient {
                 }
                 4 => {
                     if let Ok(b) = hex::decode(raw_hex) {
-                        info.icon = sanitize_string(String::from_utf8_lossy(&b).trim());
+                        info.icon = sanitize_bytes(&b);
                     }
                 }
                 _ => {}
@@ -184,17 +207,13 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
          FROM contracts c \
          LEFT JOIN ssri_contracts sc ON sc.contract_id = c.id \
          JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
-         WHERE sc.id IS NULL \
+         WHERE sc.id IS NULL AND (c.type_hash IS NOT NULL OR c.data_hash IS NOT NULL) \
          ORDER BY c.id ASC \
          LIMIT $1",
     )
     .bind(batch_limit)
     .fetch_all(pool)
     .await?;
-
-    if rows.is_empty() {
-        return Ok(0);
-    }
 
     let mut probed = 0usize;
     for r in rows {
@@ -218,10 +237,8 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
             continue;
         };
 
-        let methods = client
-            .fetch_methods(&tx_hash_hex, cell_index)
-            .await
-            .unwrap_or_default();
+        // Propagate transport/HTTP errors so outages never permanently poison `ssri_contracts` with `is_udt = false`.
+        let methods = client.fetch_methods(&tx_hash_hex, cell_index).await?;
         let is_udt = methods.iter().any(|m| m == DECIMAL_METHOD_NO_PREFIX);
 
         // Rails SsriContract stores code_hash as ASCII "0x..." bytes.
@@ -244,6 +261,29 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
                 .await?;
         }
         probed += 1;
+    }
+
+    // Also backfill any newly created `type_scripts` referencing already-probed `is_udt = true` SSRI contracts
+    // that don't yet have a `udts` row.
+    let known_udt_contracts = sqlx::query(
+        "SELECT sc.code_hash, sc.hash_type, co.tx_hash, co.cell_index \
+         FROM ssri_contracts sc \
+         JOIN contracts c ON c.id = sc.contract_id \
+         JOIN cell_outputs co ON co.id = c.deployed_cell_output_id \
+         WHERE sc.is_udt = true AND sc.code_hash IS NOT NULL AND sc.hash_type IS NOT NULL",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    for r in known_udt_contracts {
+        let ch_bytes: Vec<u8> = r.try_get("code_hash")?;
+        let hash_type: String = r.try_get("hash_type")?;
+        let tx_hash_raw: Vec<u8> = r.try_get("tx_hash")?;
+        let cell_index: i32 = r.try_get("cell_index")?;
+        let code_hash_hex = decode_hex_bytea(&ch_bytes);
+        let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_raw));
+        backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
+            .await?;
     }
 
     Ok(probed)
@@ -302,8 +342,7 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
 
         let udt_info = client
             .fetch_udt_fields(deploy_tx_hash, deploy_cell_index, code_hash_hex, hash_type, &args)
-            .await
-            .unwrap_or_default();
+            .await?;
 
         let mut db_tx = pool.begin().await?;
 

@@ -97,6 +97,7 @@ impl BitcoinClient for MockBitcoinClient {
 
 struct MockCotaClient {
     lagging: AtomicBool,
+    info_mismatch: AtomicBool,
     tx_hash: String,
     to_addr: String,
 }
@@ -105,11 +106,22 @@ struct MockCotaClient {
 impl CotaRpcClient for MockCotaClient {
     async fn call(&self, method: &str, _params: Value) -> Result<Value> {
         match method {
-            "get_aggregator_info" => Ok(json!({
-                "indexer_block_number": "10",
-                "node_block_number": "10",
-                "syncer_block_number": "10"
-            })),
+            // Regression check (P0 #12): Real CoTA Aggregator returns JSON integers for block numbers!
+            "get_aggregator_info" => {
+                if self.info_mismatch.load(Ordering::SeqCst) {
+                    Ok(json!({
+                        "indexer_block_number": 10,
+                        "node_block_number": 10,
+                        "syncer_block_number": 9
+                    }))
+                } else {
+                    Ok(json!({
+                        "indexer_block_number": 10,
+                        "node_block_number": 10,
+                        "syncer_block_number": 10
+                    }))
+                }
+            }
             "get_transactions_by_block_number" => {
                 if self.lagging.load(Ordering::SeqCst) {
                     Ok(json!({ "block_number": 0, "transactions": [] }))
@@ -120,7 +132,7 @@ impl CotaRpcClient for MockCotaClient {
                             "cota_id": "0x1122334455667788990011223344556677889900",
                             "token_index": "0x00000001",
                             "tx_hash": self.tx_hash,
-                            "tx_type": "mint",
+                            "type": "mint",
                             "from": "",
                             "to": self.to_addr
                         }]
@@ -580,13 +592,20 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .unwrap();
     assert_eq!(vout_status, 2, "live CKB cell with spent BTC vout must transition to binding (2)");
 
-    // === 2. Group A-2: CoTA Aggregator block cursor (lagging backoff + import) ===
+    // === 2. Group A-2: CoTA Aggregator block cursor (integer info mismatch + lagging backoff + "type":"mint") ===
     set_watermark(&pool, "cota_fetch", 0).await.unwrap();
     let cota_client = MockCotaClient {
         lagging: AtomicBool::new(true),
+        info_mismatch: AtomicBool::new(true),
         tx_hash: tx1_hash_hex.clone(),
         to_addr: addr_a_str.clone(),
     };
+    assert_eq!(
+        run_cota_step(&pool, &cfg, &cota_client, 10).await.unwrap(),
+        CotaStepOutcome::AggregatorLagging,
+        "integer get_aggregator_info mismatch must return AggregatorLagging"
+    );
+    cota_client.info_mismatch.store(false, Ordering::SeqCst);
     assert_eq!(
         run_cota_step(&pool, &cfg, &cota_client, 10).await.unwrap(),
         CotaStepOutcome::AggregatorLagging
@@ -603,6 +622,14 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .await
     .unwrap();
     assert_eq!(cota_items, 1);
+    let cota_action: i32 = sqlx::query_scalar(
+        "SELECT action FROM token_transfers WHERE transaction_id = $1 LIMIT 1",
+    )
+    .bind(tx1_id as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(cota_action, 1, "CoTA `type: \"mint\"` must map to action = 1 (mint)");
 
     // === 3. Group A-3: Fiber Graph Detect (with paranoia soft-delete) + UpdateFiberChannel ===
     // Outpoint = tx1_hash + cell_index 1 (LE u32: 01000000)
@@ -615,6 +642,15 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .await
         .expect("fiber graph detect pass 1");
     assert_eq!((n_nodes, n_ch), (2, 1));
+    // Regression check (P1 #9): open channel must populate fiber_account_books!
+    let open_fab_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM fiber_account_books WHERE ckb_transaction_id = $1",
+    )
+    .bind(tx1_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(open_fab_cnt, 1, "fiber_graph_detect must insert fiber_account_books for open tx");
 
     // Pass 2: omit second node -> soft-deleted (`deleted_at IS NOT NULL`)
     fiber_client.omit_second_node.store(true, Ordering::SeqCst);
@@ -676,21 +712,94 @@ async fn worker_all_8_groups_end_to_end_pg() {
     assert_eq!(c_h24, 1);
 
     // === 6. Group B-6: DAO Unclaimed Compensation + Average Deposit Time ===
+    // Regression check (P0 #14): seed a non-depositor address with stale non-zero unclaimed_compensation
+    // and verify refresh_unclaimed_compensation resets it to 0!
+    let stale_addr_id: i64 = sqlx::query_scalar(
+        "INSERT INTO addresses (address_hash, lock_hash, is_depositor, unclaimed_compensation, visible, created_at, updated_at) \
+         VALUES ($1, $2, false, 99999, true, NOW(), NOW()) RETURNING id",
+    )
+    .bind(b"ckb1stale_non_depositor_addr")
+    .bind(b"0x9999999999999999999999999999999999999999999999999999999999999999")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
     let (unclaimed, addrs_upd) = refresh_unclaimed_compensation(&pool)
         .await
         .expect("refresh_unclaimed_compensation");
     assert_eq!(unclaimed, 4_490_000_000); // 5% of (1000 - 102) CKB
-    assert_eq!(addrs_upd, 1);
+    assert_eq!(addrs_upd, 2, "must update both active depositor and stale non-depositor");
+    let stale_reset: BigDecimal =
+        sqlx::query_scalar("SELECT unclaimed_compensation FROM addresses WHERE id = $1")
+            .bind(stale_addr_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(stale_reset, BigDecimal::from(0u8), "stale unclaimed_compensation must reset to 0");
     let avg_upd = refresh_average_deposit_time(&pool)
         .await
         .expect("refresh_average_deposit_time");
     assert_eq!(avg_upd, 1);
 
     // === 7. Group B-7: DailyStatistic (+ forked_events repair), UdtHourlyStatistic, RgbppAssetsStatistic ===
+    // Regression check (P0 #15): seed Bug Bounty address in CKB2021 full format (matching lock_hash!)
+    // and verify locked_capacity picks up its balance!
+    let bug_bounty_lock_hash =
+        ckb_explorer_core::external::address_to_lock_hash("ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc");
+    sqlx::query(
+        "INSERT INTO addresses (address_hash, lock_hash, balance, visible, created_at, updated_at) \
+         VALUES ($1, $2, 123456789, true, NOW(), NOW())",
+    )
+    .bind(b"ckb1qzda0cr08m85hc8jlnfp3zer7xulejywt49kt2rr0vthywaa50xwsq_bug_bounty_full")
+    .bind(bug_bounty_lock_hash.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+
     let gen = generate_daily_statistic_for_day(&pool, &cfg, yesterday_start)
         .await
         .expect("generate_daily_statistic_for_day");
     assert!(gen);
+
+    // Regression checks (P0 #15 & #16): locked_capacity > 0 and JSONB distribution buckets are JSON numbers!
+    let ds_row = sqlx::query(
+        "SELECT locked_capacity, address_balance_distribution, block_time_distribution, \
+                epoch_time_distribution, epoch_length_distribution \
+         FROM daily_statistics WHERE created_at_unixtimestamp = $1",
+    )
+    .bind(yesterday_start as i32)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let locked_cap: BigDecimal = ds_row.try_get("locked_capacity").unwrap();
+    assert_eq!(
+        locked_cap,
+        BigDecimal::from(123_456_789i64),
+        "Bug Bounty balance must be resolved via canonical lock_hash"
+    );
+    let abd: Value = ds_row.try_get("address_balance_distribution").unwrap();
+    assert!(
+        abd[0][0].is_i64(),
+        "address_balance_distribution bucket must be a JSON integer, got {:?}",
+        abd[0][0]
+    );
+    let btd: Value = ds_row.try_get("block_time_distribution").unwrap();
+    assert!(
+        btd[0][0].is_f64(),
+        "block_time_distribution bucket must be a JSON number, got {:?}",
+        btd[0][0]
+    );
+    let etd: Value = ds_row.try_get("epoch_time_distribution").unwrap();
+    assert!(
+        etd[0][0].is_i64(),
+        "epoch_time_distribution bucket must be a JSON integer, got {:?}",
+        etd[0][0]
+    );
+    let eld: Value = ds_row.try_get("epoch_length_distribution").unwrap();
+    assert!(
+        eld[0][0].is_i64(),
+        "epoch_length_distribution bucket must be a JSON integer, got {:?}",
+        eld[0][0]
+    );
 
     // Seed a pending cross-day forked_event and verify run_daily_statistics_and_fork_repair processes it
     sqlx::query(
@@ -750,7 +859,141 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .await
     .unwrap();
     let ranking: Value = srow.try_get("address_balance_ranking").unwrap();
-    assert_eq!(ranking.as_array().unwrap().len(), 1);
+    assert_eq!(ranking.as_array().unwrap().len(), 2); // addr_a + bug_bounty
     let fees: Value = srow.try_get("transaction_fee_rates").unwrap();
     assert_eq!(fees.as_array().unwrap().len(), 2);
+
+    // === 9. Regression check (P0 #13): newly created type_script for an ALREADY-probed SSRI contract is backfilled ===
+    let ssri_code_raw = hex::decode(ssri_code_hex.trim_start_matches("0x")).unwrap();
+    let new_ssri_ts_id: i64 = sqlx::query_scalar(
+        "INSERT INTO type_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+         VALUES ('0xbeef', $1, 'type', '0x7777777777777777777777777777777777777777777777777777777777777777', NOW(), NOW()) \
+         RETURNING id",
+    )
+    .bind(&ssri_code_raw)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let new_ssri_cell_id: i64 = sqlx::query_scalar(
+        "INSERT INTO cell_outputs \
+            (capacity, ckb_transaction_id, status, address_id, block_id, tx_hash, cell_index, \
+             cell_type, block_timestamp, data_size, occupied_capacity, type_hash, type_script_id, \
+             created_at, updated_at) \
+         VALUES (10000000000, $1, 0, $2, $3, $4, 9, 0, $5, 16, 10000000000, \
+                 '0x7777777777777777777777777777777777777777777777777777777777777777', $6, NOW(), NOW()) \
+         RETURNING id",
+    )
+    .bind(tx2_id)
+    .bind(BigDecimal::from(addr_a_id))
+    .bind(BigDecimal::from(b1_id))
+    .bind([0xbbu8; 32].as_slice())
+    .bind(BigDecimal::from(b1_ts_ms))
+    .bind(new_ssri_ts_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO cell_data (cell_output_id, data) VALUES ($1, $2)")
+        .bind(new_ssri_cell_id)
+        .bind(&500u128.to_le_bytes()[..])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let _ = run_ssri_probe_step(&pool, &MockSsriClient, 10)
+        .await
+        .expect("ssri post-probe backfill");
+    let ssri_udt_cnt2: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM udts WHERE udt_type = 8")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        ssri_udt_cnt2, 2,
+        "new type_script using an already-probed SSRI contract must be backfilled into udts"
+    );
+
+    // === 10. Regression check (P0 #11): cross-block RGB++ spend creates bitcoin_vins, spending btc_account_books, binding->normal & annotation ===
+    let b2_id: i64 = sqlx::query_scalar(
+        "INSERT INTO blocks \
+            (block_hash, number, parent_hash, timestamp, epoch, start_number, length, dao, \
+             ckb_transactions_count, created_at, updated_at) \
+         VALUES ($1, 2, $2, $3, 0, 0, 10, $4, 1, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x22u8; 32][..])
+    .bind(&[0x11u8; 32][..])
+    .bind(b1_ts_ms + 10_000)
+    .bind(&dao_b1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let tx3_id: i64 = sqlx::query_scalar(
+        "INSERT INTO ckb_transactions \
+            (tx_hash, block_id, block_number, block_timestamp, tx_status, is_cellbase, tx_index, \
+             created_at, updated_at) \
+         VALUES ($1, $2, 2, $3, 2, false, 1, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x33u8; 32][..])
+    .bind(b2_id)
+    .bind(b1_ts_ms + 10_000)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE cell_outputs SET status = 1, consumed_by_id = $2, consumed_block_timestamp = $3 \
+         WHERE id = $1 AND status = 0",
+    )
+    .bind(rgbpp_cell_id)
+    .bind(BigDecimal::from(tx3_id))
+    .bind(BigDecimal::from(b1_ts_ms + 10_000))
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO cell_inputs \
+            (ckb_transaction_id, block_id, previous_cell_output_id, from_cell_base, previous_index, \
+             since, index, cell_type, created_at, updated_at) \
+         VALUES ($1, $2, $3, false, 0, 0, 0, 0, NOW(), NOW())",
+    )
+    .bind(tx3_id)
+    .bind(b2_id)
+    .bind(rgbpp_cell_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let btc_blocks2 = run_bitcoin_detect_step(&pool, &cfg, &btc_client, 10)
+        .await
+        .expect("bitcoin detect cross-block spend");
+    assert_eq!(btc_blocks2, 1);
+
+    let bvin_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM bitcoin_vins WHERE ckb_transaction_id = $1",
+    )
+    .bind(tx3_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(bvin_cnt, 1, "cross-block RGB++ spend must create bitcoin_vins");
+    let spend_bab_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM btc_account_books WHERE ckb_transaction_id = $1",
+    )
+    .bind(tx3_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(spend_bab_cnt, 1, "cross-block RGB++ spend must create spending btc_account_books");
+    let vout_status_after: i32 = sqlx::query_scalar(
+        "SELECT status FROM bitcoin_vouts WHERE cell_output_id = $1 AND op_return = false LIMIT 1",
+    )
+    .bind(rgbpp_cell_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(vout_status_after, 3, "cross-block RGB++ spend must transition binding (2) -> normal (3)");
+    let spend_annot_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM bitcoin_annotations WHERE ckb_transaction_id = $1",
+    )
+    .bind(tx3_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(spend_annot_cnt, 1, "cross-block RGB++ spend must write bitcoin_annotations");
 }

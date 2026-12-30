@@ -251,7 +251,7 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
         let (u1_json, u1_ts, u1_fee) = parse_channel_update_info(ch.get("update_info_of_node1"));
         let (u2_json, u2_ts, u2_fee) = parse_channel_update_info(ch.get("update_info_of_node2"));
 
-        sqlx::query(
+        let ch_id: i64 = sqlx::query_scalar(
             "INSERT INTO fiber_graph_channels \
                 (channel_outpoint, node1, node2, created_timestamp, capacity, chain_hash, \
                  udt_id, open_transaction_id, cell_output_id, address_id, \
@@ -276,7 +276,8 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
                 update_info_of_node1 = EXCLUDED.update_info_of_node1, \
                 update_info_of_node2 = EXCLUDED.update_info_of_node2, \
                 deleted_at = NULL, \
-                updated_at = NOW()",
+                updated_at = NOW() \
+             RETURNING id",
         )
         .bind(outpoint)
         .bind(node1)
@@ -290,12 +291,26 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
         .bind(address_id)
         .bind(u1_ts)
         .bind(u2_ts)
-        .bind(u1_fee.map(BigDecimal::from))
-        .bind(u2_fee.map(BigDecimal::from))
+        .bind(BigDecimal::from(u1_fee.unwrap_or(0)))
+        .bind(BigDecimal::from(u2_fee.unwrap_or(0)))
         .bind(&u1_json)
         .bind(&u2_json)
-        .execute(&mut *db_tx)
+        .fetch_one(&mut *db_tx)
         .await?;
+
+        // Populate `fiber_account_books` for the channel open transaction (matching Ruby FiberGraphDetectWorker).
+        if let (Some(tx_id), Some(addr_id)) = (open_tx_id, address_id) {
+            sqlx::query(
+                "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
+                 VALUES ($1, $2, $3) \
+                 ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+            )
+            .bind(ch_id)
+            .bind(tx_id)
+            .bind(addr_id)
+            .execute(&mut *db_tx)
+            .await?;
+        }
     }
 
     // 3. Soft-delete missing nodes (+ cascade fiber_udt_cfg_infos) and missing channels (paranoia semantics).
@@ -456,7 +471,14 @@ fn parse_channel_update_info(val: Option<&Value>) -> (Value, Option<i64>, Option
     let enabled = obj.get("enabled").and_then(|v| v.as_bool());
     let outbound = obj.get("outbound_liquidity").cloned().unwrap_or(Value::Null);
     let tlc_expiry = parse_hex_i64(obj.get("tlc_expiry_delta"));
-    let tlc_min = parse_hex_i64(obj.get("tlc_minimum_value"));
+    // Use u128 for tlc_minimum_value so UDT channels with > i64::MAX base units never overflow.
+    let tlc_min_val = parse_hex_u128(obj.get("tlc_minimum_value")).map(|n| {
+        if let Ok(n64) = u64::try_from(n) {
+            Value::Number(serde_json::Number::from(n64))
+        } else {
+            Value::String(n.to_string())
+        }
+    });
     let fee_rate = parse_hex_i64(obj.get("fee_rate"));
 
     let out = json!({
@@ -464,7 +486,7 @@ fn parse_channel_update_info(val: Option<&Value>) -> (Value, Option<i64>, Option
         "enabled": enabled,
         "outbound_liquidity": outbound,
         "tlc_expiry_delta": tlc_expiry,
-        "tlc_minimum_value": tlc_min,
+        "tlc_minimum_value": tlc_min_val,
         "fee_rate": fee_rate,
     });
     (out, ts, fee_rate)
@@ -497,8 +519,8 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
 
         let u1: Value = r.try_get("update_info_of_node1")?;
         let u2: Value = r.try_get("update_info_of_node2")?;
-        let f1 = u1.get("fee_rate").and_then(|v| v.as_i64());
-        let f2 = u2.get("fee_rate").and_then(|v| v.as_i64());
+        let f1 = parse_hex_i64(u1.get("fee_rate"));
+        let f2 = parse_hex_i64(u2.get("fee_rate"));
         if let (Some(a), Some(b)) = (f1, f2) {
             pair_fee_sums.push(a + b);
         }
@@ -521,7 +543,7 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
         0
     };
     let medium_value_locked = median_i64(&mut caps);
-    let medium_fee_rate = median_i64(&mut all_fee_rates) as i32;
+    let medium_fee_rate = median_i64(&mut all_fee_rates).map(|v| v as i32);
 
     // `total_liquidity` matching FiberStatistic#total_liquidity
     let liq_rows = sqlx::query(
@@ -558,7 +580,8 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
 
     let mut liq_json = serde_json::Map::new();
     for (k, v) in liq_map {
-        liq_json.insert(k, Value::String(v.with_scale(0).to_string()));
+        // Match Ruby `Hash.new { |h, k| h[k] = 0.0 }` + `hash_value_to_s` float string formatting ("10000.0").
+        liq_json.insert(k, Value::String(v.with_scale(1).to_plain_string()));
     }
 
     let day_ts = beijing_beginning_of_day(chrono::Utc::now().timestamp()) as i32;
@@ -594,15 +617,15 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
     Ok(())
 }
 
-fn median_i64(vals: &mut [i64]) -> i64 {
+fn median_i64(vals: &mut [i64]) -> Option<i64> {
     if vals.is_empty() {
-        return 0;
+        return None;
     }
     vals.sort_unstable();
     let mid = vals.len() / 2;
-    if vals.len() % 2 == 1 {
+    Some(if vals.len() % 2 == 1 {
         vals[mid]
     } else {
         (vals[mid - 1] + vals[mid]) / 2
-    }
+    })
 }

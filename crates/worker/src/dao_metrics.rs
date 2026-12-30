@@ -99,9 +99,15 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool) -> Result<(i128, usiz
 
     let total_unclaimed = total_unmade + total_phase1;
 
-    // Update singleton `dao_contracts` row (`id = 1`)
+    // Ensure singleton `dao_contracts` row (`id = 1`) exists and update `unclaimed_compensation`.
     sqlx::query(
-        "UPDATE dao_contracts SET unclaimed_compensation = $2, updated_at = NOW() WHERE id = $1",
+        "INSERT INTO dao_contracts \
+            (id, total_deposit, claimed_compensation, depositors_count, unclaimed_compensation, \
+             created_at, updated_at) \
+         VALUES ($1, 0, 0, 0, $2, NOW(), NOW()) \
+         ON CONFLICT (id) DO UPDATE SET \
+            unclaimed_compensation = EXCLUDED.unclaimed_compensation, \
+            updated_at = NOW()",
     )
     .bind(DAO_CONTRACT_ID)
     .bind(BigDecimal::from(total_unclaimed))
@@ -109,14 +115,24 @@ pub async fn refresh_unclaimed_compensation(pool: &PgPool) -> Result<(i128, usiz
     .await
     .context("failed to update dao_contracts.unclaimed_compensation")?;
 
-    // Update all `addresses WHERE is_depositor = true`
-    let depositor_ids: Vec<i64> =
-        sqlx::query_scalar("SELECT id FROM addresses WHERE is_depositor = true")
-            .fetch_all(pool)
-            .await?;
+    // Update ALL addresses that are:
+    //  1) current depositors (`is_depositor = true`),
+    //  2) have a non-zero computed unclaimed compensation (including Phase-1 withdrawing cells when `dao_deposit == 0`), OR
+    //  3) previously had a non-zero `unclaimed_compensation` (so completed Phase-2 withdrawals reset cleanly to 0).
+    let existing_ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM addresses \
+         WHERE is_depositor = true OR COALESCE(unclaimed_compensation, 0) != 0",
+    )
+    .fetch_all(pool)
+    .await?;
+
+    let mut target_id_set: HashSet<i64> = existing_ids.into_iter().collect();
+    target_id_set.extend(per_addr.keys().copied());
+    let mut target_ids: Vec<i64> = target_id_set.into_iter().collect();
+    target_ids.sort_unstable();
 
     let mut updated_addrs = 0usize;
-    for chunk in depositor_ids.chunks(500) {
+    for chunk in target_ids.chunks(500) {
         let mut ids = Vec::with_capacity(chunk.len());
         let mut vals = Vec::with_capacity(chunk.len());
         for &aid in chunk {

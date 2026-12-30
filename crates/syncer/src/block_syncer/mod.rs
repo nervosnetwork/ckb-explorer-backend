@@ -98,17 +98,26 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
         guard.set_ssri_udt_code_hashes(set);
     }
 
-    /// Backfill any completed epochs missing an `epoch_statistics` row (runs once at startup).
+    /// Backfill any completed epochs (> 0) missing an `epoch_statistics` row (runs once at startup).
+    /// Scans only epochs strictly greater than the current `MAX(epoch_number)` to avoid full-table
+    /// scans over 15M+ historical blocks.
     pub async fn backfill_missing_epoch_statistics(&self) -> Result<usize> {
+        let max_epoch: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(epoch_number), 0)::bigint FROM epoch_statistics",
+        )
+        .fetch_one(&self.pool)
+        .await?;
+
         let rows = sqlx::query(
             "SELECT b.epoch, MAX(COALESCE(b.length, 0))::bigint AS len \
              FROM blocks b \
              LEFT JOIN epoch_statistics es ON es.epoch_number = b.epoch \
-             WHERE es.id IS NULL AND COALESCE(b.length, 0) > 0 \
+             WHERE b.epoch > $1 AND b.epoch > 0 AND es.id IS NULL AND COALESCE(b.length, 0) > 0 \
              GROUP BY b.epoch \
              HAVING COUNT(*) = MAX(COALESCE(b.length, 0)) \
              ORDER BY b.epoch ASC",
         )
+        .bind(max_epoch)
         .fetch_all(&self.pool)
         .await?;
 
@@ -139,12 +148,17 @@ impl<R: CkbSyncRpc + 'static> BlockSyncer<R> {
         with_advisory_lock(&self.pool, CKB_SYNCER_LOCK_NAME, move |mut conn| async move {
             let res = async {
                 let local_tip = load_local_tip(&mut conn).await?;
+                let target_num = u64::from(target_block.header.inner.number) as i64;
+                let expected_num = local_tip.as_ref().map(|t| t.number + 1).unwrap_or(0);
+                if target_num != expected_num {
+                    return Err(anyhow!(
+                        "block height mismatch under CkbSyncer lock: target={target_num}, expected={expected_num}"
+                    ));
+                }
                 if let Some(tip) = &local_tip {
-                    let target_num = u64::from(target_block.header.inner.number) as i64;
                     let target_parent = target_block.header.inner.parent_hash.as_bytes();
                     // Fork detected: parent_hash of next block does not match our local tip!
-                    if target_num == tip.number + 1 && target_parent != tip.block_hash_bytes.as_slice()
-                    {
+                    if target_parent != tip.block_hash_bytes.as_slice() {
                         tracing::warn!(
                             tip_number = tip.number,
                             tip_hash = %tip.block_hash_hex,

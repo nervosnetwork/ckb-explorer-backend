@@ -28,7 +28,7 @@ use crate::ssri::{run_ssri_probe_step, HttpSsriProbeClient};
 use crate::watermarks::{ensure_watermarks_table, try_with_task_lock};
 use anyhow::{anyhow, Context, Result};
 use ckb_explorer_core::Config;
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{postgres::PgPoolOptions, Executor, PgPool};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
@@ -47,11 +47,27 @@ pub async fn run_worker() -> Result<()> {
         .clone()
         .ok_or_else(|| anyhow!("DATABASE_URL is required for worker"))?;
 
+    // Work pool with UTC timezone & disabled statement_timeout (matching legacy Rails workers).
     let pool = PgPoolOptions::new()
-        .max_connections(cfg.db_max_connections.max(8))
+        .max_connections(cfg.db_max_connections.max(16))
+        .after_connect(|conn, _meta| {
+            Box::pin(async move {
+                conn.execute("SET TIME ZONE 'UTC'; SET statement_timeout = 0;")
+                    .await?;
+                Ok(())
+            })
+        })
         .connect(&db_url)
         .await
         .context("failed to connect worker to PostgreSQL")?;
+
+    // Dedicated advisory-lock pool so holding per-task session locks can NEVER exhaust or deadlock
+    // the main work query pool.
+    let lock_pool = PgPoolOptions::new()
+        .max_connections(16)
+        .connect(&db_url)
+        .await
+        .context("failed to connect worker advisory-lock pool to PostgreSQL")?;
 
     ensure_watermarks_table(&pool).await?;
 
@@ -96,6 +112,7 @@ pub async fn run_worker() -> Result<()> {
         let btc = Arc::new(btc_client);
         {
             let pool = pool.clone();
+            let lock_pool = lock_pool.clone();
             let cfg = cfg.clone();
             let btc = Arc::clone(&btc);
             let mut rx = shutdown_rx.clone();
@@ -104,7 +121,7 @@ pub async fn run_worker() -> Result<()> {
                     if *rx.borrow() {
                         break;
                     }
-                    let step_res = try_with_task_lock(&pool, "bitcoin_detect", |conn| {
+                    let step_res = try_with_task_lock(&lock_pool, "bitcoin_detect", |conn| {
                         let pool = pool.clone();
                         let cfg = cfg.clone();
                         let btc = Arc::clone(&btc);
@@ -139,9 +156,10 @@ pub async fn run_worker() -> Result<()> {
             let rx = shutdown_rx.clone();
             handles.push(spawn_periodic(
                 "bitcoin_vout_spent_checker",
+                Duration::from_secs(15),
                 Duration::from_secs(2 * 3600),
                 rx,
-                pool.clone(),
+                lock_pool.clone(),
                 move || {
                     let pool = pool.clone();
                     let cfg = cfg.clone();
@@ -160,6 +178,7 @@ pub async fn run_worker() -> Result<()> {
     if let Some(cota_client) = HttpCotaClient::from_config(&cfg) {
         let cota = Arc::new(cota_client);
         let pool = pool.clone();
+        let lock_pool = lock_pool.clone();
         let cfg = cfg.clone();
         let mut rx = shutdown_rx.clone();
         handles.push(tokio::spawn(async move {
@@ -167,7 +186,7 @@ pub async fn run_worker() -> Result<()> {
                 if *rx.borrow() {
                     break;
                 }
-                let step_res = try_with_task_lock(&pool, "cota_fetch", |conn| {
+                let step_res = try_with_task_lock(&lock_pool, "cota_fetch", |conn| {
                     let pool = pool.clone();
                     let cfg = cfg.clone();
                     let cota = Arc::clone(&cota);
@@ -203,9 +222,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "fiber_graph_detect",
+            Duration::from_secs(20),
             Duration::from_secs(4 * 3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 let fiber = Arc::clone(&fiber);
@@ -221,9 +241,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "update_fiber_channels",
+            Duration::from_secs(25),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
@@ -243,9 +264,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "ssri_contract_probe",
+            Duration::from_secs(5),
             Duration::from_secs(30),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 let ssri = Arc::clone(&ssri);
@@ -260,26 +282,43 @@ pub async fn run_worker() -> Result<()> {
         ));
     }
 
-    // --- Group B-5: Unified 24h sliding windows + contract stats (every 1h) ---
+    // --- Group B-5: Unified 24h sliding windows (every 1h) + contract stats (every 6h) ---
     {
         let p = pool.clone();
         handles.push(spawn_periodic(
-            "sliding_windows_and_contracts",
+            "sliding_windows_h24",
+            Duration::from_secs(30),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
                     let u = refresh_udts_h24(&p).await?;
                     let tc = refresh_token_collections_h24(&p).await?;
-                    let c = refresh_contracts_stats(&p).await?;
                     tracing::info!(
                         udts_updated = u,
                         collections_updated = tc,
-                        contracts_updated = c,
-                        "sliding_windows_and_contracts completed"
+                        "sliding_windows_h24 completed"
                     );
+                    Ok(())
+                }
+            },
+        ));
+    }
+    {
+        let p = pool.clone();
+        handles.push(spawn_periodic(
+            "contracts_stats",
+            Duration::from_secs(45),
+            Duration::from_secs(6 * 3600),
+            shutdown_rx.clone(),
+            lock_pool.clone(),
+            move || {
+                let p = p.clone();
+                async move {
+                    let c = refresh_contracts_stats(&p).await?;
+                    tracing::info!(contracts_updated = c, "contracts_stats completed");
                     Ok(())
                 }
             },
@@ -291,9 +330,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "dao_unclaimed_compensation",
+            Duration::from_secs(35),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
@@ -312,9 +352,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "dao_average_deposit_time",
+            Duration::from_secs(50),
             Duration::from_secs(6 * 3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
@@ -332,9 +373,10 @@ pub async fn run_worker() -> Result<()> {
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "daily_snapshots",
+            Duration::from_secs(40),
             Duration::from_secs(1800),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -356,15 +398,16 @@ pub async fn run_worker() -> Result<()> {
         ));
     }
 
-    // --- Group B-8: UDT holder allocations (10m), Bitcoin stats (30m), MatViews & StatisticInfo (1h/4h) ---
+    // --- Group B-8: UDT holder allocations (10m), Bitcoin stats (30m aligned to :00/:30), MatViews & StatisticInfo (1h/4h) ---
     {
         let p = pool.clone();
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "udt_holder_allocations",
+            Duration::from_secs(10),
             Duration::from_secs(600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -380,11 +423,15 @@ pub async fn run_worker() -> Result<()> {
     }
     {
         let p = pool.clone();
+        let now_secs = chrono::Utc::now().timestamp();
+        let rem = now_secs.rem_euclid(1800) as u64;
+        let aligned_delay = Duration::from_secs(if rem == 0 { 0 } else { 1800 - rem });
         handles.push(spawn_periodic(
             "bitcoin_statistics",
+            aligned_delay,
             Duration::from_secs(1800),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
@@ -399,9 +446,10 @@ pub async fn run_worker() -> Result<()> {
         let cfg = cfg.clone();
         handles.push(spawn_periodic(
             "hourly_views_and_stats",
+            Duration::from_secs(55),
             Duration::from_secs(3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 let cfg = cfg.clone();
@@ -418,9 +466,10 @@ pub async fn run_worker() -> Result<()> {
         let p = pool.clone();
         handles.push(spawn_periodic(
             "statistic_info_4h",
+            Duration::from_secs(60),
             Duration::from_secs(4 * 3600),
             shutdown_rx.clone(),
-            pool.clone(),
+            lock_pool.clone(),
             move || {
                 let p = p.clone();
                 async move {
@@ -441,9 +490,10 @@ pub async fn run_worker() -> Result<()> {
 
 fn spawn_periodic<F, Fut>(
     task_name: &'static str,
+    initial_delay: Duration,
     period: Duration,
     mut shutdown_rx: watch::Receiver<bool>,
-    pool: PgPool,
+    lock_pool: PgPool,
     f: F,
 ) -> tokio::task::JoinHandle<()>
 where
@@ -451,7 +501,8 @@ where
     Fut: std::future::Future<Output = Result<()>> + Send,
 {
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(period);
+        let start = tokio::time::Instant::now() + initial_delay;
+        let mut interval = tokio::time::interval_at(start, period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tokio::select! {
@@ -460,7 +511,7 @@ where
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let res = try_with_task_lock(&pool, task_name, |conn| async {
+                    let res = try_with_task_lock(&lock_pool, task_name, |conn| async {
                         let r = f().await;
                         (conn, r)
                     })

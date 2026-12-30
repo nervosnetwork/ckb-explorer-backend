@@ -2,14 +2,14 @@ use crate::block_syncer::contracts::revert_contracts;
 use crate::block_syncer::dao::revert_dao;
 use crate::block_syncer::delta::{
     apply_address_deltas, apply_table_record_counts, AddressDelta, BlockSyncOutcome,
-    ConsumedCellInfo, CreatedCellInfo, Direction, LocalBlockTip, CELL_STATUS_LIVE,
-    RECEIVED_TX_FEE_PENDING, REWARD_STATUS_PENDING,
+    ConsumedCellInfo, CreatedCellInfo, Direction, LocalBlockTip, CELL_STATUS_DEAD,
+    CELL_STATUS_LIVE, RECEIVED_TX_FEE_PENDING, REWARD_STATUS_PENDING,
 };
 use crate::block_syncer::stats::delete_epoch_statistic;
 use crate::block_syncer::tokens::revert_tokens;
 use crate::block_syncer::udt::sync_udt_accounts_and_totals;
 use crate::cell_classifier::CellType;
-use crate::codecs::base_reward;
+use crate::codecs::{base_reward, decode_hex_bytea};
 use crate::tx_parser::ParsedScript;
 use anyhow::{Context, Result};
 use bigdecimal::BigDecimal;
@@ -94,7 +94,7 @@ pub async fn revert_tip_block(
         let type_hash: Option<String> = r.try_get("type_hash")?;
         let data_hash_hex = r
             .try_get::<Option<Vec<u8>>, _>("data_hash")?
-            .map(decode_hex_bytea);
+            .map(|b| decode_hex_bytea(&b));
         let lock_code_hash_hex = r
             .try_get::<Option<Vec<u8>>, _>("lock_code_hash")?
             .map(|b| format!("0x{}", hex::encode(&b)))
@@ -169,9 +169,10 @@ pub async fn revert_tip_block(
              FROM cell_outputs co \
              LEFT JOIN lock_scripts ls ON ls.id = co.lock_script_id \
              LEFT JOIN type_scripts ts ON ts.id = co.type_script_id \
-             WHERE co.consumed_by_id = ANY($1)",
+             WHERE co.status = $2 AND co.consumed_by_id = ANY($1)",
         )
         .bind(&tip_tx_ids_bd)
+        .bind(CELL_STATUS_DEAD)
         .fetch_all(&mut *db_tx)
         .await
         .context("failed to load tip consumed cells")?;
@@ -192,7 +193,7 @@ pub async fn revert_tip_block(
             let type_hash: Option<String> = r.try_get("type_hash")?;
             let data_hash_hex = r
                 .try_get::<Option<Vec<u8>>, _>("data_hash")?
-                .map(decode_hex_bytea);
+                .map(|b| decode_hex_bytea(&b));
             let lock_code_hash_hex = r
                 .try_get::<Option<Vec<u8>>, _>("lock_code_hash")?
                 .map(|b| format!("0x{}", hex::encode(&b)))
@@ -320,11 +321,53 @@ pub async fn revert_tip_block(
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
+        // Clean up any Bitcoin/RGB++ index rows derived from reverted transactions.
+        sqlx::query("DELETE FROM bitcoin_vouts WHERE ckb_transaction_id = ANY($1)")
+            .bind(&tip_tx_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM bitcoin_vins WHERE ckb_transaction_id = ANY($1)")
+            .bind(&tip_tx_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM bitcoin_transfers WHERE ckb_transaction_id = ANY($1)")
+            .bind(&tip_tx_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM bitcoin_annotations WHERE ckb_transaction_id = ANY($1)")
+            .bind(&tip_tx_ids)
+            .execute(&mut *db_tx)
+            .await?;
     }
     sqlx::query("DELETE FROM uncle_blocks WHERE block_id = $1")
         .bind(tip.id)
         .execute(&mut *db_tx)
         .await?;
+    sqlx::query("DELETE FROM block_statistics WHERE block_number = $1")
+        .bind(tip.number)
+        .execute(&mut *db_tx)
+        .await?;
+
+    // Rewind worker block watermarks if `sync_watermarks` table exists so replacement blocks
+    // at height `tip.number` are never skipped by `bitcoin_detect` / `cota_fetch`.
+    let has_watermarks: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.sync_watermarks') IS NOT NULL")
+            .fetch_one(&mut *db_tx)
+            .await
+            .unwrap_or(false);
+    if has_watermarks {
+        let rewind_to = tip.number - 1;
+        sqlx::query(
+            "UPDATE sync_watermarks \
+             SET last_block_number = $1, updated_at = NOW() \
+             WHERE task_name IN ('bitcoin_transaction_detect', 'cota_fetch') \
+               AND last_block_number >= $2",
+        )
+        .bind(rewind_to)
+        .bind(tip.number)
+        .execute(&mut *db_tx)
+        .await?;
+    }
 
     // Delete tip's created cell_outputs FIRST so intra-block created+spent cells are NEVER resurrected!
     sqlx::query("DELETE FROM cell_outputs WHERE block_id = $1")
@@ -339,10 +382,11 @@ pub async fn revert_tip_block(
         sqlx::query(
             "UPDATE cell_outputs \
              SET status = $1, consumed_by_id = NULL, consumed_block_timestamp = NULL, updated_at = NOW() \
-             WHERE consumed_by_id = ANY($2)",
+             WHERE status = $3 AND consumed_by_id = ANY($2)",
         )
         .bind(CELL_STATUS_LIVE)
         .bind(&tip_tx_ids_bd)
+        .bind(CELL_STATUS_DEAD)
         .execute(&mut *db_tx)
         .await?;
     }
@@ -369,7 +413,8 @@ pub async fn revert_tip_block(
     let target_num = tip.number - (cfg.proposal_window as i64) - 1;
     if target_num >= 1 {
         let target_row = sqlx::query(
-            "SELECT epoch, start_number::bigint AS start_number, length::bigint AS length \
+            "SELECT epoch, COALESCE(start_number, 0)::bigint AS start_number, \
+                    COALESCE(length, 0)::bigint AS length \
              FROM blocks WHERE number = $1 LIMIT 1",
         )
         .bind(target_num)
@@ -467,13 +512,4 @@ pub async fn revert_tip_block(
         created_cells: created_cells.len(),
         consumed_cells: consumed_cells.len(),
     })
-}
-
-fn decode_hex_bytea(b: Vec<u8>) -> String {
-    if b.starts_with(b"0x") {
-        if let Ok(s) = String::from_utf8(b.clone()) {
-            return s;
-        }
-    }
-    format!("0x{}", hex::encode(&b))
 }

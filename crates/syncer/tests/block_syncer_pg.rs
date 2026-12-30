@@ -660,6 +660,59 @@ async fn block_syncer_apply_revert_identity_all_domains() {
         .await
         .unwrap();
     assert_eq!(contract_cnt, 1, "custom lock script cell_dep must be inline-discovered");
+    // Regression check (P0 #5): newly discovered lock contract with pre-existing cells must NOT go negative!
+    let (ref_cnt, ref_cap): (BigDecimal, BigDecimal) = sqlx::query_as(
+        "SELECT referring_cells_count, total_referring_cells_capacity FROM contracts WHERE is_lock_script = true LIMIT 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(
+        ref_cnt > 0u8 && ref_cap > 0u8,
+        "newly discovered lock contract must initialize exact positive live referring cells (got cnt={ref_cnt}, cap={ref_cap})"
+    );
+
+    // Regression check (P0 #2): height guard under CkbSyncer lock must reject out-of-sequence heights!
+    let bad_height_block = build_block(
+        5,
+        block1.header.hash.clone(),
+        1_700_000_050_000,
+        encode_epoch(0, 5, 10),
+        byte32_from_dao(2_000, 10_000_000_000_000_000, 0, 0),
+        vec![make_cellbase_tx(5, &lock_a, b"ckb/0.119.0", vec![], vec![])],
+        vec![],
+        55,
+    );
+    assert!(
+        syncer.sync_block_step(bad_height_block).await.is_err(),
+        "sync_block_step must reject height != tip + 1 under CkbSyncer lock"
+    );
+
+    // Regression check (P0 #4): load_ssri_udt_code_hashes must decode bytea `ssri_contracts.code_hash`!
+    let ssri_test_ch = "0x1111111111111111111111111111111111111111111111111111111111111111";
+    let cid_for_ssri: i64 = sqlx::query_scalar("SELECT id FROM contracts LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO ssri_contracts (contract_id, methods, is_udt, code_hash, hash_type, created_at, updated_at) \
+         VALUES ($1, ARRAY['2f87f08056af234d'], true, $2, 'type', NOW(), NOW())",
+    )
+    .bind(cid_for_ssri)
+    .bind(ssri_test_ch.as_bytes())
+    .execute(&pool)
+    .await
+    .unwrap();
+    let loaded_ssri = ckb_explorer_syncer::pool_syncer::load_ssri_udt_code_hashes(&pool).await;
+    assert!(
+        loaded_ssri.contains(&(ssri_test_ch.to_string(), "type".to_string())),
+        "load_ssri_udt_code_hashes must decode bytea ssri_contracts.code_hash"
+    );
+    sqlx::query("DELETE FROM ssri_contracts WHERE contract_id = $1")
+        .bind(cid_for_ssri)
+        .execute(&pool)
+        .await
+        .unwrap();
 
     // === SNAPSHOT AT BLOCK 1 ===
     let snap_after_b1 = snapshot_db_state(&pool).await.expect("snapshot at block 1");
@@ -730,13 +783,13 @@ async fn block_syncer_apply_revert_identity_all_domains() {
     let out2 = syncer.sync_block_step(block2.clone()).await.expect("apply block 2");
     assert_eq!(out2.direction, Direction::Forward);
 
-    // Epoch 0 must have been computed immediately!
+    // Regression check (P1 #4): Epoch 0 must NOT be inserted into epoch_statistics (matching Ruby).
     let epoch0_cnt: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM epoch_statistics WHERE epoch_number = 0")
             .fetch_one(&pool)
             .await
             .unwrap();
-    assert_eq!(epoch0_cnt, 1, "completing last block of Epoch 0 must upsert epoch_statistics");
+    assert_eq!(epoch0_cnt, 0, "Epoch 0 must NOT be inserted into epoch_statistics");
 
     // === SNAPSHOT AT BLOCK 2 ===
     let snap_after_b2 = snapshot_db_state(&pool).await.expect("snapshot at block 2");

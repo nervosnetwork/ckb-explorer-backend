@@ -1,13 +1,22 @@
 use crate::dao_metrics::load_block_daos;
-use crate::watermarks::{beijing_beginning_of_day, decode_hex_bytea};
+use crate::watermarks::{beijing_beginning_of_day, decode_hex_bytea, BEIJING_OFFSET_SECS};
 use anyhow::{Context, Result};
-use bigdecimal::BigDecimal;
+use bigdecimal::{BigDecimal, RoundingMode};
+use chrono::{DateTime, FixedOffset, Months};
+use ckb_explorer_core::external::address_to_lock_hash;
 use ckb_explorer_core::Config;
+use ckb_explorer_syncer::block_syncer::stats::maybe_upsert_epoch_statistic;
 use ckb_explorer_syncer::codecs::{calc_dao_interest, parse_dao_header};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Row};
 use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
+
+fn format_ratio(bd: BigDecimal) -> String {
+    bd.with_scale_round(18, RoundingMode::HalfUp)
+        .normalized()
+        .to_plain_string()
+}
 
 const BURN_QUOTA_SHANNONS: i128 = 840_000_000_000_000_000; // 8.4B CKB * 10^8
 const MAINNET_GENESIS_TS_MS: i64 = 1_573_852_190_812;
@@ -19,9 +28,12 @@ const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
 pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -> Result<usize> {
     let mut generated = 0usize;
 
-    // 1. Cross-day forked_events repair (`Charts::ForkedEventProcessor`)
+    // 1. Cross-day forked_events repair (`Charts::ForkedEventProcessor`):
+    //    Rebuilds BOTH affected `epoch_statistics` AND the contiguous range of `daily_statistics`
+    //    from the earliest affected day through the latest generated day.
     let pending_forks = sqlx::query(
-        "SELECT id, block_timestamp::bigint AS bts FROM forked_events WHERE status = 0",
+        "SELECT id, epoch_number::bigint AS ep, block_timestamp::bigint AS bts \
+         FROM forked_events WHERE status = 0",
     )
     .fetch_all(pool)
     .await?;
@@ -35,26 +47,57 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
         .await?;
 
         let mut fork_ids: Vec<i64> = Vec::with_capacity(pending_forks.len());
-        let mut days_to_repair: HashSet<i64> = HashSet::new();
+        let mut epochs_to_repair: HashSet<i64> = HashSet::new();
+        let mut min_affected_day: Option<i64> = None;
+
         for r in pending_forks {
             let fid: i64 = r.try_get("id")?;
+            let ep: i64 = r.try_get("ep")?;
             let bts: i64 = r.try_get("bts")?;
             fork_ids.push(fid);
-            if let Some((latest_day_ts, latest_block_ts)) = latest_ds {
+            if ep > 0 {
+                epochs_to_repair.insert(ep);
+            }
+            if let Some((_latest_day_ts, latest_block_ts)) = latest_ds {
                 if bts < latest_block_ts {
                     let affected_day = beijing_beginning_of_day(bts / 1000);
-                    days_to_repair.insert(affected_day);
-                    days_to_repair.insert(latest_day_ts as i64);
+                    min_affected_day = Some(match min_affected_day {
+                        Some(prev) => prev.min(affected_day),
+                        None => affected_day,
+                    });
                 }
             }
         }
-        let mut sorted_days: Vec<i64> = days_to_repair.into_iter().collect();
-        sorted_days.sort_unstable();
-        for day_ts in sorted_days {
-            if generate_daily_statistic_for_day(pool, cfg, day_ts).await? {
-                generated += 1;
+
+        // Repair affected completed epochs (> 0)
+        let mut sorted_epochs: Vec<i64> = epochs_to_repair.into_iter().collect();
+        sorted_epochs.sort_unstable();
+        for ep in sorted_epochs {
+            let ep_len: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(COALESCE(length, 0))::bigint FROM blocks WHERE epoch = $1",
+            )
+            .bind(ep)
+            .fetch_optional(pool)
+            .await?
+            .flatten();
+            if let Some(len) = ep_len.filter(|&l| l > 0) {
+                let mut db_tx = pool.begin().await?;
+                let _ = maybe_upsert_epoch_statistic(&mut db_tx, ep, len).await?;
+                db_tx.commit().await?;
             }
         }
+
+        // Repair contiguous range of daily_statistics from earliest affected day through latest_day_ts
+        if let (Some(start_day), Some((latest_day_ts, _))) = (min_affected_day, latest_ds) {
+            let mut cursor = start_day;
+            while cursor <= latest_day_ts as i64 {
+                if generate_daily_statistic_for_day(pool, cfg, cursor).await? {
+                    generated += 1;
+                }
+                cursor += 86_400;
+            }
+        }
+
         sqlx::query("UPDATE forked_events SET status = 1, updated_at = NOW() WHERE id = ANY($1)")
             .bind(&fork_ids)
             .execute(pool)
@@ -201,13 +244,9 @@ pub async fn generate_daily_statistic_for_day(
     let claimed_compensation = yday.claimed_compensation + claimed_today;
     let deposit_compensation = unclaimed_compensation + claimed_compensation;
 
-    // 3. Estimated APC (NervosDAO formula matching DaoContract#estimated_apc)
-    let fraction_epoch = if tip_b.length > 0 {
-        tip_b.epoch as f64 + (tip_b.number - tip_b.start_number) as f64 / tip_b.length as f64
-    } else {
-        tip_b.epoch as f64
-    };
-    let estimated_apc = compute_estimated_apc(fraction_epoch);
+    // 3. Estimated APC (exact RFC-0023 NervosDAO logarithmic integral matching DaoContract#estimated_apc)
+    let epoch_idx = (tip_b.number - tip_b.start_number).max(0);
+    let estimated_apc = compute_estimated_apc(tip_b.epoch, epoch_idx, tip_b.length.max(1));
 
     // 4. Mining reward, treasury, total_supply, knowledge_size, locked_capacity, circulating_supply, circulation_ratio
     let mining_reward_today = query_numeric_i128(
@@ -228,10 +267,12 @@ pub async fn generate_daily_statistic_for_day(
         .saturating_sub(BURN_QUOTA_SHANNONS * 6 / 10)
         .max(0);
 
+    // Query bug bounty balance by canonical `lock_hash` (addresses.address_hash stores CKB2021 full format!).
+    let bug_bounty_lock_hash = address_to_lock_hash(BUG_BOUNTY_ADDR);
     let bug_bounty_balance: i128 = sqlx::query_scalar::<_, Option<String>>(
-        "SELECT balance::text FROM addresses WHERE address_hash = $1 LIMIT 1",
+        "SELECT balance::text FROM addresses WHERE lock_hash = $1 LIMIT 1",
     )
-    .bind(BUG_BOUNTY_ADDR.as_bytes())
+    .bind(bug_bounty_lock_hash.as_bytes())
     .fetch_optional(pool)
     .await?
     .flatten()
@@ -314,14 +355,14 @@ pub async fn generate_daily_statistic_for_day(
         }
     }
     let elapsed_ms = (tip_b.timestamp - start_b.timestamp).max(1);
-    let avg_hash_rate = (&total_diff / BigDecimal::from(elapsed_ms)).to_plain_string();
+    let avg_hash_rate = format_ratio(&total_diff / BigDecimal::from(elapsed_ms));
     let avg_difficulty = if total_blocks_count > 0 {
-        (&total_diff / BigDecimal::from(total_blocks_count)).to_plain_string()
+        format_ratio(&total_diff / BigDecimal::from(total_blocks_count))
     } else {
         "0".to_string()
     };
     let uncle_rate = if total_blocks_count > 0 {
-        (BigDecimal::from(total_uncles) / BigDecimal::from(total_blocks_count)).to_plain_string()
+        format_ratio(BigDecimal::from(total_uncles) / BigDecimal::from(total_blocks_count))
     } else {
         "0".to_string()
     };
@@ -430,6 +471,7 @@ pub async fn generate_daily_statistic_for_day(
 }
 
 /// Daily `udt_hourly_statistics` snapshot (replaces `GenerateUdtHourlyStatisticWorker`, optimized SQL).
+/// Loops through all missing days up to yesterday (Beijing TZ) for multi-day catch-up.
 pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
@@ -441,69 +483,75 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
     .fetch_optional(pool)
     .await?;
 
-    let target_ts = match last_ts {
+    let mut cursor = match last_ts {
         Some(t) if (t as i64) >= yesterday_start => return Ok(0),
         Some(t) => (t as i64) + 86_400,
         None => yesterday_start,
     };
 
-    let res = sqlx::query(
-        "WITH target_udts AS ( \
-            SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
-         ), \
-         tx_stats AS ( \
-            SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            GROUP BY ut.udt_id \
-         ), \
-         in_amts AS ( \
-            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id \
-            GROUP BY ut.udt_id \
-         ), \
-         out_amts AS ( \
-            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-            FROM udt_transactions ut \
-            JOIN target_udts tu ON tu.id = ut.udt_id \
-            JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id \
-            GROUP BY ut.udt_id \
-         ), \
-         holders AS ( \
-            SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
-            FROM udt_holder_allocations \
-            GROUP BY udt_id \
-         ) \
-         INSERT INTO udt_hourly_statistics \
-            (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
-             created_at, updated_at) \
-         SELECT tu.id, \
-                COALESCE(ts.tx_cnt, 0), \
-                GREATEST(COALESCE(ia.amt, 0), COALESCE(oa.amt, 0))::numeric(40,0), \
-                COALESCE(h.cnt, 0), \
-                $1, NOW(), NOW() \
-         FROM target_udts tu \
-         LEFT JOIN tx_stats ts ON ts.udt_id = tu.id \
-         LEFT JOIN in_amts ia ON ia.udt_id = tu.id \
-         LEFT JOIN out_amts oa ON oa.udt_id = tu.id \
-         LEFT JOIN holders h ON h.udt_id = tu.id \
-         ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
-            ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
-            amount = EXCLUDED.amount, \
-            holders_count = EXCLUDED.holders_count, \
-            updated_at = NOW()",
-    )
-    .bind(target_ts as i32)
-    .execute(pool)
-    .await
-    .context("failed to generate udt_hourly_statistics")?;
+    let mut total_rows = 0usize;
+    while cursor <= yesterday_start {
+        let res = sqlx::query(
+            "WITH target_udts AS ( \
+                SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
+             ), \
+             tx_stats AS ( \
+                SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
+                FROM udt_transactions ut \
+                JOIN target_udts tu ON tu.id = ut.udt_id \
+                GROUP BY ut.udt_id \
+             ), \
+             in_amts AS ( \
+                SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
+                FROM udt_transactions ut \
+                JOIN target_udts tu ON tu.id = ut.udt_id \
+                JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id \
+                GROUP BY ut.udt_id \
+             ), \
+             out_amts AS ( \
+                SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
+                FROM udt_transactions ut \
+                JOIN target_udts tu ON tu.id = ut.udt_id \
+                JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id \
+                GROUP BY ut.udt_id \
+             ), \
+             holders AS ( \
+                SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
+                FROM udt_holder_allocations \
+                GROUP BY udt_id \
+             ) \
+             INSERT INTO udt_hourly_statistics \
+                (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
+                 created_at, updated_at) \
+             SELECT tu.id, \
+                    COALESCE(ts.tx_cnt, 0), \
+                    GREATEST(COALESCE(ia.amt, 0), COALESCE(oa.amt, 0))::numeric(40,0), \
+                    COALESCE(h.cnt, 0), \
+                    $1, NOW(), NOW() \
+             FROM target_udts tu \
+             LEFT JOIN tx_stats ts ON ts.udt_id = tu.id \
+             LEFT JOIN in_amts ia ON ia.udt_id = tu.id \
+             LEFT JOIN out_amts oa ON oa.udt_id = tu.id \
+             LEFT JOIN holders h ON h.udt_id = tu.id \
+             ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
+                ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
+                amount = EXCLUDED.amount, \
+                holders_count = EXCLUDED.holders_count, \
+                updated_at = NOW()",
+        )
+        .bind(cursor as i32)
+        .execute(pool)
+        .await
+        .context("failed to generate udt_hourly_statistics")?;
+        total_rows += res.rows_affected() as usize;
+        cursor += 86_400;
+    }
 
-    Ok(res.rows_affected() as usize)
+    Ok(total_rows)
 }
 
 /// Daily 6-metric `rgbpp_assets_statistics` snapshot (replaces `GenerateRgbppAssetsStatisticWorker`).
+/// Loops through all missing days up to yesterday (Beijing TZ) for multi-day catch-up.
 pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
@@ -515,116 +563,122 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
     .fetch_optional(pool)
     .await?;
 
-    let target_ts = match last_ts {
+    let mut cursor = match last_ts {
         Some(t) if (t as i64) >= yesterday_start => return Ok(0),
         Some(t) => (t as i64) + 86_400,
         None => yesterday_start,
     };
 
-    let ended_secs = target_ts + 86_399;
-    let ended_ms = (target_ts + 86_400) * 1000 - 1;
+    let mut total_inserted = 0usize;
+    while cursor <= yesterday_start {
+        let target_ts = cursor;
+        let ended_secs = target_ts + 86_399;
+        let ended_ms = (target_ts + 86_400) * 1000 - 1;
 
-    // 1. (ft_count=0, global=0)
-    let ft_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM udts WHERE udt_type IN (5, 6) AND block_timestamp <= $1",
-    )
-    .bind(ended_ms)
-    .fetch_one(pool)
-    .await?;
-
-    // 2. (dob_count=1, global=0)
-    let dob_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM token_collections \
-         WHERE standard = 'spore' AND block_timestamp <= $1",
-    )
-    .bind(ended_ms)
-    .fetch_one(pool)
-    .await?;
-
-    // 3. (transactions_count=3, btc=2)
-    let btc_tx_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*)::bigint FROM bitcoin_transactions WHERE time <= $1",
-    )
-    .bind(ended_secs)
-    .fetch_one(pool)
-    .await?;
-
-    // 4. (transactions_count=3, ckb=1) = |ft_tx_ids| + |dob_tx_ids|
-    let ft_txs: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT ut.ckb_transaction_id)::bigint \
-         FROM udt_transactions ut \
-         JOIN udts u ON u.id = ut.udt_id \
-         JOIN ckb_transactions ct ON ct.id = ut.ckb_transaction_id \
-         WHERE u.udt_type IN (5, 6) AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
-    )
-    .bind(ended_ms)
-    .fetch_one(pool)
-    .await?;
-    let dob_txs: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT tt.transaction_id)::bigint \
-         FROM token_transfers tt \
-         JOIN token_items ti ON ti.id = tt.item_id \
-         JOIN token_collections tc ON tc.id = ti.collection_id \
-         JOIN ckb_transactions ct ON ct.id = tt.transaction_id \
-         WHERE tc.standard = 'spore' AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
-    )
-    .bind(ended_ms)
-    .fetch_one(pool)
-    .await?;
-    let ckb_tx_count = ft_txs + dob_txs;
-
-    // 5 & 6. holders_count (btc=2 and ckb=1)
-    let btc_holders: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
-         FROM bitcoin_address_mappings bam \
-         WHERE bam.created_at <= to_timestamp($1) \
-           AND bam.ckb_address_id IN ( \
-               SELECT DISTINCT ua.address_id FROM udt_accounts ua \
-               JOIN udts u ON u.id = ua.udt_id \
-               WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true AND ua.amount > 0 \
-           )",
-    )
-    .bind(ended_secs as f64)
-    .fetch_one(pool)
-    .await?;
-
-    let ckb_holders: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT ua.address_id)::bigint \
-         FROM udt_accounts ua \
-         JOIN udts u ON u.id = ua.udt_id \
-         WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true \
-           AND ua.amount > 0 AND ua.created_at <= to_timestamp($1)",
-    )
-    .bind(ended_secs as f64)
-    .fetch_one(pool)
-    .await?;
-
-    let metrics: [(i32, i32, i64); 6] = [
-        (0, 0, ft_count),
-        (1, 0, dob_count),
-        (3, 2, btc_tx_count),
-        (3, 1, ckb_tx_count),
-        (2, 2, btc_holders),
-        (2, 1, ckb_holders),
-    ];
-
-    for (indicator, network, val) in metrics {
-        sqlx::query(
-            "INSERT INTO rgbpp_assets_statistics \
-                (indicator, network, value, created_at_unixtimestamp, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, NOW(), NOW()) \
-             ON CONFLICT (indicator, network, created_at_unixtimestamp) DO UPDATE SET \
-                value = EXCLUDED.value, updated_at = NOW()",
+        // 1. (ft_count=0, global=0)
+        let ft_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM udts WHERE udt_type IN (5, 6) AND block_timestamp <= $1",
         )
-        .bind(indicator)
-        .bind(network)
-        .bind(BigDecimal::from(val))
-        .bind(target_ts as i32)
-        .execute(pool)
+        .bind(ended_ms)
+        .fetch_one(pool)
         .await?;
+
+        // 2. (dob_count=1, global=0)
+        let dob_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM token_collections \
+             WHERE standard = 'spore' AND block_timestamp <= $1",
+        )
+        .bind(ended_ms)
+        .fetch_one(pool)
+        .await?;
+
+        // 3. (transactions_count=3, btc=2)
+        let btc_tx_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*)::bigint FROM bitcoin_transactions WHERE time <= $1",
+        )
+        .bind(ended_secs)
+        .fetch_one(pool)
+        .await?;
+
+        // 4. (transactions_count=3, ckb=1) = |ft_tx_ids| + |dob_tx_ids|
+        let ft_txs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT ut.ckb_transaction_id)::bigint \
+             FROM udt_transactions ut \
+             JOIN udts u ON u.id = ut.udt_id \
+             JOIN ckb_transactions ct ON ct.id = ut.ckb_transaction_id \
+             WHERE u.udt_type IN (5, 6) AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
+        )
+        .bind(ended_ms)
+        .fetch_one(pool)
+        .await?;
+        let dob_txs: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT tt.transaction_id)::bigint \
+             FROM token_transfers tt \
+             JOIN token_items ti ON ti.id = tt.item_id \
+             JOIN token_collections tc ON tc.id = ti.collection_id \
+             JOIN ckb_transactions ct ON ct.id = tt.transaction_id \
+             WHERE tc.standard = 'spore' AND ct.tx_status = 2 AND ct.block_timestamp <= $1",
+        )
+        .bind(ended_ms)
+        .fetch_one(pool)
+        .await?;
+        let ckb_tx_count = ft_txs + dob_txs;
+
+        // 5 & 6. holders_count (btc=2 and ckb=1)
+        let btc_holders: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
+             FROM bitcoin_address_mappings bam \
+             WHERE bam.created_at <= (to_timestamp($1) AT TIME ZONE 'UTC') \
+               AND bam.ckb_address_id IN ( \
+                   SELECT DISTINCT ua.address_id FROM udt_accounts ua \
+                   JOIN udts u ON u.id = ua.udt_id \
+                   WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true AND ua.amount > 0 \
+               )",
+        )
+        .bind(ended_secs as f64)
+        .fetch_one(pool)
+        .await?;
+
+        let ckb_holders: i64 = sqlx::query_scalar(
+            "SELECT COUNT(DISTINCT ua.address_id)::bigint \
+             FROM udt_accounts ua \
+             JOIN udts u ON u.id = ua.udt_id \
+             WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true \
+               AND ua.amount > 0 AND ua.created_at <= (to_timestamp($1) AT TIME ZONE 'UTC')",
+        )
+        .bind(ended_secs as f64)
+        .fetch_one(pool)
+        .await?;
+
+        let metrics: [(i32, i32, i64); 6] = [
+            (0, 0, ft_count),
+            (1, 0, dob_count),
+            (3, 2, btc_tx_count),
+            (3, 1, ckb_tx_count),
+            (2, 2, btc_holders),
+            (2, 1, ckb_holders),
+        ];
+
+        for (indicator, network, val) in metrics {
+            sqlx::query(
+                "INSERT INTO rgbpp_assets_statistics \
+                    (indicator, network, value, created_at_unixtimestamp, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, NOW(), NOW()) \
+                 ON CONFLICT (indicator, network, created_at_unixtimestamp) DO UPDATE SET \
+                    value = EXCLUDED.value, updated_at = NOW()",
+            )
+            .bind(indicator)
+            .bind(network)
+            .bind(BigDecimal::from(val))
+            .bind(target_ts as i32)
+            .execute(pool)
+            .await?;
+        }
+        total_inserted += 6;
+        cursor += 86_400;
     }
 
-    Ok(6)
+    Ok(total_inserted)
 }
 
 // ---------------------------------------------------------------------------
@@ -838,7 +892,9 @@ async fn compute_day_dao_unclaimed_and_avg_time(
         let days = BigDecimal::from(weighted_ms)
             / BigDecimal::from(total_cap)
             / BigDecimal::from(86_400_000i64);
-        days.with_scale(3).to_plain_string()
+        days.with_scale_round(3, RoundingMode::Down)
+            .normalized()
+            .to_plain_string()
     } else {
         "0".to_string()
     };
@@ -846,44 +902,107 @@ async fn compute_day_dao_unclaimed_and_avg_time(
     Ok((unmade_interest, phase1_interest, avg_days))
 }
 
-/// Exact `DaoContract#estimated_apc` (2190 epochs/year, 4-year halving checkpoints).
-fn compute_estimated_apc(fraction_epoch: f64) -> String {
-    const EPOCHS_PER_YEAR: f64 = 2190.0;
-    const BASE_PRIMARY: f64 = 33_600_000_000.0; // 33.6B CKB genesis
-    const SECONDARY_PER_YEAR: f64 = 1_344_000_000.0; // 1.344B CKB/year
-    const PRIMARY_YEAR_0: f64 = 4_200_000_000.0; // 4.2B CKB/year before first halving
+/// Exact RFC-0023 `DaoContract#estimated_apc` (2190 epochs/year, 8760-epoch 4-year halving checkpoints,
+/// piecewise logarithmic integral, `.truncate(4)` without trailing zeros).
+pub fn compute_estimated_apc(epoch_number: i64, epoch_index: i64, epoch_length: i64) -> String {
+    const GENESIS_ISSUANCE: f64 = 33_600_000_000.0;
+    const ANNUAL_PRIMARY_ISSUANCE_BASE: f64 = GENESIS_ISSUANCE / 8.0; // 4.2B
+    const PRIMARY_ISSUANCE_PER_YEAR_BASE: f64 = 4_200_000_000.0;
+    const EPOCHS_IN_ONE_NATURAL_YEAR: f64 = 2190.0;
+    const YEARS_IN_PERIOD: f64 = 4.0;
+    const EPOCHS_IN_PERIOD: f64 = EPOCHS_IN_ONE_NATURAL_YEAR * YEARS_IN_PERIOD; // 8760.0
+    const SECONDARY_ISSUANCE_PER_EPOCH: f64 = 1_344_000_000.0 / 2190.0;
 
-    let year = (fraction_epoch / EPOCHS_PER_YEAR).max(0.0);
-    let mut cumulative_primary = BASE_PRIMARY;
-    let mut full_halvings = 0u32;
-    let mut rem_years = year;
-    while rem_years >= 4.0 {
-        cumulative_primary += 4.0 * PRIMARY_YEAR_0 / (2.0_f64).powi(full_halvings as i32);
-        full_halvings += 1;
-        rem_years -= 4.0;
+    let start_epoch_number = epoch_number.max(0) as f64;
+    let scaled_end_epoch_number = start_epoch_number + EPOCHS_IN_ONE_NATURAL_YEAR - 1.0;
+    let ratio = 1.0;
+
+    let checkpoint_start = ((start_epoch_number + 1.0) / EPOCHS_IN_PERIOD).ceil() * EPOCHS_IN_PERIOD;
+    let checkpoint_end =
+        ((scaled_end_epoch_number + 1.0) / EPOCHS_IN_PERIOD).floor() * EPOCHS_IN_PERIOD;
+
+    let mut checkpoints: Vec<i64> = Vec::new();
+    if checkpoint_end >= checkpoint_start {
+        let size = ((checkpoint_end - checkpoint_start) / EPOCHS_IN_PERIOD) as i64 + 1;
+        for idx in 0..size {
+            let cp = (idx as f64 * EPOCHS_IN_PERIOD + checkpoint_start - 1.0) as i64;
+            checkpoints.push(cp);
+        }
     }
-    let current_primary_rate = PRIMARY_YEAR_0 / (2.0_f64).powi(full_halvings as i32);
-    cumulative_primary += rem_years * current_primary_rate;
-    let cumulative_secondary = year * SECONDARY_PER_YEAR;
-    let total_issuance = cumulative_primary + cumulative_secondary;
-    if total_issuance <= 0.0 {
-        return "0".to_string();
+    let start_i = start_epoch_number as i64;
+    let end_i = scaled_end_epoch_number as i64;
+    if checkpoints.is_empty() || checkpoints[0] > start_i {
+        checkpoints.insert(0, start_i);
     }
-    let apc = (SECONDARY_PER_YEAR / total_issuance) * 100.0;
-    format!("{:.4}", (apc * 10_000.0).trunc() / 10_000.0)
+    if *checkpoints.last().unwrap() < end_i {
+        checkpoints.push(end_i);
+    }
+
+    let norm_len = epoch_length.max(1);
+    let norm_index = (epoch_index.max(0) * 1800) / norm_len;
+
+    let alpha_fn = |start_num: f64| -> f64 {
+        let period = ((start_num + 1.0) / EPOCHS_IN_PERIOD).floor() as i32;
+        let p = PRIMARY_ISSUANCE_PER_YEAR_BASE / 2.0_f64.powi(period) / EPOCHS_IN_ONE_NATURAL_YEAR;
+        p / SECONDARY_ISSUANCE_PER_EPOCH
+    };
+
+    let primary_issuance = |start_num: f64| -> f64 {
+        let periods = (start_num / EPOCHS_IN_PERIOD).floor() as i32;
+        let mut sum = GENESIS_ISSUANCE;
+        for item in 0..periods {
+            sum += (ANNUAL_PRIMARY_ISSUANCE_BASE * YEARS_IN_PERIOD) / 2.0_f64.powi(item);
+        }
+        sum + (ANNUAL_PRIMARY_ISSUANCE_BASE
+            * ((start_num + 1.0 - (periods as f64) * EPOCHS_IN_PERIOD)
+                / EPOCHS_IN_ONE_NATURAL_YEAR))
+            / 2.0_f64.powi(periods)
+    };
+
+    let secondary_issuance = |start_num: f64| -> f64 {
+        let deposit_fraction = start_num + (norm_index / 1800) as f64;
+        let epochs = if deposit_fraction > 0.0 {
+            deposit_fraction + 1.0
+        } else {
+            deposit_fraction
+        };
+        epochs * SECONDARY_ISSUANCE_PER_EPOCH
+    };
+
+    let mut compound = 1.0_f64;
+    for win in checkpoints.windows(2) {
+        let s_num = win[0] as f64;
+        let e_num = win[1] as f64;
+        let a = alpha_fn(s_num);
+        let sn = SECONDARY_ISSUANCE_PER_EPOCH * (e_num - s_num);
+        let total = primary_issuance(s_num) + secondary_issuance(s_num);
+        if total > 0.0 {
+            let r = (1.0 + (a + 1.0) * sn / total).ln() / (a + 1.0);
+            compound *= 1.0 + r;
+        }
+    }
+
+    let rate = compound - 1.0;
+    let apc = (rate * 100.0) / ratio;
+    BigDecimal::from_str(&format!("{apc:.12}"))
+        .unwrap_or_else(|_| BigDecimal::from(0u8))
+        .with_scale_round(4, RoundingMode::Down)
+        .normalized()
+        .to_plain_string()
 }
 
 async fn compute_address_balance_distribution(pool: &PgPool) -> Result<Value> {
-    let bounds: [(i64, Option<i64>, &str); 9] = [
-        (0, Some(100), "100"),
-        (100, Some(1_000), "1000"),
-        (1_000, Some(10_000), "10000"),
-        (10_000, Some(100_000), "100000"),
-        (100_000, Some(1_000_000), "1000000"),
-        (1_000_000, Some(10_000_000), "10000000"),
-        (10_000_000, Some(100_000_000), "100000000"),
-        (100_000_000, Some(1_000_000_000), "1000000000"),
-        (1_000_000_000, None, "10000000000"),
+    // Emit JSON numbers (not strings!) matching Ruby DailyStatistic JSONB schema.
+    let bounds: [(i64, Option<i64>, i64); 9] = [
+        (0, Some(100), 100),
+        (100, Some(1_000), 1_000),
+        (1_000, Some(10_000), 10_000),
+        (10_000, Some(100_000), 100_000),
+        (100_000, Some(1_000_000), 1_000_000),
+        (1_000_000, Some(10_000_000), 10_000_000),
+        (10_000_000, Some(100_000_000), 100_000_000),
+        (100_000_000, Some(1_000_000_000), 1_000_000_000),
+        (1_000_000_000, None, 10_000_000_000),
     ];
     let mut out = Vec::with_capacity(9);
     let mut cumulative = 0i64;
@@ -938,7 +1057,7 @@ async fn compute_block_time_distribution(pool: &PgPool, tip_number: i64) -> Resu
     let out: Vec<Value> = counts
         .into_iter()
         .enumerate()
-        .map(|(i, c)| json!([format!("{:.1}", (i + 1) as f64 / 10.0), c]))
+        .map(|(i, c)| json!([((i + 1) as f64) / 10.0, c]))
         .collect();
     Ok(Value::Array(out))
 }
@@ -965,9 +1084,9 @@ async fn compute_epoch_time_distribution(pool: &PgPool) -> Result<Value> {
         }
     }
     let mut out = Vec::with_capacity(121);
-    out.push(json!(["180", counts[0]]));
+    out.push(json!([180i64, counts[0]]));
     for (offset, &c) in counts[1..].iter().enumerate() {
-        out.push(json!([(181 + offset).to_string(), c]));
+        out.push(json!([(181 + offset) as i64, c]));
     }
     Ok(Value::Array(out))
 }
@@ -997,9 +1116,16 @@ async fn compute_epoch_length_distribution(pool: &PgPool, tip_epoch: i64) -> Res
     let out: Vec<Value> = counts
         .into_iter()
         .enumerate()
-        .map(|(i, c)| json!([((i + 8) * 100).to_string(), c]))
+        .map(|(i, c)| json!([((i + 8) * 100) as i64, c]))
         .collect();
     Ok(Value::Array(out))
+}
+
+fn bjt_sub_months_ms(bjt_dt: DateTime<FixedOffset>, months: u32) -> i64 {
+    bjt_dt
+        .checked_sub_months(Months::new(months))
+        .map(|d| d.timestamp() * 1000)
+        .unwrap_or_else(|| bjt_dt.timestamp() * 1000 - (months as i64) * 30 * 86_400_000)
 }
 
 async fn compute_ckb_hodl_wave(pool: &PgPool, cfg: &Config, t_ms: i64) -> Result<Value> {
@@ -1009,23 +1135,38 @@ async fn compute_ckb_hodl_wave(pool: &PgPool, cfg: &Config, t_ms: i64) -> Result
         TESTNET_GENESIS_TS_MS
     };
     let day_ms: i64 = 86_400_000;
+    let bjt_tz = FixedOffset::east_opt(BEIJING_OFFSET_SECS as i32).expect("valid +08:00");
+    let bjt_dt = DateTime::from_timestamp(t_ms / 1000, 0)
+        .unwrap_or_default()
+        .with_timezone(&bjt_tz);
+
+    // Calendar-exact boundaries matching Rails `years_ago` / `months_ago` / `weeks_ago` / `days_ago`.
+    let y3_ms = bjt_sub_months_ms(bjt_dt, 36);
+    let y1_ms = bjt_sub_months_ms(bjt_dt, 12);
+    let m6_ms = bjt_sub_months_ms(bjt_dt, 6);
+    let m3_ms = bjt_sub_months_ms(bjt_dt, 3);
+    let m1_ms = bjt_sub_months_ms(bjt_dt, 1);
+    let w1_ms = t_ms - 7 * day_ms;
+    let d1_ms = t_ms - day_ms;
+
+    // Tuple: (key, from_ms_opt, to_ms_inclusive, gate_boundary_ms_opt -> skip if genesis_ts > gate)
     let buckets: [(&str, Option<i64>, i64, Option<i64>); 8] = [
-        ("over_three_years", None, t_ms - 1095 * day_ms - 1, Some(1095 * day_ms)),
-        ("one_year_to_three_years", Some(t_ms - 1095 * day_ms), t_ms - 365 * day_ms - 1, Some(365 * day_ms)),
-        ("six_months_to_one_year", Some(t_ms - 365 * day_ms), t_ms - 180 * day_ms - 1, Some(180 * day_ms)),
-        ("three_months_to_six_months", Some(t_ms - 180 * day_ms), t_ms - 90 * day_ms - 1, Some(90 * day_ms)),
-        ("one_month_to_three_months", Some(t_ms - 90 * day_ms), t_ms - 30 * day_ms - 1, Some(30 * day_ms)),
-        ("one_week_to_one_month", Some(t_ms - 30 * day_ms), t_ms - 7 * day_ms - 1, None),
-        ("day_to_one_week", Some(t_ms - 7 * day_ms), t_ms - day_ms - 1, None),
-        ("latest_day", Some(t_ms - day_ms), t_ms - 1, None),
+        ("over_three_years", None, y3_ms - 1, Some(y3_ms)),
+        ("one_year_to_three_years", Some(y3_ms), y1_ms - 1, Some(y1_ms)),
+        ("six_months_to_one_year", Some(y1_ms), m6_ms - 1, Some(m6_ms)),
+        ("three_months_to_six_months", Some(m6_ms), m3_ms - 1, Some(m3_ms)),
+        ("one_month_to_three_months", Some(m3_ms), m1_ms - 1, Some(m1_ms)),
+        ("one_week_to_one_month", Some(m1_ms), w1_ms - 1, None),
+        ("day_to_one_week", Some(w1_ms), d1_ms - 1, None),
+        ("latest_day", Some(d1_ms), t_ms - 1, None),
     ];
 
     let mut map = serde_json::Map::new();
     let mut total_shannons: i128 = 0;
 
-    for (key, from_opt, to_ms, gate_dur) in buckets {
-        if let Some(dur) = gate_dur {
-            if genesis_ts + dur > t_ms {
+    for (key, from_opt, to_ms, gate_ms) in buckets {
+        if let Some(boundary) = gate_ms {
+            if genesis_ts > boundary {
                 map.insert(key.to_string(), json!(0.0));
                 continue;
             }
@@ -1146,4 +1287,19 @@ async fn compute_activity_address_contract_distribution(
         out.push(json!({ "Others": others }));
     }
     Ok(Value::Array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_rfc0023_estimated_apc_matching_ruby() {
+        // Exact golden values verified directly against Ruby `DaoContract#estimated_apc`:
+        assert_eq!(compute_estimated_apc(0, 0, 1800), "3.7005");
+        // Crosses first halving checkpoint at epoch 8760:
+        assert_eq!(compute_estimated_apc(8000, 900, 1800), "2.4054");
+        // Post-halving epoch 10000:
+        assert_eq!(compute_estimated_apc(10000, 0, 1800), "2.2603");
+    }
 }

@@ -61,8 +61,12 @@ pub async fn load_ssri_udt_code_hashes(pool: &PgPool) -> HashSet<(String, String
     };
     let mut set = HashSet::with_capacity(rows.len());
     for row in rows {
-        let code_hash: Option<String> = row.try_get("code_hash").ok();
-        let hash_type: Option<String> = row.try_get("hash_type").ok();
+        let code_hash: Option<String> = row
+            .try_get::<Option<Vec<u8>>, _>("code_hash")
+            .ok()
+            .flatten()
+            .map(|b| crate::codecs::decode_hex_bytea(&b));
+        let hash_type: Option<String> = row.try_get("hash_type").ok().flatten();
         if let (Some(ch), Some(ht)) = (code_hash, hash_type) {
             set.insert((ch, ht));
         }

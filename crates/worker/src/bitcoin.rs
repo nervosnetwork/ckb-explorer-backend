@@ -113,12 +113,23 @@ impl HttpBitcoinClient {
         let parsed: Value = serde_json::from_str(&text)
             .with_context(|| format!("invalid Bitcoin RPC JSON response: {text}"))?;
 
+        let arr = parsed
+            .as_array()
+            .ok_or_else(|| anyhow!("Bitcoin RPC batch response was not a JSON array: {text}"))?;
+
         let mut out = HashMap::new();
-        if let Some(arr) = parsed.as_array() {
-            for (i, item) in arr.iter().enumerate() {
-                if let Some(res) = item.get("result").filter(|v| v.is_object()) {
-                    if let Some(txid) = txids.get(i) {
-                        out.insert(txid.clone(), res.clone());
+        for item in arr {
+            if let Some(res) = item.get("result").filter(|v| v.is_object()) {
+                if let Some(txid) = res.get("txid").and_then(|v| v.as_str()) {
+                    out.insert(txid.to_string(), res.clone());
+                } else if let Some(id_str) = item.get("id").and_then(|v| v.as_str()) {
+                    if let Some(idx) = id_str
+                        .strip_prefix("rgbpp-")
+                        .and_then(|s| s.parse::<usize>().ok())
+                    {
+                        if let Some(txid) = txids.get(idx) {
+                            out.insert(txid.clone(), res.clone());
+                        }
                     }
                 }
             }
@@ -190,11 +201,11 @@ impl BitcoinClient for HttpBitcoinClient {
                 };
                 let page_len = arr.len();
                 all_outs.extend(arr.iter().cloned());
+                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
                 if page_len < 1000 {
                     return Ok(Some(all_outs));
                 }
                 cursor += 1000;
-                tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
             }
         }
         Ok(None)
@@ -357,13 +368,16 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         return Ok(0);
     }
 
-    let mut candidates: Vec<CandidateLockCell> = Vec::new();
+    let mut new_candidates: Vec<CandidateLockCell> = Vec::new();
+    let mut already_imported: Vec<CandidateLockCell> = Vec::new();
     let mut txids_to_fetch: HashSet<String> = HashSet::new();
 
     for r in rows {
         let cell_output_id: i64 = r.try_get("id")?;
         let code_hash: Vec<u8> = r.try_get("code_hash")?;
-        let args: String = r.try_get("args")?;
+        let Some(args) = r.try_get::<Option<String>, _>("args")? else {
+            continue;
+        };
         let status: i16 = r.try_get("status")?;
 
         let (lock_type, out_index, txid) = if rgbpp_bins.contains(&code_hash) {
@@ -380,7 +394,18 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
             continue;
         };
 
-        // Skip if already imported in bitcoin_transfers
+        let cand = CandidateLockCell {
+            cell_output_id,
+            ckb_transaction_id: r.try_get("ckb_transaction_id")?,
+            consumed_by_id: r.try_get("consumed_by_id")?,
+            address_id: r.try_get("address_id")?,
+            block_timestamp: r.try_get("block_ts")?,
+            is_dead: status == 1,
+            lock_type,
+            out_index,
+            txid: txid.clone(),
+        };
+
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS( \
                 SELECT 1 FROM bitcoin_transfers bt \
@@ -393,35 +418,32 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         .bind(txid.as_bytes())
         .fetch_one(pool)
         .await?;
-        if exists {
-            continue;
-        }
 
-        txids_to_fetch.insert(txid.clone());
-        candidates.push(CandidateLockCell {
-            cell_output_id,
-            ckb_transaction_id: r.try_get("ckb_transaction_id")?,
-            consumed_by_id: r.try_get("consumed_by_id")?,
-            address_id: r.try_get("address_id")?,
-            block_timestamp: r.try_get("block_ts")?,
-            is_dead: status == 1,
-            lock_type,
-            out_index,
-            txid,
-        });
+        if exists {
+            // Cell was already imported in an earlier block (e.g. cross-block RGB++ spend or btc_time unlock).
+            // Still need to link bitcoin_vins / spending btc_account_books / binding->normal / bitcoin_annotations!
+            already_imported.push(cand);
+        } else {
+            txids_to_fetch.insert(txid);
+            new_candidates.push(cand);
+        }
     }
 
-    if candidates.is_empty() {
+    if new_candidates.is_empty() && already_imported.is_empty() {
         return Ok(0);
     }
 
-    let txid_list: Vec<String> = txids_to_fetch.into_iter().collect();
-    let raw_txs = client.batch_get_raw_transactions(&txid_list).await?;
+    let raw_txs = if txids_to_fetch.is_empty() {
+        HashMap::new()
+    } else {
+        let txid_list: Vec<String> = txids_to_fetch.into_iter().collect();
+        client.batch_get_raw_transactions(&txid_list).await?
+    };
 
     let mut db_tx = pool.begin().await?;
     let mut imported = 0usize;
 
-    for cand in &candidates {
+    for cand in &new_candidates {
         let Some(raw_tx) = raw_txs.get(&cand.txid) else {
             tracing::warn!(block_number, txid = %cand.txid, "Bitcoin RPC returned no tx; skipping cell");
             continue;
@@ -449,11 +471,96 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         imported += 1;
     }
 
-    // Build `bitcoin_annotations` for every tx in this block that has RGB++ / BTC time transfers.
+    // Reconcile cross-block spends of already-imported RGB++ cells (`bitcoin_vins`, spending `btc_account_books`,
+    // `binding -> normal` status transition).
+    for cand in &already_imported {
+        if cand.lock_type == 0 && cand.is_dead {
+            reconcile_spent_rgbpp_cell(&mut db_tx, cand).await?;
+        }
+    }
+
+    // Build `bitcoin_annotations` for every tx in this block that has RGB++ / BTC time inputs or outputs.
     build_bitcoin_annotations(&mut db_tx, &tx_ids).await?;
 
     db_tx.commit().await?;
     Ok(imported)
+}
+
+async fn reconcile_spent_rgbpp_cell(
+    db_tx: &mut Transaction<'_, Postgres>,
+    cand: &CandidateLockCell,
+) -> Result<()> {
+    let Some(vout_row) = sqlx::query(
+        "SELECT id, bitcoin_transaction_id, bitcoin_address_id \
+         FROM bitcoin_vouts \
+         WHERE cell_output_id = $1 AND op_return = false \
+         ORDER BY id ASC LIMIT 1",
+    )
+    .bind(cand.cell_output_id)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    else {
+        return Ok(());
+    };
+    let vout_id: i64 = vout_row.try_get("id")?;
+    let btc_tx_id: i64 = vout_row.try_get("bitcoin_transaction_id")?;
+    let btc_addr_id: Option<i64> = vout_row.try_get("bitcoin_address_id")?;
+
+    if let (Some(spend_tx_id), Some(addr_id)) = (cand.consumed_by_id, btc_addr_id) {
+        let exists: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                SELECT 1 FROM btc_account_books \
+                WHERE ckb_transaction_id = $1 AND bitcoin_address_id = $2 \
+             )",
+        )
+        .bind(spend_tx_id)
+        .bind(addr_id)
+        .fetch_one(&mut **db_tx)
+        .await?;
+        if !exists {
+            sqlx::query(
+                "INSERT INTO btc_account_books (ckb_transaction_id, bitcoin_address_id) \
+                 VALUES ($1, $2)",
+            )
+            .bind(spend_tx_id)
+            .bind(addr_id)
+            .execute(&mut **db_tx)
+            .await?;
+        }
+    }
+
+    if let Some(inp_row) = sqlx::query(
+        "SELECT id, ckb_transaction_id FROM cell_inputs \
+         WHERE previous_cell_output_id = $1 LIMIT 1",
+    )
+    .bind(cand.cell_output_id)
+    .fetch_optional(&mut **db_tx)
+    .await?
+    {
+        let cell_input_id: i64 = inp_row.try_get("id")?;
+        let spend_tx_id: i64 = inp_row.try_get("ckb_transaction_id")?;
+        sqlx::query(
+            "UPDATE bitcoin_vouts SET status = 3, consumed_by_id = COALESCE(consumed_by_id, $2), updated_at = NOW() \
+             WHERE id = $1 AND status = 2",
+        )
+        .bind(vout_id)
+        .bind(btc_tx_id)
+        .execute(&mut **db_tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO bitcoin_vins \
+                (previous_bitcoin_vout_id, ckb_transaction_id, cell_input_id, created_at, updated_at) \
+             VALUES ($1, $2, $3, NOW(), NOW()) \
+             ON CONFLICT (ckb_transaction_id, cell_input_id) DO NOTHING",
+        )
+        .bind(vout_id)
+        .bind(spend_tx_id)
+        .bind(cell_input_id)
+        .execute(&mut **db_tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn upsert_bitcoin_transaction(
@@ -469,7 +576,7 @@ async fn upsert_bitcoin_transaction(
         .get("hash")
         .and_then(|v| v.as_str())
         .unwrap_or(txid);
-    let time = raw_tx.get("time").and_then(|v| v.as_i64()).unwrap_or(0);
+    let time: Option<i64> = raw_tx.get("time").and_then(|v| v.as_i64());
     let block_hash = raw_tx.get("blockhash").and_then(|v| v.as_str());
     let created_secs = (cell_block_ts_ms / 1000).max(0);
 
@@ -477,10 +584,10 @@ async fn upsert_bitcoin_transaction(
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO bitcoin_transactions \
             (txid, tx_hash, time, block_hash, block_height, created_at, updated_at) \
-         VALUES ($1, $2, $3, $4, 0, to_timestamp($5), NOW()) \
+         VALUES ($1, $2, $3, $4, 0, (to_timestamp($5) AT TIME ZONE 'UTC'), NOW()) \
          ON CONFLICT (txid) DO UPDATE SET \
             tx_hash = EXCLUDED.tx_hash, \
-            time = COALESCE(NULLIF(EXCLUDED.time, 0), bitcoin_transactions.time), \
+            time = COALESCE(EXCLUDED.time, bitcoin_transactions.time), \
             block_hash = COALESCE(EXCLUDED.block_hash, bitcoin_transactions.block_hash), \
             updated_at = NOW() \
          RETURNING id",
@@ -520,11 +627,12 @@ async fn import_rgbpp_cell(
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS( \
                 SELECT 1 FROM bitcoin_vouts \
-                WHERE bitcoin_transaction_id = $1 AND index = $2 AND op_return = true \
+                WHERE bitcoin_transaction_id = $1 AND index = $2 AND ckb_transaction_id = $3 AND op_return = true \
              )",
         )
         .bind(btc_tx_id)
         .bind(n)
+        .bind(cand.ckb_transaction_id)
         .fetch_one(&mut **db_tx)
         .await?;
         if !exists {
@@ -690,7 +798,7 @@ async fn find_or_create_btc_address(
     let created_secs = (cell_block_ts_ms / 1000).max(0);
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO bitcoin_addresses (address_hash, created_at, updated_at) \
-         VALUES ($1, to_timestamp($2), NOW()) \
+         VALUES ($1, (to_timestamp($2) AT TIME ZONE 'UTC'), NOW()) \
          RETURNING id",
     )
     .bind(address_hash.as_bytes())
@@ -848,6 +956,7 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
     let mut seen: HashSet<(String, i32)> = HashSet::new();
     for r in &rows {
         let id: i64 = r.try_get("id")?;
+        max_seen_id = max_seen_id.max(id);
         let idx: i32 = r.try_get("index")?;
         let txid_bytes: Vec<u8> = r.try_get("txid")?;
         let Ok(txid) = String::from_utf8(txid_bytes) else {
@@ -855,7 +964,6 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
         };
         if seen.insert((txid.clone(), idx)) {
             unique_pairs.push((txid, idx));
-            max_seen_id = max_seen_id.max(id);
             if unique_pairs.len() >= desired_limit as usize {
                 break;
             }
@@ -928,10 +1036,11 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
         .fetch_all(pool)
         .await?;
 
-        let all_live = !vout_rows.is_empty()
-            && vout_rows
-                .iter()
-                .all(|r| r.try_get::<Option<i16>, _>("cell_status").ok().flatten() == Some(0));
+        let statuses: Vec<i16> = vout_rows
+            .iter()
+            .filter_map(|r| r.try_get::<Option<i16>, _>("cell_status").ok().flatten())
+            .collect();
+        let all_live = !statuses.is_empty() && statuses.iter().all(|&s| s == 0);
 
         if all_live {
             let ids: Vec<i64> = vout_rows
