@@ -338,5 +338,5 @@ async fn pool_syncer_end_to_end_pending_rejected_gc_and_advisory_lock() {
     .fetch_one(&mut *conn)
     .await
     .unwrap();
-    assert_eq!(backfilled_conf, Some(block_ts - pool_ts));
+    assert_eq!(backfilled_conf, Some((block_ts - pool_ts) / 1000));
 }

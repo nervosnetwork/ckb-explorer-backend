@@ -278,8 +278,32 @@ pub async fn revert_tip_block(
     // 7. Apply exact `-delta` to `addresses` using the identical symmetric SQL helper!
     apply_address_deltas(&mut db_tx, &address_deltas, Direction::Backward).await?;
 
-    // 8. Revert `contracts` counters BEFORE deleting `cell_dependencies` and `cell_outputs`.
+    // 8. Revert `contracts` counters BEFORE deleting `cell_dependencies` and `cell_outputs`,
+    //    then remove any `cell_deps_out_points` / `contracts` / `ssri_contracts` deployed in this block
+    //    so reorg never leaks zombie rows pointing to deleted `cell_outputs.id`.
     revert_contracts(&mut db_tx, &tip_tx_ids, &created_cells, &consumed_cells).await?;
+    if !created_cell_ids.is_empty() {
+        sqlx::query(
+            "DELETE FROM cell_deps_out_points \
+             WHERE contract_cell_id = ANY($1) OR deployed_cell_output_id = ANY($1)",
+        )
+        .bind(&created_cell_ids)
+        .execute(&mut *db_tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM ssri_contracts \
+             WHERE contract_id IN ( \
+                 SELECT id FROM contracts WHERE deployed_cell_output_id = ANY($1) \
+             )",
+        )
+        .bind(&created_cell_ids)
+        .execute(&mut *db_tx)
+        .await?;
+        sqlx::query("DELETE FROM contracts WHERE deployed_cell_output_id = ANY($1)")
+            .bind(&created_cell_ids)
+            .execute(&mut *db_tx)
+            .await?;
+    }
 
     // 9. Remove `epoch_statistics` if reverting a block from that epoch.
     delete_epoch_statistic(&mut db_tx, tip.epoch).await?;
@@ -321,12 +345,29 @@ pub async fn revert_tip_block(
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
-        // Clean up any Bitcoin/RGB++ index rows derived from reverted transactions.
-        sqlx::query("DELETE FROM bitcoin_vouts WHERE ckb_transaction_id = ANY($1)")
+        // Clean up any Bitcoin/RGB++ index rows derived from reverted transactions,
+        // and restore prior-block bitcoin_vouts referenced by reverted bitcoin_vins.
+        let spent_vout_ids: Vec<i64> = sqlx::query_scalar(
+            "SELECT DISTINCT previous_bitcoin_vout_id FROM bitcoin_vins \
+             WHERE ckb_transaction_id = ANY($1) AND previous_bitcoin_vout_id IS NOT NULL",
+        )
+        .bind(&tip_tx_ids)
+        .fetch_all(&mut *db_tx)
+        .await?;
+        if !spent_vout_ids.is_empty() {
+            sqlx::query(
+                "UPDATE bitcoin_vouts SET status = 0, consumed_by_id = NULL, updated_at = NOW() \
+                 WHERE id = ANY($1)",
+            )
+            .bind(&spent_vout_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        }
+        sqlx::query("DELETE FROM bitcoin_vins WHERE ckb_transaction_id = ANY($1)")
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
-        sqlx::query("DELETE FROM bitcoin_vins WHERE ckb_transaction_id = ANY($1)")
+        sqlx::query("DELETE FROM bitcoin_vouts WHERE ckb_transaction_id = ANY($1)")
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;
@@ -335,6 +376,10 @@ pub async fn revert_tip_block(
             .execute(&mut *db_tx)
             .await?;
         sqlx::query("DELETE FROM bitcoin_annotations WHERE ckb_transaction_id = ANY($1)")
+            .bind(&tip_tx_ids)
+            .execute(&mut *db_tx)
+            .await?;
+        sqlx::query("DELETE FROM btc_account_books WHERE ckb_transaction_id = ANY($1)")
             .bind(&tip_tx_ids)
             .execute(&mut *db_tx)
             .await?;

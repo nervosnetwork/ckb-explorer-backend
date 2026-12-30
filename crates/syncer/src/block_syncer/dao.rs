@@ -7,7 +7,7 @@ use crate::codecs::{calc_dao_interest, parse_dao_header};
 use anyhow::{Context, Result};
 use bigdecimal::BigDecimal;
 use sqlx::{Postgres, Row, Transaction};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::str::FromStr;
 
 const DAO_CONTRACT_ID: i64 = 1;
@@ -131,6 +131,32 @@ pub async fn apply_dao(
     }
 
     // 2. Phase-1 withdraw events (consuming `nervos_dao_deposit` inputs)
+    // Preload `blocks.number` by `prev_block_id` so we can match withdrawing outputs accurately via
+    // `data[0..8]` LE `deposit_block_number` and prevent assigning the same output to two inputs!
+    let mut dep_block_ids: Vec<i64> = consumed_cells
+        .iter()
+        .filter(|c| c.cell_type == CellType::NervosDaoDeposit)
+        .map(|c| c.prev_block_id)
+        .collect();
+    dep_block_ids.sort_unstable();
+    dep_block_ids.dedup();
+    let mut block_num_by_id: HashMap<i64, u64> = HashMap::new();
+    if !dep_block_ids.is_empty() {
+        let rows = sqlx::query("SELECT id, number FROM blocks WHERE id = ANY($1)")
+            .bind(&dep_block_ids)
+            .fetch_all(&mut **db_tx)
+            .await?;
+        for r in rows {
+            let bid: i64 = r.try_get("id")?;
+            let bnum: i64 = r.try_get("number")?;
+            if bnum >= 0 {
+                block_num_by_id.insert(bid, bnum as u64);
+            }
+        }
+    }
+
+    let mut used_withdrawing_output_ids: HashSet<i64> = HashSet::new();
+
     for cell in consumed_cells
         .iter()
         .filter(|c| c.cell_type == CellType::NervosDaoDeposit)
@@ -153,24 +179,61 @@ pub async fn apply_dao(
         .await
         .context("failed to mark deposit dao_event consumed")?;
 
-        // Match the corresponding Phase-1 `nervos_dao_withdrawing` output cell in the same tx
-        // so Phase-2 consumption matches reliably by `cell_output_id` even when `input_index != output_index`.
-        let matching_withdrawing_output_id: Option<i64> = created_cells
+        // Match an unclaimed Phase-1 `nervos_dao_withdrawing` output in the same tx by priority:
+        //  1) exact `data[0..8] == deposit_block_num` + capacity (preferring same address or index),
+        //  2) same cell_index == input_index + capacity,
+        //  3) same capacity + same address,
+        //  4) same capacity (cross-address shifted-index withdraw).
+        let dep_bnum = block_num_by_id.get(&cell.prev_block_id).copied();
+        let candidates: Vec<&CreatedCellInfo> = created_cells
             .iter()
-            .find(|o| {
+            .filter(|o| {
                 o.ckb_transaction_id == cell.spending_tx_id
                     && o.cell_type == CellType::NervosDaoWithdrawing
-                    && o.cell_index == cell.input_index
+                    && !used_withdrawing_output_ids.contains(&o.id)
+            })
+            .collect();
+
+        let output_dep_num = |o: &CreatedCellInfo| -> Option<u64> {
+            let b = o.data_bytes.as_deref()?;
+            if b.len() >= 8 {
+                Some(u64::from_le_bytes(b[0..8].try_into().ok()?))
+            } else {
+                None
+            }
+        };
+
+        let matched = dep_bnum
+            .and_then(|bn| {
+                candidates
+                    .iter()
+                    .find(|o| {
+                        output_dep_num(o) == Some(bn)
+                            && o.capacity == cell.capacity
+                            && (o.cell_index == cell.input_index || o.address_id == cell.address_id)
+                    })
+                    .or_else(|| {
+                        candidates
+                            .iter()
+                            .find(|o| output_dep_num(o) == Some(bn) && o.capacity == cell.capacity)
+                    })
             })
             .or_else(|| {
-                created_cells.iter().find(|o| {
-                    o.ckb_transaction_id == cell.spending_tx_id
-                        && o.cell_type == CellType::NervosDaoWithdrawing
-                        && o.capacity == cell.capacity
-                        && o.address_id == cell.address_id
-                })
+                candidates
+                    .iter()
+                    .find(|o| o.cell_index == cell.input_index && o.capacity == cell.capacity)
             })
+            .or_else(|| {
+                candidates
+                    .iter()
+                    .find(|o| o.capacity == cell.capacity && o.address_id == cell.address_id)
+            })
+            .or_else(|| candidates.iter().find(|o| o.capacity == cell.capacity))
             .map(|o| o.id);
+
+        if let Some(oid) = matched {
+            used_withdrawing_output_ids.insert(oid);
+        }
 
         let val_bd = BigDecimal::from(cell.capacity);
         sqlx::query(
@@ -193,7 +256,7 @@ pub async fn apply_dao(
         .bind(DAO_STATUS_PROCESSED)
         .bind(&ts_bd)
         .bind(cell.input_index)
-        .bind(matching_withdrawing_output_id)
+        .bind(matched)
         .execute(&mut **db_tx)
         .await
         .context("failed to insert withdraw_from_dao event")?;
@@ -227,7 +290,7 @@ pub async fn apply_dao(
 
         if updated.rows_affected() == 0 {
             // Fallback for legacy Rails withdraw_from_dao rows where cell_output_id IS NULL and input_index != output_index.
-            sqlx::query(
+            let fb1 = sqlx::query(
                 "UPDATE dao_events \
                  SET consumed_transaction_id = $1, consumed_block_timestamp = $2, updated_at = NOW() \
                  WHERE id = ( \
@@ -247,6 +310,29 @@ pub async fn apply_dao(
             .execute(&mut **db_tx)
             .await
             .context("failed to fallback-mark legacy withdraw dao_event consumed")?;
+
+            if fb1.rows_affected() == 0 {
+                // Cross-address legacy Phase-1 withdrawal fallback (deposit addr != withdrawing addr)
+                sqlx::query(
+                    "UPDATE dao_events \
+                     SET consumed_transaction_id = $1, consumed_block_timestamp = $2, updated_at = NOW() \
+                     WHERE id = ( \
+                        SELECT id FROM dao_events \
+                        WHERE block_id = $3 AND ckb_transaction_id = $4 AND event_type = $5 \
+                          AND value = $6 AND consumed_transaction_id IS NULL \
+                        ORDER BY id ASC LIMIT 1 \
+                     )",
+                )
+                .bind(cell.spending_tx_id)
+                .bind(&ts_bd)
+                .bind(cell.prev_block_id)
+                .bind(cell.prev_tx_id)
+                .bind(DAO_EVENT_WITHDRAW)
+                .bind(BigDecimal::from(cell.capacity))
+                .execute(&mut **db_tx)
+                .await
+                .context("failed to cross-address fallback-mark legacy withdraw dao_event consumed")?;
+            }
         }
 
         let val_bd = BigDecimal::from(interest);

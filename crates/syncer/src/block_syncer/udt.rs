@@ -248,12 +248,53 @@ pub async fn ensure_udts_for_block(
             continue;
         }
 
-        let existing_id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM udts WHERE type_hash = $1 LIMIT 1")
-                .bind(&target_type_hash)
-                .fetch_optional(&mut **db_tx)
-                .await?;
-        if existing_id.is_some() {
+        let existing_row: Option<(i64, bool, Option<Vec<u8>>)> = sqlx::query_as(
+            "SELECT id, COALESCE(published, false), issuer_address FROM udts WHERE type_hash = $1 LIMIT 1",
+        )
+        .bind(&target_type_hash)
+        .fetch_optional(&mut **db_tx)
+        .await?;
+        if let Some((uid, is_published, existing_issuer)) = existing_row {
+            // If an orphaned block created an unpublished xUDT and the replacement block includes a
+            // `unique_cell`, upgrade its metadata and inline-tag it cleanly.
+            if !is_published && matches!(cell.cell_type, CellType::Xudt | CellType::XudtCompatible) {
+                if let Some(unique_datas) = unique_cells_by_tx.get(&cell.ckb_transaction_id) {
+                    if let Some(u) = unique_datas.iter().find_map(|d| parse_unique_cell(d)) {
+                        sqlx::query(
+                            "UPDATE udts SET full_name = $2, symbol = $3, decimal = $4, \
+                                published = true, updated_at = NOW() \
+                             WHERE id = $1",
+                        )
+                        .bind(uid)
+                        .bind(&u.name)
+                        .bind(&u.symbol)
+                        .bind(u.decimal)
+                        .execute(&mut **db_tx)
+                        .await?;
+                        let issuer_str = existing_issuer.and_then(|b| String::from_utf8(b).ok());
+                        if issuer_str.is_some() {
+                            let tags = compute_xudt_tags(
+                                Some(&u.symbol),
+                                &ts.args_hex,
+                                issuer_str.as_deref(),
+                                cell.cell_type == CellType::Xudt,
+                                cfg,
+                            );
+                            let udt_id_i32 = i32::try_from(uid).context("udts.id overflows i32")?;
+                            sqlx::query(
+                                "INSERT INTO xudt_tags (udt_id, udt_type_hash, tags, created_at, updated_at) \
+                                 VALUES ($1, $2, $3, NOW(), NOW()) \
+                                 ON CONFLICT (udt_id) DO UPDATE SET tags = EXCLUDED.tags, updated_at = NOW()",
+                            )
+                            .bind(udt_id_i32)
+                            .bind(&target_type_hash)
+                            .bind(&tags)
+                            .execute(&mut **db_tx)
+                            .await?;
+                        }
+                    }
+                }
+            }
             continue;
         }
 
@@ -372,7 +413,7 @@ pub async fn ensure_udts_for_block(
                     let furi: String = row.try_get::<Option<String>, _>("base_token_uri")?.unwrap_or_default();
                     full_name = sanitize_string(&fname);
                     symbol = sanitize_string(&fsym).chars().take(16).collect();
-                    icon_file = format!("{}/{}", furi.trim_end_matches('/'), nrc.token_id_hex);
+                    icon_file = format!("{furi}/{}", nrc.token_id_hex);
                     nrc_factory_cell_id = Some(fid);
                     published = true;
                 }

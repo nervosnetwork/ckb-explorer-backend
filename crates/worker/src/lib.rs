@@ -121,14 +121,11 @@ pub async fn run_worker() -> Result<()> {
                     if *rx.borrow() {
                         break;
                     }
-                    let step_res = try_with_task_lock(&lock_pool, "bitcoin_detect", |conn| {
+                    let step_res = try_with_task_lock(&lock_pool, "bitcoin_detect", || {
                         let pool = pool.clone();
                         let cfg = cfg.clone();
                         let btc = Arc::clone(&btc);
-                        async move {
-                            let r = run_bitcoin_detect_step(&pool, &cfg, btc.as_ref(), 20).await;
-                            (conn, r)
-                        }
+                        async move { run_bitcoin_detect_step(&pool, &cfg, btc.as_ref(), 10).await }
                     })
                     .await;
                     let sleep_secs = match step_res {
@@ -186,14 +183,11 @@ pub async fn run_worker() -> Result<()> {
                 if *rx.borrow() {
                     break;
                 }
-                let step_res = try_with_task_lock(&lock_pool, "cota_fetch", |conn| {
+                let step_res = try_with_task_lock(&lock_pool, "cota_fetch", || {
                     let pool = pool.clone();
                     let cfg = cfg.clone();
                     let cota = Arc::clone(&cota);
-                    async move {
-                        let r = run_cota_step(&pool, &cfg, cota.as_ref(), 20).await;
-                        (conn, r)
-                    }
+                    async move { run_cota_step(&pool, &cfg, cota.as_ref(), 10).await }
                 })
                 .await;
                 let sleep_secs = match step_res {
@@ -481,8 +475,15 @@ pub async fn run_worker() -> Result<()> {
         ));
     }
 
+    // Wait up to 20s for in-flight tasks to finish cleanly, then abort stragglers
+    // (dropping AdvisoryLockGuard detaches and closes any held PG lock sessions safely).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     for h in handles {
-        let _ = h.await;
+        let abort_handle = h.abort_handle();
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() || tokio::time::timeout(remaining, h).await.is_err() {
+            abort_handle.abort();
+        }
     }
     tracing::info!("ckb-explorer-rust worker exited cleanly");
     Ok(())
@@ -505,17 +506,16 @@ where
         let mut interval = tokio::time::interval_at(start, period);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = interval.tick() => {
                     if *shutdown_rx.borrow() {
                         break;
                     }
-                    let res = try_with_task_lock(&lock_pool, task_name, |conn| async {
-                        let r = f().await;
-                        (conn, r)
-                    })
-                    .await;
+                    let res = try_with_task_lock(&lock_pool, task_name, &f).await;
                     if let Err(err) = res {
                         tracing::error!(task = task_name, error = %err, "periodic worker task failed");
                     }

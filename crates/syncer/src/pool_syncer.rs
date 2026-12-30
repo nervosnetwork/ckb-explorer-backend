@@ -118,7 +118,7 @@ pub async fn import_pending_entries(
             if conf_time.is_none() {
                 if let Some(bts) = block_ts {
                     let pool_ts = u64::from(entry.timestamp) as i64;
-                    let computed = bts.saturating_sub(pool_ts);
+                    let computed = bts.saturating_sub(pool_ts) / 1000;
                     sqlx::query(
                         "UPDATE ckb_transactions \
                          SET confirmation_time = $1, updated_at = NOW() \

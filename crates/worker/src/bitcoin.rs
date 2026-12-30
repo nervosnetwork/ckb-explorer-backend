@@ -119,6 +119,15 @@ impl HttpBitcoinClient {
 
         let mut out = HashMap::new();
         for item in arr {
+            if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
+                // -5 ("No such mempool or blockchain transaction") may be retried on fallback endpoint;
+                // other RPC errors (e.g. -28 loading block index, -32603 internal error) are transient faults.
+                let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                if code != -5 {
+                    return Err(anyhow!("Bitcoin RPC batch item error ({url}): {err}"));
+                }
+                continue;
+            }
             if let Some(res) = item.get("result").filter(|v| v.is_object()) {
                 if let Some(txid) = res.get("txid").and_then(|v| v.as_str()) {
                     out.insert(txid.to_string(), res.clone());
@@ -146,13 +155,21 @@ impl BitcoinClient for HttpBitcoinClient {
             return Ok(results);
         }
         for chunk in txids.chunks(BITCOIN_RPC_BATCH_SIZE) {
+            let mut signet_err: Option<anyhow::Error> = None;
             if !self.is_mainnet {
                 if let Some(surl) = &self.signet_url {
-                    if let Ok(found) = self
+                    match self
                         .call_batch_rpc(surl, self.signet_auth.as_ref(), chunk)
                         .await
                     {
-                        results.extend(found);
+                        Ok(found) => results.extend(found),
+                        Err(e) => {
+                            if self.bitcoin_url.is_none() {
+                                return Err(e);
+                            }
+                            tracing::warn!(error = %e, "Bitcoin signet RPC failed; falling back to primary URL");
+                            signet_err = Some(e);
+                        }
                     }
                 }
             }
@@ -165,6 +182,8 @@ impl BitcoinClient for HttpBitcoinClient {
                 if let Some(burl) = &self.bitcoin_url {
                     let found = self.call_batch_rpc(burl, None, &remaining).await?;
                     results.extend(found);
+                } else if let Some(err) = signet_err {
+                    return Err(err);
                 }
             }
         }
@@ -270,7 +289,7 @@ pub async fn run_bitcoin_detect_step<C: BitcoinClient>(
             let init: i64 = sqlx::query_scalar(
                 "SELECT COALESCE( \
                     (SELECT MAX(ct.block_number) FROM bitcoin_transfers bt \
-                     JOIN ckb_transactions ct ON ct.id = bt.ckb_transaction_id), \
+                     JOIN ckb_transactions ct ON ct.id = bt.ckb_transaction_id AND ct.tx_status = 2), \
                     $1 \
                  )",
             )
@@ -445,8 +464,10 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
 
     for cand in &new_candidates {
         let Some(raw_tx) = raw_txs.get(&cand.txid) else {
-            tracing::warn!(block_number, txid = %cand.txid, "Bitcoin RPC returned no tx; skipping cell");
-            continue;
+            return Err(anyhow!(
+                "Bitcoin RPC returned no raw transaction for {} in block {block_number}; will retry before advancing watermark",
+                cand.txid
+            ));
         };
         let btc_tx_id = upsert_bitcoin_transaction(&mut db_tx, raw_tx, cand.block_timestamp).await?;
 
@@ -471,9 +492,9 @@ pub async fn detect_bitcoin_in_block<C: BitcoinClient>(
         imported += 1;
     }
 
-    // Reconcile cross-block spends of already-imported RGB++ cells (`bitcoin_vins`, spending `btc_account_books`,
-    // `binding -> normal` status transition).
-    for cand in &already_imported {
+    // Reconcile both cross-block AND same-block spends of RGB++ cells (`bitcoin_vins`, spending `btc_account_books`,
+    // and `binding -> normal` ONLY when the distinct spending BTC transaction is known).
+    for cand in already_imported.iter().chain(new_candidates.iter()) {
         if cand.lock_type == 0 && cand.is_dead {
             reconcile_spent_rgbpp_cell(&mut db_tx, cand).await?;
         }
@@ -490,6 +511,9 @@ async fn reconcile_spent_rgbpp_cell(
     db_tx: &mut Transaction<'_, Postgres>,
     cand: &CandidateLockCell,
 ) -> Result<()> {
+    let Some(committed_spend_tx_id) = cand.consumed_by_id else {
+        return Ok(());
+    };
     let Some(vout_row) = sqlx::query(
         "SELECT id, bitcoin_transaction_id, bitcoin_address_id \
          FROM bitcoin_vouts \
@@ -503,17 +527,17 @@ async fn reconcile_spent_rgbpp_cell(
         return Ok(());
     };
     let vout_id: i64 = vout_row.try_get("id")?;
-    let btc_tx_id: i64 = vout_row.try_get("bitcoin_transaction_id")?;
+    let creating_btc_tx_id: i64 = vout_row.try_get("bitcoin_transaction_id")?;
     let btc_addr_id: Option<i64> = vout_row.try_get("bitcoin_address_id")?;
 
-    if let (Some(spend_tx_id), Some(addr_id)) = (cand.consumed_by_id, btc_addr_id) {
+    if let Some(addr_id) = btc_addr_id {
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS( \
                 SELECT 1 FROM btc_account_books \
                 WHERE ckb_transaction_id = $1 AND bitcoin_address_id = $2 \
              )",
         )
-        .bind(spend_tx_id)
+        .bind(committed_spend_tx_id)
         .bind(addr_id)
         .fetch_one(&mut **db_tx)
         .await?;
@@ -522,31 +546,46 @@ async fn reconcile_spent_rgbpp_cell(
                 "INSERT INTO btc_account_books (ckb_transaction_id, bitcoin_address_id) \
                  VALUES ($1, $2)",
             )
-            .bind(spend_tx_id)
+            .bind(committed_spend_tx_id)
             .bind(addr_id)
             .execute(&mut **db_tx)
             .await?;
         }
     }
 
-    if let Some(inp_row) = sqlx::query(
-        "SELECT id, ckb_transaction_id FROM cell_inputs \
-         WHERE previous_cell_output_id = $1 LIMIT 1",
+    if let Some(cell_input_id) = sqlx::query_scalar::<_, i64>(
+        "SELECT id FROM cell_inputs \
+         WHERE previous_cell_output_id = $1 AND ckb_transaction_id = $2 \
+         ORDER BY id ASC LIMIT 1",
     )
     .bind(cand.cell_output_id)
+    .bind(committed_spend_tx_id)
     .fetch_optional(&mut **db_tx)
     .await?
     {
-        let cell_input_id: i64 = inp_row.try_get("id")?;
-        let spend_tx_id: i64 = inp_row.try_get("ckb_transaction_id")?;
-        sqlx::query(
-            "UPDATE bitcoin_vouts SET status = 3, consumed_by_id = COALESCE(consumed_by_id, $2), updated_at = NOW() \
-             WHERE id = $1 AND status = 2",
+        // Only transition `binding (2) -> normal (3)` if the spending CKB tx introduced a distinct
+        // spending Bitcoin transaction; otherwise leave `status = 2, consumed_by_id = NULL` so
+        // `run_bitcoin_vout_spent_checker` resolves the true `spent_txid` via Unisat (never self-reference!).
+        let spending_btc_tx_id: Option<i64> = sqlx::query_scalar(
+            "SELECT bitcoin_transaction_id FROM bitcoin_transfers \
+             WHERE ckb_transaction_id = $1 AND bitcoin_transaction_id != $2 \
+             ORDER BY id ASC LIMIT 1",
         )
-        .bind(vout_id)
-        .bind(btc_tx_id)
-        .execute(&mut **db_tx)
+        .bind(committed_spend_tx_id)
+        .bind(creating_btc_tx_id)
+        .fetch_optional(&mut **db_tx)
         .await?;
+        if let Some(spent_btc_id) = spending_btc_tx_id {
+            sqlx::query(
+                "UPDATE bitcoin_vouts \
+                 SET status = 3, consumed_by_id = COALESCE(consumed_by_id, $2), updated_at = NOW() \
+                 WHERE id = $1 AND status = 2",
+            )
+            .bind(vout_id)
+            .bind(spent_btc_id)
+            .execute(&mut **db_tx)
+            .await?;
+        }
 
         sqlx::query(
             "INSERT INTO bitcoin_vins \
@@ -555,7 +594,7 @@ async fn reconcile_spent_rgbpp_cell(
              ON CONFLICT (ckb_transaction_id, cell_input_id) DO NOTHING",
         )
         .bind(vout_id)
-        .bind(spend_tx_id)
+        .bind(committed_spend_tx_id)
         .bind(cell_input_id)
         .execute(&mut **db_tx)
         .await?;
@@ -702,8 +741,9 @@ async fn import_rgbpp_cell(
                 }
             }
 
-            // Upsert regular bitcoin_vout
-            let vout_id: i64 = sqlx::query_scalar(
+            // Upsert regular bitcoin_vout (bitcoin_vins & binding->normal reconciliation runs in
+            // `reconcile_spent_rgbpp_cell` once all block `bitcoin_transfers` are inserted).
+            sqlx::query(
                 "INSERT INTO bitcoin_vouts \
                     (bitcoin_transaction_id, bitcoin_address_id, data, index, asm, op_return, \
                      ckb_transaction_id, cell_output_id, address_id, status, created_at, updated_at) \
@@ -712,8 +752,7 @@ async fn import_rgbpp_cell(
                     bitcoin_address_id = EXCLUDED.bitcoin_address_id, \
                     data = EXCLUDED.data, \
                     asm = EXCLUDED.asm, \
-                    updated_at = NOW() \
-                 RETURNING id",
+                    updated_at = NOW()",
             )
             .bind(btc_tx_id)
             .bind(btc_addr_id)
@@ -723,42 +762,8 @@ async fn import_rgbpp_cell(
             .bind(cand.ckb_transaction_id)
             .bind(cand.cell_output_id)
             .bind(cand.address_id)
-            .fetch_one(&mut **db_tx)
+            .execute(&mut **db_tx)
             .await?;
-
-            // Link bitcoin_vins if this cell has already been consumed by a CKB cell_input
-            if let Some(inp_row) = sqlx::query(
-                "SELECT id, ckb_transaction_id FROM cell_inputs \
-                 WHERE previous_cell_output_id = $1 LIMIT 1",
-            )
-            .bind(cand.cell_output_id)
-            .fetch_optional(&mut **db_tx)
-            .await?
-            {
-                let cell_input_id: i64 = inp_row.try_get("id")?;
-                let spend_tx_id: i64 = inp_row.try_get("ckb_transaction_id")?;
-                if cand.is_dead {
-                    sqlx::query(
-                        "UPDATE bitcoin_vouts SET status = 3, consumed_by_id = $2, updated_at = NOW() \
-                         WHERE id = $1 AND status = 2",
-                    )
-                    .bind(vout_id)
-                    .bind(btc_tx_id)
-                    .execute(&mut **db_tx)
-                    .await?;
-                }
-                sqlx::query(
-                    "INSERT INTO bitcoin_vins \
-                        (previous_bitcoin_vout_id, ckb_transaction_id, cell_input_id, created_at, updated_at) \
-                     VALUES ($1, $2, $3, NOW(), NOW()) \
-                     ON CONFLICT (ckb_transaction_id, cell_input_id) DO NOTHING",
-                )
-                .bind(vout_id)
-                .bind(spend_tx_id)
-                .bind(cell_input_id)
-                .execute(&mut **db_tx)
-                .await?;
-            }
         }
     }
 

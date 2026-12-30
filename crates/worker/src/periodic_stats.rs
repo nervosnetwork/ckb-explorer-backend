@@ -324,7 +324,8 @@ pub async fn refresh_statistic_info_hourly(pool: &PgPool, cfg: &Config) -> Resul
     };
 
     let fee_rows = sqlx::query(
-        "SELECT id, FLOOR(EXTRACT(EPOCH FROM created_at))::bigint AS ts, transaction_fee, bytes, confirmation_time \
+        "SELECT id, FLOOR(EXTRACT(EPOCH FROM (created_at AT TIME ZONE 'UTC')))::bigint AS ts, \
+                transaction_fee, bytes, confirmation_time \
          FROM ckb_transactions \
          WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND confirmation_time > 0 \
          ORDER BY id DESC LIMIT 10000",

@@ -49,8 +49,13 @@ pub fn decode_hex_bytea(b: &[u8]) -> String {
     format!("0x{}", hex::encode(b))
 }
 
-/// Encode Rails `CkbArrayHashType`: 2-byte LE count (`S!`) followed by concatenated raw item bytes.
-pub fn encode_ckb_array_hash(items: &[&[u8]]) -> Vec<u8> {
+/// Encode Rails `CkbArrayHashType` for 32-byte hashes (e.g., `uncle_block_hashes`):
+/// returns `None` (SQL `NULL`) when `items` is empty (matching Ruby `[].all?(&:nil?) == true`),
+/// otherwise 2-byte LE count (`S!`) followed by concatenated 32-byte items.
+pub fn encode_ckb_array_hash(items: &[&[u8]]) -> Option<Vec<u8>> {
+    if items.is_empty() {
+        return None;
+    }
     let count = u16::try_from(items.len()).unwrap_or(u16::MAX);
     let total_bytes: usize = 2 + items.iter().map(|i| i.len()).sum::<usize>();
     let mut out = Vec::with_capacity(total_bytes);
@@ -58,7 +63,28 @@ pub fn encode_ckb_array_hash(items: &[&[u8]]) -> Vec<u8> {
     for item in items.iter().take(count as usize) {
         out.extend_from_slice(item);
     }
-    out
+    Some(out)
+}
+
+/// Encode Rails `CkbArrayHashType#serialize` for `proposals`:
+/// returns `None` (SQL `NULL`) when empty; for non-empty arrays, Ruby packs each 10-byte
+/// `ProposalShortId` with `"H64"` (`Settings.default_hash_length`), right-padding with 22 zero
+/// bytes to 32 bytes per item (`2 + 32 * count` bytes total).
+pub fn encode_ckb_proposals(items: &[&[u8]]) -> Option<Vec<u8>> {
+    if items.is_empty() {
+        return None;
+    }
+    let count = u16::try_from(items.len()).unwrap_or(u16::MAX);
+    let mut out = Vec::with_capacity(2 + (count as usize) * 32);
+    out.extend_from_slice(&count.to_le_bytes());
+    for item in items.iter().take(count as usize) {
+        let len = item.len().min(32);
+        out.extend_from_slice(&item[..len]);
+        if len < 32 {
+            out.resize(out.len() + (32 - len), 0u8);
+        }
+    }
+    Some(out)
 }
 
 /// Decode CKB header `epoch` u64 into `(epoch_number, epoch_index, epoch_length)`.
@@ -712,15 +738,27 @@ mod tests {
     #[test]
     fn encodes_ckb_array_hash_like_rails() {
         let empty: Vec<&[u8]> = vec![];
-        assert_eq!(encode_ckb_array_hash(&empty), vec![0u8, 0u8]);
+        assert_eq!(encode_ckb_array_hash(&empty), None);
+        assert_eq!(encode_ckb_proposals(&empty), None);
 
         let h1 = [0xabu8; 32];
         let h2 = [0xcdu8; 32];
-        let enc = encode_ckb_array_hash(&[&h1, &h2]);
+        let enc = encode_ckb_array_hash(&[&h1, &h2]).unwrap();
         assert_eq!(enc.len(), 2 + 64);
         assert_eq!(&enc[0..2], &[2u8, 0u8]);
         assert_eq!(&enc[2..34], &h1);
         assert_eq!(&enc[34..66], &h2);
+
+        // Proposals: 10-byte ProposalShortId right-padded with 22 zero bytes to 32 bytes each
+        let p1 = [0x11u8; 10];
+        let p2 = [0x22u8; 10];
+        let penc = encode_ckb_proposals(&[&p1, &p2]).unwrap();
+        assert_eq!(penc.len(), 2 + 64);
+        assert_eq!(&penc[0..2], &[2u8, 0u8]);
+        assert_eq!(&penc[2..12], &p1);
+        assert_eq!(&penc[12..34], &[0u8; 22]);
+        assert_eq!(&penc[34..44], &p2);
+        assert_eq!(&penc[44..66], &[0u8; 22]);
     }
 
     #[test]

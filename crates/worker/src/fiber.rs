@@ -244,21 +244,26 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
             None
         };
 
-        // Parse channel_outpoint: 66-char tx_hash ("0x...") + 8-char LE u32 cell_index
+        // Parse channel_outpoint: 66-char tx_hash ("0x...") + 8-char LE u32 cell_index.
+        // Skip channels whose funding cell is not yet synced (matching Ruby FiberGraphChannel validation;
+        // `outpoint` remains in `active_outpoints` so an existing row isn't soft-deleted).
         let (open_tx_id, cell_output_id, address_id) =
             resolve_channel_outpoint(&mut db_tx, outpoint).await?;
+        let (Some(open_tx_id), Some(cell_output_id)) = (open_tx_id, cell_output_id) else {
+            tracing::warn!(channel_outpoint = outpoint, "fiber channel funding cell not yet synced; skipping");
+            continue;
+        };
 
-        let (u1_json, u1_ts, u1_fee) = parse_channel_update_info(ch.get("update_info_of_node1"));
-        let (u2_json, u2_ts, u2_fee) = parse_channel_update_info(ch.get("update_info_of_node2"));
+        let u1_json = parse_channel_update_info(ch.get("update_info_of_node1"));
+        let u2_json = parse_channel_update_info(ch.get("update_info_of_node2"));
 
         let ch_id: i64 = sqlx::query_scalar(
             "INSERT INTO fiber_graph_channels \
                 (channel_outpoint, node1, node2, created_timestamp, capacity, chain_hash, \
                  udt_id, open_transaction_id, cell_output_id, address_id, \
-                 last_updated_timestamp_of_node1, last_updated_timestamp_of_node2, \
-                 fee_rate_of_node1, fee_rate_of_node2, update_info_of_node1, update_info_of_node2, \
+                 update_info_of_node1, update_info_of_node2, \
                  deleted_at, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, NULL, NOW(), NOW()) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, NULL, NOW(), NOW()) \
              ON CONFLICT (channel_outpoint) DO UPDATE SET \
                 node1 = EXCLUDED.node1, \
                 node2 = EXCLUDED.node2, \
@@ -269,10 +274,6 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
                 open_transaction_id = COALESCE(EXCLUDED.open_transaction_id, fiber_graph_channels.open_transaction_id), \
                 cell_output_id = COALESCE(EXCLUDED.cell_output_id, fiber_graph_channels.cell_output_id), \
                 address_id = COALESCE(EXCLUDED.address_id, fiber_graph_channels.address_id), \
-                last_updated_timestamp_of_node1 = EXCLUDED.last_updated_timestamp_of_node1, \
-                last_updated_timestamp_of_node2 = EXCLUDED.last_updated_timestamp_of_node2, \
-                fee_rate_of_node1 = EXCLUDED.fee_rate_of_node1, \
-                fee_rate_of_node2 = EXCLUDED.fee_rate_of_node2, \
                 update_info_of_node1 = EXCLUDED.update_info_of_node1, \
                 update_info_of_node2 = EXCLUDED.update_info_of_node2, \
                 deleted_at = NULL, \
@@ -289,27 +290,38 @@ pub async fn run_fiber_graph_detect<C: FiberRpcClient>(
         .bind(open_tx_id)
         .bind(cell_output_id)
         .bind(address_id)
-        .bind(u1_ts)
-        .bind(u2_ts)
-        .bind(BigDecimal::from(u1_fee.unwrap_or(0)))
-        .bind(BigDecimal::from(u2_fee.unwrap_or(0)))
         .bind(&u1_json)
         .bind(&u2_json)
         .fetch_one(&mut *db_tx)
         .await?;
 
-        // Populate `fiber_account_books` for the channel open transaction (matching Ruby FiberGraphDetectWorker).
-        if let (Some(tx_id), Some(addr_id)) = (open_tx_id, address_id) {
-            sqlx::query(
-                "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
-                 VALUES ($1, $2, $3) \
-                 ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
-            )
-            .bind(ch_id)
-            .bind(tx_id)
-            .bind(addr_id)
-            .execute(&mut *db_tx)
-            .await?;
+        // Populate `fiber_account_books` for ALL participating addresses of `open_transaction.account_books`
+        // (matching Ruby `FiberGraphDetectWorker#build_fiber_account_books`), plus fallback to funding cell address.
+        let inserted_ab = sqlx::query(
+            "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
+             SELECT $1, $2, ab.address_id \
+             FROM account_books ab \
+             WHERE ab.ckb_transaction_id = $2 \
+             ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+        )
+        .bind(ch_id)
+        .bind(open_tx_id)
+        .execute(&mut *db_tx)
+        .await?;
+
+        if inserted_ab.rows_affected() == 0 {
+            if let Some(addr_id) = address_id {
+                sqlx::query(
+                    "INSERT INTO fiber_account_books (fiber_graph_channel_id, ckb_transaction_id, address_id) \
+                     VALUES ($1, $2, $3) \
+                     ON CONFLICT (address_id, ckb_transaction_id) DO NOTHING",
+                )
+                .bind(ch_id)
+                .bind(open_tx_id)
+                .bind(addr_id)
+                .execute(&mut *db_tx)
+                .await?;
+            }
         }
     }
 
@@ -463,9 +475,9 @@ async fn resolve_channel_outpoint(
     }
 }
 
-fn parse_channel_update_info(val: Option<&Value>) -> (Value, Option<i64>, Option<i64>) {
-    let Some(obj) = val.and_then(|v| v.as_object()) else {
-        return (json!({}), None, None);
+fn parse_channel_update_info(val: Option<&Value>) -> Value {
+    let Some(obj) = val.and_then(|v| v.as_object()).filter(|m| !m.is_empty()) else {
+        return json!({});
     };
     let ts = parse_hex_i64(obj.get("timestamp"));
     let enabled = obj.get("enabled").and_then(|v| v.as_bool());
@@ -481,15 +493,14 @@ fn parse_channel_update_info(val: Option<&Value>) -> (Value, Option<i64>, Option
     });
     let fee_rate = parse_hex_i64(obj.get("fee_rate"));
 
-    let out = json!({
+    json!({
         "timestamp": ts,
         "enabled": enabled,
         "outbound_liquidity": outbound,
         "tlc_expiry_delta": tlc_expiry,
         "tlc_minimum_value": tlc_min_val,
         "fee_rate": fee_rate,
-    });
-    (out, ts, fee_rate)
+    })
 }
 
 async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Result<()> {
@@ -517,8 +528,12 @@ async fn compute_fiber_statistics(db_tx: &mut Transaction<'_, Postgres>) -> Resu
         total_capacity = total_capacity.saturating_add(cap);
         caps.push(cap);
 
-        let u1: Value = r.try_get("update_info_of_node1")?;
-        let u2: Value = r.try_get("update_info_of_node2")?;
+        let u1: Value = r
+            .try_get::<Option<Value>, _>("update_info_of_node1")?
+            .unwrap_or(Value::Null);
+        let u2: Value = r
+            .try_get::<Option<Value>, _>("update_info_of_node2")?
+            .unwrap_or(Value::Null);
         let f1 = parse_hex_i64(u1.get("fee_rate"));
         let f2 = parse_hex_i64(u2.get("fee_rate"));
         if let (Some(a), Some(b)) = (f1, f2) {

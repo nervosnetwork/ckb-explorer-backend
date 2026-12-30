@@ -17,8 +17,8 @@ use crate::cell_classifier::{cal_cell_min_capacity, parse_udt_amount, CellClassi
 use crate::ckb_rpc::CkbSyncRpc;
 use crate::codecs::{
     base_reward, block_serialized_size_without_uncle_proposals, compact_to_difficulty,
-    decode_hex_bytea, encode_ckb_array_hash, parse_cellbase_witness, parse_ckb_node_version,
-    parse_epoch_u64,
+    decode_hex_bytea, encode_ckb_array_hash, encode_ckb_proposals, parse_cellbase_witness,
+    parse_ckb_node_version, parse_epoch_u64,
 };
 use crate::tx_parser::{hash_type_byte, parse_script, ParsedScript, SYSTEM_TX_HASH};
 use anyhow::{anyhow, Context, Result};
@@ -164,7 +164,7 @@ pub async fn apply_block(
     let proposal_packed: Vec<packed::ProposalShortId> =
         block.proposals.iter().cloned().map(Into::into).collect();
     let proposal_slices: Vec<&[u8]> = proposal_packed.iter().map(|p| p.as_slice()).collect();
-    let proposals_encoded = encode_ckb_array_hash(&proposal_slices);
+    let proposals_encoded = encode_ckb_proposals(&proposal_slices);
 
     let block_size = block_serialized_size_without_uncle_proposals(block);
 
@@ -300,7 +300,7 @@ pub async fn apply_block(
         let u_prop_packed: Vec<packed::ProposalShortId> =
             uncle.proposals.iter().cloned().map(Into::into).collect();
         let u_prop_slices: Vec<&[u8]> = u_prop_packed.iter().map(|p| p.as_slice()).collect();
-        let u_props_enc = encode_ckb_array_hash(&u_prop_slices);
+        let u_props_enc = encode_ckb_proposals(&u_prop_slices);
         let u_dao_packed: packed::Byte32 = uh.inner.dao.clone().into();
 
         sqlx::query(

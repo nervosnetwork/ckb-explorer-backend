@@ -4,8 +4,9 @@ use crate::block_syncer::delta::{
 };
 use crate::cell_classifier::CellType;
 use crate::codecs::{
-    compute_token_collection_tags, hex_to_bigdecimal, parse_nrc_721_args, parse_spore_cell_data,
-    parse_spore_cluster_data, parse_token_class_data, sanitize_string, script_hash_type_from_str,
+    compute_token_collection_tags, hex_to_bigdecimal, parse_nrc_721_args,
+    parse_nrc_721_factory_data, parse_spore_cell_data, parse_spore_cluster_data,
+    parse_token_class_data, sanitize_string, script_hash_type_from_str,
 };
 use crate::tx_parser::parse_script;
 use anyhow::{Context, Result};
@@ -230,13 +231,44 @@ pub async fn revert_tokens(
                     .execute(&mut **db_tx)
                     .await?;
             } else {
-                sqlx::query(
-                    "UPDATE token_items SET status = $2, updated_at = NOW() WHERE id = $1",
-                )
-                .bind(item_id)
-                .bind(TOKEN_ITEM_BURNT)
-                .execute(&mut **db_tx)
-                .await?;
+                // Reverted a re-mint of a previously burnt item: restore `status = burnt` AND
+                // restore `cell_id`/`owner_id` from the latest remaining dead cell if present.
+                let prior_dead = if let Some(ts_id) = type_script_id {
+                    sqlx::query(
+                        "SELECT id, address_id::bigint AS addr_id \
+                         FROM cell_outputs \
+                         WHERE status = 1 AND type_script_id = $1 \
+                         ORDER BY block_timestamp DESC NULLS LAST, id DESC LIMIT 1",
+                    )
+                    .bind(ts_id as i64)
+                    .fetch_optional(&mut **db_tx)
+                    .await?
+                } else {
+                    None
+                };
+                if let Some(dead) = prior_dead {
+                    let dead_cell_id: i64 = dead.try_get("id")?;
+                    let dead_owner_id: i64 = dead.try_get("addr_id")?;
+                    sqlx::query(
+                        "UPDATE token_items \
+                         SET cell_id = $2, owner_id = $3, status = $4, updated_at = NOW() \
+                         WHERE id = $1",
+                    )
+                    .bind(item_id)
+                    .bind(checked_i32(dead_cell_id, "token_items.cell_id")?)
+                    .bind(checked_i32(dead_owner_id, "token_items.owner_id")?)
+                    .bind(TOKEN_ITEM_BURNT)
+                    .execute(&mut **db_tx)
+                    .await?;
+                } else {
+                    sqlx::query(
+                        "UPDATE token_items SET status = $2, updated_at = NOW() WHERE id = $1",
+                    )
+                    .bind(item_id)
+                    .bind(TOKEN_ITEM_BURNT)
+                    .execute(&mut **db_tx)
+                    .await?;
+                }
             }
         }
     }
@@ -464,7 +496,7 @@ async fn find_or_create_nrc721_collection(
     .fetch_optional(&mut **db_tx)
     .await?;
 
-    let (cell_id, name, symbol, icon_url) = if let Some(r) = factory_row {
+    let (mut cell_id, mut name, mut symbol, mut icon_url, factory_id_opt) = if let Some(r) = factory_row {
         let fid: i64 = r.try_get("id")?;
         let n: Option<String> = r.try_get("name")?;
         let s: Option<String> = r
@@ -476,17 +508,21 @@ async fn find_or_create_nrc721_collection(
             n,
             s,
             u,
+            Some(fid),
         )
     } else {
-        (None, None, None, None)
+        (None, None, None, None, None)
     };
 
-    // Match Ruby NrcFactoryCell#last_cell for creator_id & block_timestamp.
+    // Match Ruby NrcFactoryCell#last_cell (creator_id, block_timestamp) + `#parse_data` fallback
+    // when an unparsed stub `nrc_factory_cells` row has blank name/symbol.
     let factory_cell = sqlx::query(
-        "SELECT address_id::bigint AS addr_id, block_timestamp::bigint AS block_timestamp \
-         FROM cell_outputs \
-         WHERE type_script_id = $1 AND status IN (0, 1) \
-         ORDER BY status ASC, id DESC LIMIT 1",
+        "SELECT co.address_id::bigint AS addr_id, co.block_timestamp::bigint AS block_timestamp, \
+                cd.data AS cell_data \
+         FROM cell_outputs co \
+         LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
+         WHERE co.type_script_id = $1 AND co.status IN (0, 1) \
+         ORDER BY co.status ASC, co.id DESC LIMIT 1",
     )
     .bind(factory_ts_id)
     .fetch_optional(&mut **db_tx)
@@ -495,6 +531,86 @@ async fn find_or_create_nrc721_collection(
     let (creator_id, block_ts) = if let Some(fc) = factory_cell {
         let aid: i64 = fc.try_get("addr_id")?;
         let bts: Option<i64> = fc.try_get("block_timestamp")?;
+        let needs_parse = name.as_deref().unwrap_or("").is_empty()
+            || symbol.as_deref().unwrap_or("").is_empty();
+        if needs_parse {
+            if let Some(raw_data) = fc.try_get::<Option<Vec<u8>>, _>("cell_data")? {
+                if let Some(parsed) = parse_nrc_721_factory_data(
+                    &raw_data,
+                    &cfg.nrc_721_factory_output_data_header,
+                ) {
+                    let fid = if let Some(existing_fid) = factory_id_opt {
+                        sqlx::query(
+                            "UPDATE nrc_factory_cells \
+                             SET name = $2, symbol = $3, base_token_uri = $4, extra_data = $5, updated_at = NOW() \
+                             WHERE id = $1",
+                        )
+                        .bind(existing_fid)
+                        .bind(&parsed.name)
+                        .bind(&parsed.symbol)
+                        .bind(&parsed.base_token_uri)
+                        .bind(&parsed.extra_data)
+                        .execute(&mut **db_tx)
+                        .await?;
+                        existing_fid
+                    } else {
+                        sqlx::query_scalar(
+                            "INSERT INTO nrc_factory_cells \
+                                (code_hash, hash_type, args, name, symbol, base_token_uri, extra_data, created_at, updated_at) \
+                             VALUES ($1, $2, $3, $4, $5, $6, $7, NOW(), NOW()) \
+                             ON CONFLICT (code_hash, hash_type, args) DO UPDATE SET \
+                                name = EXCLUDED.name, symbol = EXCLUDED.symbol, \
+                                base_token_uri = EXCLUDED.base_token_uri, extra_data = EXCLUDED.extra_data, \
+                                updated_at = NOW() \
+                             RETURNING id",
+                        )
+                        .bind(nrc.code_hash.as_bytes())
+                        .bind(&nrc.hash_type)
+                        .bind(&nrc.args)
+                        .bind(&parsed.name)
+                        .bind(&parsed.symbol)
+                        .bind(&parsed.base_token_uri)
+                        .bind(&parsed.extra_data)
+                        .fetch_one(&mut **db_tx)
+                        .await?
+                    };
+                    // Backfill existing udts & udt_accounts linked to this factory (matching NrcFactoryCell#parse_data).
+                    sqlx::query(
+                        "UPDATE udt_accounts ua SET full_name = $2, symbol = $3, updated_at = NOW() \
+                         FROM udts u \
+                         WHERE ua.udt_id = u.id AND u.nrc_factory_cell_id = $1 AND ua.udt_type = 2",
+                    )
+                    .bind(fid)
+                    .bind(&parsed.name)
+                    .bind(&parsed.symbol)
+                    .execute(&mut **db_tx)
+                    .await?;
+                    sqlx::query(
+                        "UPDATE udts u SET \
+                            full_name = $2, \
+                            symbol = $3, \
+                            icon_file = COALESCE( \
+                                (SELECT $4 || '/' || ua.nft_token_id FROM udt_accounts ua \
+                                 WHERE ua.udt_id = u.id AND ua.udt_type = 2 AND ua.nft_token_id IS NOT NULL LIMIT 1), \
+                                u.icon_file \
+                            ), \
+                            updated_at = NOW() \
+                         WHERE u.nrc_factory_cell_id = $1",
+                    )
+                    .bind(fid)
+                    .bind(&parsed.name)
+                    .bind(&parsed.symbol)
+                    .bind(&parsed.base_token_uri)
+                    .execute(&mut **db_tx)
+                    .await?;
+
+                    cell_id = Some(checked_i32(fid, "token_collections.cell_id")?);
+                    name = Some(parsed.name);
+                    symbol = Some(parsed.symbol.chars().take(16).collect());
+                    icon_url = Some(parsed.base_token_uri);
+                }
+            }
+        }
         (
             Some(checked_i32(aid, "token_collections.creator_id")?),
             bts,

@@ -162,27 +162,33 @@ pub async fn refresh_average_deposit_time(pool: &PgPool) -> Result<usize> {
         "WITH agg AS ( \
             SELECT co.address_id::bigint AS addr_id, \
                    SUM(co.capacity) AS total_cap, \
-                   SUM(co.capacity * ( \
+                   SUM(co.capacity * GREATEST(0, \
                        CASE WHEN co.consumed_by_id IS NOT NULL \
                             THEN co.consumed_block_timestamp \
                             ELSE $1::numeric \
                        END - co.block_timestamp \
                    )) AS weighted_ms \
             FROM cell_outputs co \
-            JOIN addresses a ON a.id = co.address_id::bigint \
+            JOIN addresses a ON co.address_id = a.id::numeric \
             WHERE a.is_depositor = true \
               AND co.status IN (0, 1) \
               AND co.cell_type = 1 \
             GROUP BY co.address_id::bigint \
+         ), \
+         computed AS ( \
+            SELECT addr_id, \
+                   CASE \
+                       WHEN total_cap > 0 THEN GREATEST(0, TRUNC(weighted_ms / total_cap / 86400000))::bigint \
+                       ELSE 0 \
+                   END AS avg_days \
+            FROM agg \
          ) \
          UPDATE addresses a SET \
-            average_deposit_time = CASE \
-                WHEN agg.total_cap > 0 THEN FLOOR(agg.weighted_ms / agg.total_cap / 86400000)::bigint \
-                ELSE 0 \
-            END, \
+            average_deposit_time = computed.avg_days, \
             updated_at = NOW() \
-         FROM agg \
-         WHERE a.id = agg.addr_id",
+         FROM computed \
+         WHERE a.id = computed.addr_id \
+           AND a.average_deposit_time IS DISTINCT FROM computed.avg_days",
     )
     .bind(ended_at_ms)
     .execute(pool)

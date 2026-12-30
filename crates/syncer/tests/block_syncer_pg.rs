@@ -627,6 +627,16 @@ async fn block_syncer_apply_revert_identity_all_domains() {
     assert_eq!(out1.direction, Direction::Forward);
     assert_eq!(out1.tx_count, 3);
 
+    // Regression check (Pass-2 P0 #1): empty uncle_block_hashes & proposals MUST be SQL NULL (not \x0000)!
+    let (ubh_is_null, prop_is_null): (bool, bool) = sqlx::query_as(
+        "SELECT uncle_block_hashes IS NULL, proposals IS NULL FROM blocks WHERE number = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(ubh_is_null, "0-uncle block must store uncle_block_hashes = NULL");
+    assert!(prop_is_null, "0-proposal block must store proposals = NULL");
+
     // Verify pending tx was cleanly promoted with confirmation_time == 5 and zero leftover pending rows!
     let pending_left: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM ckb_transactions WHERE tx_status = 0")
@@ -717,7 +727,7 @@ async fn block_syncer_apply_revert_identity_all_domains() {
     // === SNAPSHOT AT BLOCK 1 ===
     let snap_after_b1 = snapshot_db_state(&pool).await.expect("snapshot at block 1");
 
-    // --- Block 2 (completes Epoch 0!): DAO Phase-1 withdraw + sUDT split A->B + Spore transfer A->B + intra-block spend ---
+    // --- Block 2: DAO Phase-1 withdraw + sUDT split A->B + Spore transfer A->B + intra-block deploy/use/spend chain ---
     let mut deposit_block_num_bytes = [0u8; 8];
     deposit_block_num_bytes.copy_from_slice(&1u64.to_le_bytes());
 
@@ -763,6 +773,61 @@ async fn block_syncer_apply_revert_identity_all_domains() {
         vec![],
     );
 
+    // Intra-block chain test (Pass-2 P0 #2 + intra-block output consumption):
+    // tx_b2_2 consumes tx_b2_1's out[4] AND deploys a brand-new contract cell (out[0]) + temporary cell (out[1]),
+    // tx_b2_3 consumes tx_b2_2's out[1] in the SAME block AND uses tx_b2_2's out[0] as a `cell_dep`!
+    // Reverting Block 2 MUST delete the newly deployed `contracts` & `cell_deps_out_points` rows cleanly
+    // AND MUST NOT resurrect tx_b2_2's intra-block created+spent cell!
+    let custom_intra_code_bytes = b"intra_block_deployed_type_code_v1";
+    let custom_intra_data_hash = blake2b_simd::Params::new()
+        .hash_length(32)
+        .personal(b"ckb-default-hash")
+        .hash(custom_intra_code_bytes);
+    let intra_type_script = Script {
+        code_hash: H256::from_slice(custom_intra_data_hash.as_bytes()).unwrap(),
+        hash_type: ScriptHashType::Data1,
+        args: JsonBytes::from_vec(vec![0x42]),
+    };
+    let tx_b2_2 = build_tx(
+        vec![CellInput {
+            since: 0u64.into(),
+            previous_output: OutPoint { tx_hash: tx_b2_1.hash.clone(), index: 4u32.into() },
+        }],
+        vec![
+            // out[0]: newly deployed contract code cell
+            CellOutput { capacity: 10_000_000_000u64.into(), lock: lock_a.clone(), type_: None },
+            // out[1]: intra-block output to be immediately consumed by tx_b2_3
+            CellOutput { capacity: 20_000_000_000u64.into(), lock: lock_a.clone(), type_: None },
+            // out[2]: remainder to A
+            CellOutput { capacity: 9_679_800_000_000u64.into(), lock: lock_a.clone(), type_: None },
+        ],
+        vec![
+            JsonBytes::from_vec(custom_intra_code_bytes.to_vec()),
+            JsonBytes::default(),
+            JsonBytes::default(),
+        ],
+        vec![lock_dep.clone()],
+        vec![],
+    );
+    let intra_contract_dep = CellDep {
+        out_point: OutPoint { tx_hash: tx_b2_2.hash.clone(), index: 0u32.into() },
+        dep_type: DepType::Code,
+    };
+    let tx_b2_3 = build_tx(
+        vec![CellInput {
+            since: 0u64.into(),
+            previous_output: OutPoint { tx_hash: tx_b2_2.hash.clone(), index: 1u32.into() },
+        }],
+        vec![CellOutput {
+            capacity: 20_000_000_000u64.into(),
+            lock: lock_b.clone(),
+            type_: Some(intra_type_script),
+        }],
+        vec![JsonBytes::default()],
+        vec![lock_dep.clone(), intra_contract_dep],
+        vec![],
+    );
+
     let b2_cb = make_cellbase_tx(2, &lock_b, b"ckb/0.119.0", vec![], vec![]);
     // ar_i increases by 5% between Block 1 and Block 2!
     let dao_b2 = byte32_from_dao(3_000, 10_500_000_000_000_000, 0, 0);
@@ -772,16 +837,25 @@ async fn block_syncer_apply_revert_identity_all_domains() {
         1_700_000_020_000,
         encode_epoch(0, 2, 3), // index 2 of length 3 => completes Epoch 0!
         dao_b2,
-        vec![b2_cb, tx_b2_1.clone()],
+        vec![b2_cb, tx_b2_1.clone(), tx_b2_2.clone(), tx_b2_3.clone()],
         vec![],
         3,
     );
     let b2_hash_hex = format!("0x{}", hex::encode(block2.header.hash.as_bytes()));
-    rpc.set_cycles(&b2_hash_hex, vec![99_000]);
+    rpc.set_cycles(&b2_hash_hex, vec![99_000, 11_000, 22_000]);
     rpc.set_median_time(&b2_hash_hex, 1_700_000_015_000);
 
     let out2 = syncer.sync_block_step(block2.clone()).await.expect("apply block 2");
     assert_eq!(out2.direction, Direction::Forward);
+
+    // Verify intra-block deployed contract was discovered with exact referring_cells_count == 1!
+    let intra_contract_cnt: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM contracts WHERE is_type_script = true AND referring_cells_count = 1",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(intra_contract_cnt, 1, "same-block deployed + referenced type contract must be discovered");
 
     // Regression check (P1 #4): Epoch 0 must NOT be inserted into epoch_statistics (matching Ruby).
     let epoch0_cnt: i64 =

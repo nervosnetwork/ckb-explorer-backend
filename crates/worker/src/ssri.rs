@@ -140,34 +140,46 @@ impl SsriProbeClient for HttpSsriProbeClient {
             .await
             .context("SSRI batch run_script_level_script invalid JSON array")?;
         let mut info = SsriUdtInfo::default();
+        let mut seen_mask = 0u8;
         for item in arr {
             let id = item.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let content = item
-                .pointer("/result/content")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            if let Some(err) = item.get("error").filter(|v| !v.is_null()) {
+                return Err(anyhow!("SSRI batch RPC error (id {id}): {err}"));
+            }
+            let Some(content) = item.pointer("/result/content").and_then(|v| v.as_str()) else {
+                return Err(anyhow!("SSRI batch RPC missing result.content (id {id})"));
+            };
             let raw_hex = content.strip_prefix("0x").unwrap_or(content);
             match id {
                 1 => {
-                    if let Ok(b) = hex::decode(raw_hex) {
-                        info.name = sanitize_bytes(&b);
-                    }
+                    let b = hex::decode(raw_hex)
+                        .with_context(|| format!("invalid SSRI name hex: {content}"))?;
+                    info.name = sanitize_bytes(&b);
+                    seen_mask |= 1;
                 }
                 2 => {
-                    if let Ok(b) = hex::decode(raw_hex) {
-                        info.symbol = sanitize_bytes(&b);
-                    }
+                    let b = hex::decode(raw_hex)
+                        .with_context(|| format!("invalid SSRI symbol hex: {content}"))?;
+                    info.symbol = sanitize_bytes(&b);
+                    seen_mask |= 2;
                 }
                 3 => {
                     info.decimal = i32::from_str_radix(raw_hex, 16).unwrap_or(0);
+                    seen_mask |= 4;
                 }
                 4 => {
-                    if let Ok(b) = hex::decode(raw_hex) {
-                        info.icon = sanitize_bytes(&b);
-                    }
+                    let b = hex::decode(raw_hex)
+                        .with_context(|| format!("invalid SSRI icon hex: {content}"))?;
+                    info.icon = sanitize_bytes(&b);
+                    seen_mask |= 8;
                 }
                 _ => {}
             }
+        }
+        if seen_mask != 0b1111 {
+            return Err(anyhow!(
+                "SSRI batch run_script_level_script incomplete response (mask={seen_mask:#b})"
+            ));
         }
         Ok(info)
     }
@@ -256,15 +268,11 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
         .execute(pool)
         .await?;
 
-        if is_udt {
-            backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
-                .await?;
-        }
         probed += 1;
     }
 
-    // Also backfill any newly created `type_scripts` referencing already-probed `is_udt = true` SSRI contracts
-    // that don't yet have a `udts` row.
+    // Backfill ALL `is_udt = true` SSRI contracts (both newly probed and previously probed)
+    // for any `type_scripts` not yet recorded in `udts`.
     let known_udt_contracts = sqlx::query(
         "SELECT sc.code_hash, sc.hash_type, co.tx_hash, co.cell_index \
          FROM ssri_contracts sc \
@@ -282,8 +290,17 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
         let cell_index: i32 = r.try_get("cell_index")?;
         let code_hash_hex = decode_hex_bytea(&ch_bytes);
         let tx_hash_hex = format!("0x{}", hex::encode(&tx_hash_raw));
-        backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
-            .await?;
+        if let Err(err) =
+            backfill_ssri_udt(pool, client, &tx_hash_hex, cell_index, &code_hash_hex, &hash_type)
+                .await
+        {
+            tracing::warn!(
+                code_hash = %code_hash_hex,
+                hash_type = %hash_type,
+                error = %err,
+                "SSRI backfill failed for contract; continuing with remaining contracts"
+            );
+        }
     }
 
     Ok(probed)
@@ -340,9 +357,20 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
         let first_bts: i64 = first_row.try_get("bts")?;
         let issuer_addr_bytes: Vec<u8> = first_row.try_get("address_hash")?;
 
-        let udt_info = client
+        let udt_info = match client
             .fetch_udt_fields(deploy_tx_hash, deploy_cell_index, code_hash_hex, hash_type, &args)
-            .await?;
+            .await
+        {
+            Ok(info) => info,
+            Err(err) => {
+                tracing::warn!(
+                    script_hash = %script_hash,
+                    error = %err,
+                    "SSRI fetch_udt_fields failed; skipping script so other scripts are not starved"
+                );
+                continue;
+            }
+        };
 
         let mut db_tx = pool.begin().await?;
 
@@ -428,7 +456,15 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
                      type_hash, amount, udt_id, created_at, updated_at) \
                  VALUES ($1, 8, $2, $3, $4, true, $5, $6, $7, $8, NOW(), NOW()) \
                  ON CONFLICT (type_hash, address_id) DO UPDATE SET \
-                    amount = EXCLUDED.amount, updated_at = NOW()",
+                    udt_type = EXCLUDED.udt_type, \
+                    full_name = EXCLUDED.full_name, \
+                    symbol = EXCLUDED.symbol, \
+                    decimal = EXCLUDED.decimal, \
+                    published = EXCLUDED.published, \
+                    code_hash = EXCLUDED.code_hash, \
+                    udt_id = EXCLUDED.udt_id, \
+                    amount = EXCLUDED.amount, \
+                    updated_at = NOW()",
             )
             .bind(addr_id)
             .bind(&udt_info.name)

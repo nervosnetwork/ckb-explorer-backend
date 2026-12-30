@@ -195,23 +195,32 @@ async fn compute_contract_counter_deltas(
 ) -> Result<HashMap<i64, ContractCounterDelta>> {
     let mut deltas: HashMap<i64, ContractCounterDelta> = HashMap::new();
 
-    // 1. Referring live cell deltas: collect all code_hashes referenced by created/consumed cells.
-    let mut code_hash_bytes_ascii: HashSet<Vec<u8>> = HashSet::new();
+    // 1. Referring live cell deltas: collect all code_hashes referenced by created/consumed cells
+    //    in BOTH 66-byte ASCII `"0x..."` and 32-byte raw binary representations so legacy rows match too.
+    let mut code_hash_variants: HashSet<Vec<u8>> = HashSet::new();
+    let mut add_variants = |hex_str: &str| {
+        code_hash_variants.insert(hex_str.as_bytes().to_vec());
+        if let Ok(raw) = hex::decode(hex_str.trim_start_matches("0x")) {
+            if raw.len() == 32 {
+                code_hash_variants.insert(raw);
+            }
+        }
+    };
     for c in created_cells {
-        code_hash_bytes_ascii.insert(c.lock_code_hash_hex.as_bytes().to_vec());
+        add_variants(&c.lock_code_hash_hex);
         if let Some(ts) = &c.type_script {
-            code_hash_bytes_ascii.insert(ts.code_hash_hex.as_bytes().to_vec());
+            add_variants(&ts.code_hash_hex);
         }
     }
     for c in consumed_cells {
-        code_hash_bytes_ascii.insert(c.lock_code_hash_hex.as_bytes().to_vec());
+        add_variants(&c.lock_code_hash_hex);
         if let Some(ch) = &c.type_code_hash_hex {
-            code_hash_bytes_ascii.insert(ch.as_bytes().to_vec());
+            add_variants(ch);
         }
     }
 
-    if !code_hash_bytes_ascii.is_empty() {
-        let hashes_vec: Vec<Vec<u8>> = code_hash_bytes_ascii.into_iter().collect();
+    if !code_hash_variants.is_empty() {
+        let hashes_vec: Vec<Vec<u8>> = code_hash_variants.into_iter().collect();
         let contract_rows = sqlx::query(
             "SELECT id, type_hash, data_hash, COALESCE(is_lock_script, false) AS is_lock, \
                     COALESCE(is_type_script, false) AS is_type \
@@ -243,11 +252,10 @@ async fn compute_contract_counter_deltas(
             };
             if let Some(m) = target_map {
                 for raw in [th, dh].into_iter().flatten() {
-                    if let Ok(hex_str) = String::from_utf8(raw) {
-                        let list = m.entry(hex_str).or_default();
-                        if !list.contains(&cid) {
-                            list.push(cid);
-                        }
+                    let hex_str = decode_hex_bytea(&raw);
+                    let list = m.entry(hex_str).or_default();
+                    if !list.contains(&cid) {
+                        list.push(cid);
                     }
                 }
             }

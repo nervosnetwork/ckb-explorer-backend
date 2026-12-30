@@ -18,10 +18,79 @@ fn format_ratio(bd: BigDecimal) -> String {
         .to_plain_string()
 }
 
+const INITIAL_SUPPLY_SHANNONS: i128 = 3_360_000_000_000_000_000; // 33.6B CKB * 10^8
 const BURN_QUOTA_SHANNONS: i128 = 840_000_000_000_000_000; // 8.4B CKB * 10^8
 const MAINNET_GENESIS_TS_MS: i64 = 1_573_852_190_812;
 const TESTNET_GENESIS_TS_MS: i64 = 1_589_276_230_000;
 const BUG_BOUNTY_ADDR: &str = "ckb1qyqy6mtud5sgctjwgg6gydd0ea05mr339lnslczzrc";
+
+// UTC release timestamps (ms) matching Ruby `MarketData` vesting lock tranches.
+const TS_2020_05_01_MS: i64 = 1_588_291_200_000;
+const TS_2020_07_01_MS: i64 = 1_593_561_600_000;
+const TS_2020_12_31_MS: i64 = 1_609_372_800_000;
+const TS_2021_05_01_MS: i64 = 1_619_827_200_000;
+const TS_2022_05_01_MS: i64 = 1_651_363_200_000;
+const TS_2022_12_31_MS: i64 = 1_672_444_800_000;
+
+/// Compute the 5 deterministic historical vesting lock tranches from Ruby `MarketData`
+/// (all 0 after `2022-12-31 00:00:00 UTC`).
+fn compute_vesting_locked_capacity(tip_ts_ms: i64) -> i128 {
+    if tip_ts_ms >= TS_2022_12_31_MS {
+        return 0;
+    }
+    let ecosystem_quota = INITIAL_SUPPLY_SHANNONS * 17 / 100;
+    let team_quota = INITIAL_SUPPLY_SHANNONS * 15 / 100;
+    let private_sale_quota = INITIAL_SUPPLY_SHANNONS * 14 / 100;
+    let founding_partner_quota = INITIAL_SUPPLY_SHANNONS * 5 / 100;
+    let foundation_reserve_quota = INITIAL_SUPPLY_SHANNONS * 2 / 100;
+
+    let ecosystem = if tip_ts_ms < TS_2020_07_01_MS {
+        ecosystem_quota * 97 / 100
+    } else if tip_ts_ms < TS_2020_12_31_MS {
+        ecosystem_quota * 75 / 100
+    } else {
+        ecosystem_quota * 50 / 100
+    };
+    let team = if tip_ts_ms < TS_2020_05_01_MS {
+        team_quota * 2 / 3
+    } else if tip_ts_ms < TS_2021_05_01_MS {
+        team_quota / 2
+    } else if tip_ts_ms < TS_2022_05_01_MS {
+        team_quota / 3
+    } else {
+        0
+    };
+    let private_sale = if tip_ts_ms < TS_2020_05_01_MS {
+        private_sale_quota / 3
+    } else {
+        0
+    };
+    let founding_partners = if tip_ts_ms < TS_2020_05_01_MS {
+        founding_partner_quota
+    } else if tip_ts_ms < TS_2021_05_01_MS {
+        founding_partner_quota * 75 / 100
+    } else if tip_ts_ms < TS_2022_05_01_MS {
+        founding_partner_quota * 50 / 100
+    } else {
+        0
+    };
+    let foundation_reserve = if tip_ts_ms < TS_2020_07_01_MS {
+        foundation_reserve_quota
+    } else {
+        0
+    };
+
+    ecosystem + team + private_sale + founding_partners + foundation_reserve
+}
+
+/// Latest synced block timestamp (ms) used to guard daily snapshots against persisting partial days
+/// when BlockSyncer lags past midnight Beijing time.
+async fn latest_committed_block_ts_ms(pool: &PgPool) -> Result<Option<i64>> {
+    let ts: Option<i64> = sqlx::query_scalar("SELECT MAX(timestamp) FROM blocks")
+        .fetch_one(pool)
+        .await?;
+    Ok(ts)
+}
 
 /// Catch up missing `daily_statistics` rows up to yesterday (Beijing day boundary) AND
 /// repair any cross-day historical `forked_events` (`status = 0`, replacing `Charts::ForkedEventProcessor`).
@@ -104,7 +173,11 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
             .await?;
     }
 
-    // 2. Daily catch-up up to yesterday (Beijing TZ)
+    // 2. Daily catch-up up to yesterday (Beijing TZ), strictly gated on `MAX(blocks.timestamp) > day_end_ms`
+    //    so a lagging BlockSyncer NEVER permanently persists a partial-day snapshot.
+    let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
+        return Ok(generated);
+    };
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
@@ -128,6 +201,10 @@ pub async fn run_daily_statistics_and_fork_repair(pool: &PgPool, cfg: &Config) -
     };
 
     while cursor <= yesterday_start {
+        let day_end_ms = (cursor + 86_400) * 1000 - 1;
+        if max_block_ts_ms <= day_end_ms {
+            break;
+        }
         if generate_daily_statistic_for_day(pool, cfg, cursor).await? {
             generated += 1;
         }
@@ -204,13 +281,18 @@ pub async fn generate_daily_statistic_for_day(
     .await?;
     let total_dao_deposit = yday.total_dao_deposit + daily_dao_deposit - daily_dao_withdraw;
 
+    // NULL-safe NOT EXISTS + point-in-time `consumed_block_timestamp` check so historical fork repairs
+    // and multi-day catch-ups match the exact depositor set as of that day!
     let daily_dao_depositors_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(DISTINCT address_id)::bigint FROM dao_events \
-         WHERE status = 1 AND event_type = 0 AND block_timestamp BETWEEN $1 AND $2 \
-           AND address_id NOT IN ( \
-               SELECT address_id FROM dao_events \
-               WHERE status = 1 AND event_type = 0 AND consumed_transaction_id IS NULL \
-                 AND block_timestamp <= $1 \
+        "SELECT COUNT(DISTINCT de.address_id)::bigint FROM dao_events de \
+         WHERE de.status = 1 AND de.event_type = 0 AND de.block_timestamp BETWEEN $1 AND $2 \
+           AND de.address_id IS NOT NULL \
+           AND NOT EXISTS ( \
+               SELECT 1 FROM dao_events de2 \
+               WHERE de2.address_id = de.address_id \
+                 AND de2.status = 1 AND de2.event_type = 0 \
+                 AND de2.block_timestamp <= $1 \
+                 AND (de2.consumed_block_timestamp > $1 OR de2.consumed_block_timestamp IS NULL) \
            )",
     )
     .bind(BigDecimal::from(started_at_ms))
@@ -221,8 +303,9 @@ pub async fn generate_daily_statistic_for_day(
 
     let dao_depositors_count: i64 = sqlx::query_scalar(
         "SELECT COUNT(DISTINCT address_id)::bigint FROM dao_events \
-         WHERE status = 1 AND event_type = 0 AND consumed_transaction_id IS NULL \
-           AND block_timestamp <= $1",
+         WHERE status = 1 AND event_type = 0 \
+           AND block_timestamp <= $1 \
+           AND (consumed_block_timestamp > $1 OR consumed_block_timestamp IS NULL)",
     )
     .bind(BigDecimal::from(ended_at_ms))
     .fetch_one(pool)
@@ -249,14 +332,16 @@ pub async fn generate_daily_statistic_for_day(
     let estimated_apc = compute_estimated_apc(tip_b.epoch, epoch_idx, tip_b.length.max(1));
 
     // 4. Mining reward, treasury, total_supply, knowledge_size, locked_capacity, circulating_supply, circulation_ratio
-    let mining_reward_today = query_numeric_i128(
-        pool,
+    // Bind `i64` directly against `blocks.timestamp` (bigint) to preserve `index_blocks_on_timestamp`!
+    let mining_reward_today_str: String = sqlx::query_scalar(
         "SELECT COALESCE(SUM(secondary_reward), 0)::text FROM blocks \
          WHERE timestamp BETWEEN $1 AND $2",
-        started_at_ms,
-        ended_at_ms,
     )
+    .bind(started_at_ms)
+    .bind(ended_at_ms)
+    .fetch_one(pool)
     .await?;
+    let mining_reward_today = parse_i128_decimal(&mining_reward_today_str).unwrap_or(0);
     let mining_reward = yday.mining_reward + mining_reward_today;
     let treasury_amount = (tip_dao.s_i as i128).saturating_sub(unmade_interest).max(0);
     let total_supply = (tip_dao.c_i as i128)
@@ -267,7 +352,8 @@ pub async fn generate_daily_statistic_for_day(
         .saturating_sub(BURN_QUOTA_SHANNONS * 6 / 10)
         .max(0);
 
-    // Query bug bounty balance by canonical `lock_hash` (addresses.address_hash stores CKB2021 full format!).
+    // Query bug bounty balance by canonical `lock_hash` (addresses.address_hash stores CKB2021 full format!),
+    // plus pre-2023 vesting tranches matching Ruby `MarketData`.
     let bug_bounty_lock_hash = address_to_lock_hash(BUG_BOUNTY_ADDR);
     let bug_bounty_balance: i128 = sqlx::query_scalar::<_, Option<String>>(
         "SELECT balance::text FROM addresses WHERE lock_hash = $1 LIMIT 1",
@@ -278,14 +364,16 @@ pub async fn generate_daily_statistic_for_day(
     .flatten()
     .and_then(|s| parse_i128_decimal(&s))
     .unwrap_or(0);
-    let locked_capacity = bug_bounty_balance;
+    let locked_capacity = bug_bounty_balance + compute_vesting_locked_capacity(tip_b.timestamp);
     let circulating_supply = (tip_dao.c_i as i128)
         .saturating_sub(tip_dao.s_i as i128)
         .saturating_sub(BURN_QUOTA_SHANNONS)
         .saturating_sub(locked_capacity)
         .max(0);
     let circulation_ratio = if circulating_supply > 0 {
-        BigDecimal::from(total_dao_deposit) / BigDecimal::from(circulating_supply)
+        (BigDecimal::from(total_dao_deposit) / BigDecimal::from(circulating_supply))
+            .with_scale_round(18, RoundingMode::HalfUp)
+            .normalized()
     } else {
         BigDecimal::from(0u8)
     };
@@ -471,8 +559,12 @@ pub async fn generate_daily_statistic_for_day(
 }
 
 /// Daily `udt_hourly_statistics` snapshot (replaces `GenerateUdtHourlyStatisticWorker`, optimized SQL).
-/// Loops through all missing days up to yesterday (Beijing TZ) for multi-day catch-up.
+/// Gated on `MAX(blocks.timestamp) > day_end_ms`, evaluates the CTEs once for all missing days via `UNNEST`,
+/// and prunes `cell_outputs` / `ckb_transactions` partitions.
 pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
+    let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
+        return Ok(0);
+    };
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
@@ -489,70 +581,84 @@ pub async fn run_udt_hourly_statistics(pool: &PgPool) -> Result<usize> {
         None => yesterday_start,
     };
 
-    let mut total_rows = 0usize;
+    let mut missing_days: Vec<i32> = Vec::new();
     while cursor <= yesterday_start {
-        let res = sqlx::query(
-            "WITH target_udts AS ( \
-                SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
-             ), \
-             tx_stats AS ( \
-                SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
-                FROM udt_transactions ut \
-                JOIN target_udts tu ON tu.id = ut.udt_id \
-                GROUP BY ut.udt_id \
-             ), \
-             in_amts AS ( \
-                SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-                FROM udt_transactions ut \
-                JOIN target_udts tu ON tu.id = ut.udt_id \
-                JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id \
-                GROUP BY ut.udt_id \
-             ), \
-             out_amts AS ( \
-                SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
-                FROM udt_transactions ut \
-                JOIN target_udts tu ON tu.id = ut.udt_id \
-                JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id \
-                GROUP BY ut.udt_id \
-             ), \
-             holders AS ( \
-                SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
-                FROM udt_holder_allocations \
-                GROUP BY udt_id \
-             ) \
-             INSERT INTO udt_hourly_statistics \
-                (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
-                 created_at, updated_at) \
-             SELECT tu.id, \
-                    COALESCE(ts.tx_cnt, 0), \
-                    GREATEST(COALESCE(ia.amt, 0), COALESCE(oa.amt, 0))::numeric(40,0), \
-                    COALESCE(h.cnt, 0), \
-                    $1, NOW(), NOW() \
-             FROM target_udts tu \
-             LEFT JOIN tx_stats ts ON ts.udt_id = tu.id \
-             LEFT JOIN in_amts ia ON ia.udt_id = tu.id \
-             LEFT JOIN out_amts oa ON oa.udt_id = tu.id \
-             LEFT JOIN holders h ON h.udt_id = tu.id \
-             ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
-                ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
-                amount = EXCLUDED.amount, \
-                holders_count = EXCLUDED.holders_count, \
-                updated_at = NOW()",
-        )
-        .bind(cursor as i32)
-        .execute(pool)
-        .await
-        .context("failed to generate udt_hourly_statistics")?;
-        total_rows += res.rows_affected() as usize;
+        let day_end_ms = (cursor + 86_400) * 1000 - 1;
+        if max_block_ts_ms <= day_end_ms {
+            break;
+        }
+        missing_days.push(cursor as i32);
         cursor += 86_400;
     }
+    if missing_days.is_empty() {
+        return Ok(0);
+    }
 
-    Ok(total_rows)
+    let res = sqlx::query(
+        "WITH target_udts AS ( \
+            SELECT id FROM udts WHERE udt_type IN (5, 6, 3, 7) AND published = true \
+         ), \
+         tx_stats AS ( \
+            SELECT ut.udt_id, COUNT(*)::integer AS tx_cnt \
+            FROM udt_transactions ut \
+            JOIN target_udts tu ON tu.id = ut.udt_id \
+            JOIN ckb_transactions ct ON ct.id = ut.ckb_transaction_id AND ct.tx_status = 2 \
+            GROUP BY ut.udt_id \
+         ), \
+         in_amts AS ( \
+            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
+            FROM udt_transactions ut \
+            JOIN target_udts tu ON tu.id = ut.udt_id \
+            JOIN cell_outputs co ON co.consumed_by_id = ut.ckb_transaction_id AND co.status = 1 \
+            GROUP BY ut.udt_id \
+         ), \
+         out_amts AS ( \
+            SELECT ut.udt_id, COALESCE(SUM(co.udt_amount), 0) AS amt \
+            FROM udt_transactions ut \
+            JOIN target_udts tu ON tu.id = ut.udt_id \
+            JOIN cell_outputs co ON co.ckb_transaction_id = ut.ckb_transaction_id AND co.status IN (0, 1) \
+            GROUP BY ut.udt_id \
+         ), \
+         holders AS ( \
+            SELECT udt_id, COALESCE(SUM(ckb_holder_count + btc_holder_count), 0)::integer AS cnt \
+            FROM udt_holder_allocations \
+            GROUP BY udt_id \
+         ) \
+         INSERT INTO udt_hourly_statistics \
+            (udt_id, ckb_transactions_count, amount, holders_count, created_at_unixtimestamp, \
+             created_at, updated_at) \
+         SELECT tu.id, \
+                COALESCE(ts.tx_cnt, 0), \
+                GREATEST(COALESCE(ia.amt, 0), COALESCE(oa.amt, 0))::numeric(40,0), \
+                COALESCE(h.cnt, 0), \
+                d.ts, NOW(), NOW() \
+         FROM target_udts tu \
+         CROSS JOIN UNNEST($1::integer[]) AS d(ts) \
+         LEFT JOIN tx_stats ts ON ts.udt_id = tu.id \
+         LEFT JOIN in_amts ia ON ia.udt_id = tu.id \
+         LEFT JOIN out_amts oa ON oa.udt_id = tu.id \
+         LEFT JOIN holders h ON h.udt_id = tu.id \
+         ON CONFLICT (udt_id, created_at_unixtimestamp) DO UPDATE SET \
+            ckb_transactions_count = EXCLUDED.ckb_transactions_count, \
+            amount = EXCLUDED.amount, \
+            holders_count = EXCLUDED.holders_count, \
+            updated_at = NOW()",
+    )
+    .bind(&missing_days)
+    .execute(pool)
+    .await
+    .context("failed to generate udt_hourly_statistics")?;
+
+    Ok(res.rows_affected() as usize)
 }
 
 /// Daily 6-metric `rgbpp_assets_statistics` snapshot (replaces `GenerateRgbppAssetsStatisticWorker`).
-/// Loops through all missing days up to yesterday (Beijing TZ) for multi-day catch-up.
+/// Gated on `MAX(blocks.timestamp) > day_end_ms`, loops through all complete missing days up to yesterday (Beijing TZ),
+/// and uses `< next_day_secs` for microsecond-precision `created_at` filters.
 pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
+    let Some(max_block_ts_ms) = latest_committed_block_ts_ms(pool).await? else {
+        return Ok(0);
+    };
     let today_start = beijing_beginning_of_day(chrono::Utc::now().timestamp());
     let yesterday_start = today_start - 86_400;
 
@@ -572,8 +678,12 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
     let mut total_inserted = 0usize;
     while cursor <= yesterday_start {
         let target_ts = cursor;
+        let next_day_secs = target_ts + 86_400;
         let ended_secs = target_ts + 86_399;
-        let ended_ms = (target_ts + 86_400) * 1000 - 1;
+        let ended_ms = next_day_secs * 1000 - 1;
+        if max_block_ts_ms <= ended_ms {
+            break;
+        }
 
         // 1. (ft_count=0, global=0)
         let ft_count: i64 = sqlx::query_scalar(
@@ -624,18 +734,18 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
         .await?;
         let ckb_tx_count = ft_txs + dob_txs;
 
-        // 5 & 6. holders_count (btc=2 and ckb=1)
+        // 5 & 6. holders_count (btc=2 and ckb=1) — `< next_day_secs` preserves the full 23:59:59.999999 microsecond window!
         let btc_holders: i64 = sqlx::query_scalar(
             "SELECT COUNT(DISTINCT bam.bitcoin_address_id)::bigint \
              FROM bitcoin_address_mappings bam \
-             WHERE bam.created_at <= (to_timestamp($1) AT TIME ZONE 'UTC') \
+             WHERE bam.created_at < (to_timestamp($1) AT TIME ZONE 'UTC') \
                AND bam.ckb_address_id IN ( \
                    SELECT DISTINCT ua.address_id FROM udt_accounts ua \
                    JOIN udts u ON u.id = ua.udt_id \
                    WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true AND ua.amount > 0 \
                )",
         )
-        .bind(ended_secs as f64)
+        .bind(next_day_secs as f64)
         .fetch_one(pool)
         .await?;
 
@@ -644,9 +754,9 @@ pub async fn run_rgbpp_assets_statistics(pool: &PgPool) -> Result<usize> {
              FROM udt_accounts ua \
              JOIN udts u ON u.id = ua.udt_id \
              WHERE u.udt_type IN (5, 6, 3, 7) AND u.published = true \
-               AND ua.amount > 0 AND ua.created_at <= (to_timestamp($1) AT TIME ZONE 'UTC')",
+               AND ua.amount > 0 AND ua.created_at < (to_timestamp($1) AT TIME ZONE 'UTC')",
         )
-        .bind(ended_secs as f64)
+        .bind(next_day_secs as f64)
         .fetch_one(pool)
         .await?;
 
@@ -828,7 +938,8 @@ async fn compute_day_dao_unclaimed_and_avg_time(
         weighted_ms += (cap as i128) * ((ended_at_ms - bts).max(0) as i128);
     }
 
-    // Phase-1 withdrawing cells as of ended_at_ms
+    // Phase-1 withdrawing cells as of ended_at_ms (use exact `de.cell_output_id` when present,
+    // falling back to legacy `(ckb_transaction_id, cell_index)`, always enforcing `cell_type = 2`).
     let phase1_rows = sqlx::query(
         "SELECT co.capacity::bigint AS cap, \
                 COALESCE(co.occupied_capacity, 0)::bigint AS occ, \
@@ -836,10 +947,14 @@ async fn compute_day_dao_unclaimed_and_avg_time(
                 COALESCE(NULLIF(co.dao, ''), b.dao, '') AS wd_dao, \
                 cd.data AS cell_data \
          FROM dao_events de \
-         JOIN cell_outputs co ON co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index \
+         JOIN cell_outputs co ON ( \
+             (de.cell_output_id IS NOT NULL AND co.id = de.cell_output_id) \
+             OR (de.cell_output_id IS NULL AND co.ckb_transaction_id = de.ckb_transaction_id AND co.cell_index = de.cell_index) \
+         ) \
          LEFT JOIN blocks b ON b.id = co.block_id::bigint \
          LEFT JOIN cell_data cd ON cd.cell_output_id = co.id \
-         WHERE de.status = 1 AND de.event_type = 2 \
+         WHERE co.status IN (0, 1) AND co.cell_type = 2 \
+           AND de.status = 1 AND de.event_type = 2 \
            AND de.block_timestamp <= $1 \
            AND (de.consumed_block_timestamp > $1 OR de.consumed_block_timestamp IS NULL)",
     )
@@ -1245,7 +1360,7 @@ async fn compute_activity_address_contract_distribution(
         "WITH day_addrs AS ( \
             SELECT DISTINCT co.address_id::bigint AS addr_id \
             FROM cell_outputs co \
-            JOIN blocks b ON b.id = co.block_id::bigint \
+            JOIN blocks b ON co.block_id = b.id::numeric \
             WHERE co.status IN (0, 1) AND b.timestamp BETWEEN $1 AND $2 \
          ) \
          SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
@@ -1301,5 +1416,19 @@ mod tests {
         assert_eq!(compute_estimated_apc(8000, 900, 1800), "2.4054");
         // Post-halving epoch 10000:
         assert_eq!(compute_estimated_apc(10000, 0, 1800), "2.2603");
+    }
+
+    #[test]
+    fn computes_market_data_vesting_locked_capacity() {
+        // Before 2020-05-01: all 5 tranches locked
+        assert!(compute_vesting_locked_capacity(TS_2020_05_01_MS - 1) > 0);
+        // Strictly decreasing across release dates
+        assert!(
+            compute_vesting_locked_capacity(TS_2020_05_01_MS)
+                < compute_vesting_locked_capacity(TS_2020_05_01_MS - 1)
+        );
+        // After 2022-12-31 00:00:00 UTC: all vesting tranches unlocked (0)
+        assert_eq!(compute_vesting_locked_capacity(TS_2022_12_31_MS), 0);
+        assert_eq!(compute_vesting_locked_capacity(TS_2022_12_31_MS + 86_400_000), 0);
     }
 }

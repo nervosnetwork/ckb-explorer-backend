@@ -65,20 +65,36 @@ pub async fn set_watermark(pool: &PgPool, task_name: &str, value: i64) -> Result
     Ok(())
 }
 
+/// Guard ensuring a PostgreSQL session advisory lock connection is NEVER returned to the pool
+/// still locked if the task panics or is cancelled/dropped before explicit unlock.
+struct AdvisoryLockGuard(Option<PoolConnection<Postgres>>);
+
+impl Drop for AdvisoryLockGuard {
+    fn drop(&mut self) {
+        if let Some(conn) = self.0.take() {
+            // Detach closes the underlying PG backend TCP session on drop, immediately releasing
+            // any held session-scoped advisory lock instead of returning a poisoned connection.
+            let _ = conn.detach();
+        }
+    }
+}
+
 /// Non-blocking (`overlap: false`) per-task PostgreSQL session advisory lock.
+/// Respects `WITH_ADVISORY_LOCK_PREFIX` (matching `syncer::advisory_lock`).
 /// If another replica/instance already holds the lock for `task_name`, immediately returns `Ok(None)`.
 pub async fn try_with_task_lock<F, Fut, T>(
-    pool: &PgPool,
+    lock_pool: &PgPool,
     task_name: &str,
     f: F,
 ) -> Result<Option<T>>
 where
-    F: FnOnce(PoolConnection<Postgres>) -> Fut,
-    Fut: std::future::Future<Output = (PoolConnection<Postgres>, Result<T>)>,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T>>,
 {
     let lock_key = format!("rust_worker:{task_name}");
-    let (k1, k2) = ruby_lock_keys(&lock_key, None);
-    let mut conn = pool
+    let prefix = std::env::var("WITH_ADVISORY_LOCK_PREFIX").ok();
+    let (k1, k2) = ruby_lock_keys(&lock_key, prefix.as_deref());
+    let mut conn = lock_pool
         .acquire()
         .await
         .context("failed to acquire DB connection for worker task lock")?;
@@ -95,13 +111,24 @@ where
         return Ok(None);
     }
 
-    let (mut conn, res) = f(conn).await;
+    let mut guard = AdvisoryLockGuard(Some(conn));
+    let res = f().await;
 
-    let _ = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
-        .bind(k1)
-        .bind(k2)
-        .fetch_one(&mut *conn)
-        .await;
+    if let Some(mut conn) = guard.0.take() {
+        let unlocked = sqlx::query_scalar::<_, bool>("SELECT pg_advisory_unlock($1, $2)")
+            .bind(k1)
+            .bind(k2)
+            .fetch_one(&mut *conn)
+            .await;
+        if !matches!(unlocked, Ok(true)) {
+            tracing::warn!(
+                task = task_name,
+                result = ?unlocked,
+                "pg_advisory_unlock failed or returned false; closing PG session to release lock"
+            );
+            let _ = conn.close().await;
+        }
+    }
 
     match res {
         Ok(v) => Ok(Some(v)),

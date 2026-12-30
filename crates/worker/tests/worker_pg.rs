@@ -272,19 +272,37 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .expect("ensure sync_watermarks");
 
     // 0. Verify non-blocking per-task PG advisory lock prevents concurrent overlap
+    //    AND safely releases the lock on task panic/abort (Pass-2 P0 #3).
     let pool_clone = pool.clone();
-    let outer = try_with_task_lock(&pool, "overlap_test", |conn| async move {
-        let inner = try_with_task_lock(&pool_clone, "overlap_test", |c2| async move {
-            (c2, Ok(42))
-        })
-        .await
-        .expect("inner try_with_task_lock");
+    let outer = try_with_task_lock(&pool, "overlap_test", || async move {
+        let inner = try_with_task_lock(&pool_clone, "overlap_test", || async move { Ok(42) })
+            .await
+            .expect("inner try_with_task_lock");
         assert_eq!(inner, None, "overlapping worker task must be skipped");
-        (conn, Ok(1))
+        Ok(1)
     })
     .await
     .expect("outer lock");
     assert_eq!(outer, Some(1));
+
+    let pool_panic = pool.clone();
+    let panic_handle = tokio::spawn(async move {
+        let _ = try_with_task_lock(&pool_panic, "panic_lock_test", || async move {
+            panic!("simulated worker panic while holding advisory lock");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await;
+    });
+    let _ = panic_handle.await;
+    let reacquired = try_with_task_lock(&pool, "panic_lock_test", || async move { Ok(99) })
+        .await
+        .expect("reacquire after panic");
+    assert_eq!(
+        reacquired,
+        Some(99),
+        "advisory lock must be released immediately after panic via Drop guard detach"
+    );
 
     let cfg = Config {
         net_mode: "mainnet".into(),
@@ -632,6 +650,29 @@ async fn worker_all_8_groups_end_to_end_pg() {
     assert_eq!(cota_action, 1, "CoTA `type: \"mint\"` must map to action = 1 (mint)");
 
     // === 3. Group A-3: Fiber Graph Detect (with paranoia soft-delete) + UpdateFiberChannel ===
+    // Seed a participating wallet address in `account_books` for tx1 to verify `fiber_account_books`
+    // includes ALL `open_transaction.account_books` addresses (Pass-2 P0 #5).
+    let wallet_addr_id: i64 = sqlx::query_scalar(
+        "INSERT INTO addresses (address_hash, lock_hash, visible, created_at, updated_at) \
+         VALUES ($1, $2, true, NOW(), NOW()) RETURNING id",
+    )
+    .bind(b"ckb1fiber_wallet_addr")
+    .bind(b"0x8888888888888888888888888888888888888888888888888888888888888888")
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO account_books (address_id, ckb_transaction_id, income, block_number, tx_index) \
+         VALUES ($1, $3, 100, 1, 1), ($2, $3, -100, 1, 1) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(addr_a_id)
+    .bind(wallet_addr_id)
+    .bind(tx1_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
     // Outpoint = tx1_hash + cell_index 1 (LE u32: 01000000)
     let channel_outpoint = format!("{tx1_hash_hex}01000000");
     let fiber_client = MockFiberClient {
@@ -642,7 +683,7 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .await
         .expect("fiber graph detect pass 1");
     assert_eq!((n_nodes, n_ch), (2, 1));
-    // Regression check (P1 #9): open channel must populate fiber_account_books!
+    // Regression check (Pass-2 P0 #5): open channel must populate fiber_account_books for ALL open tx account_books!
     let open_fab_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM fiber_account_books WHERE ckb_transaction_id = $1",
     )
@@ -650,7 +691,10 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(open_fab_cnt, 1, "fiber_graph_detect must insert fiber_account_books for open tx");
+    assert_eq!(
+        open_fab_cnt, 2,
+        "fiber_graph_detect must insert fiber_account_books for all open_transaction.account_books addresses"
+    );
 
     // Pass 2: omit second node -> soft-deleted (`deleted_at IS NOT NULL`)
     fiber_client.omit_second_node.store(true, Ordering::SeqCst);
@@ -820,6 +864,34 @@ async fn worker_all_8_groups_end_to_end_pg() {
             .unwrap();
     assert_eq!(pending_forks, 0, "pending forked_events must be marked processed (1)");
 
+    // Regression check (Pass-2 P0 #7): BEFORE a block from today exists, catch-up MUST refuse to persist partial-day snapshots!
+    assert_eq!(
+        run_udt_hourly_statistics(&pool).await.unwrap(),
+        0,
+        "must not persist udt_hourly_statistics until a block past day_end_ms is synced"
+    );
+    assert_eq!(
+        run_rgbpp_assets_statistics(&pool).await.unwrap(),
+        0,
+        "must not persist rgbpp_assets_statistics until a block past day_end_ms is synced"
+    );
+
+    // Seed a block on today (Beijing TZ) so yesterday is provably complete!
+    let today_block_ts_ms = (yesterday_start + 86_400 + 60) * 1000;
+    let b2_id: i64 = sqlx::query_scalar(
+        "INSERT INTO blocks \
+            (block_hash, number, parent_hash, timestamp, epoch, start_number, length, dao, \
+             ckb_transactions_count, created_at, updated_at) \
+         VALUES ($1, 2, $2, $3, 0, 0, 10, $4, 1, NOW(), NOW()) RETURNING id",
+    )
+    .bind(&[0x22u8; 32][..])
+    .bind(&[0x02u8; 32][..])
+    .bind(today_block_ts_ms)
+    .bind(&dao_b1)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+
     let _ = run_udt_hourly_statistics(&pool)
         .await
         .expect("udt_hourly_statistics");
@@ -910,20 +982,8 @@ async fn worker_all_8_groups_end_to_end_pg() {
         "new type_script using an already-probed SSRI contract must be backfilled into udts"
     );
 
-    // === 10. Regression check (P0 #11): cross-block RGB++ spend creates bitcoin_vins, spending btc_account_books, binding->normal & annotation ===
-    let b2_id: i64 = sqlx::query_scalar(
-        "INSERT INTO blocks \
-            (block_hash, number, parent_hash, timestamp, epoch, start_number, length, dao, \
-             ckb_transactions_count, created_at, updated_at) \
-         VALUES ($1, 2, $2, $3, 0, 0, 10, $4, 1, NOW(), NOW()) RETURNING id",
-    )
-    .bind(&[0x22u8; 32][..])
-    .bind(&[0x11u8; 32][..])
-    .bind(b1_ts_ms + 10_000)
-    .bind(&dao_b1)
-    .fetch_one(&pool)
-    .await
-    .unwrap();
+    // === 10. Regression check (Pass-2 P0 #4): cross-block RGB++ spend creates bitcoin_vins,
+    //     spending btc_account_books, bitcoin_annotations, and NEVER self-references creating BTC tx in consumed_by_id! ===
     let tx3_id: i64 = sqlx::query_scalar(
         "INSERT INTO ckb_transactions \
             (tx_hash, block_id, block_number, block_timestamp, tx_status, is_cellbase, tx_index, \
@@ -932,7 +992,7 @@ async fn worker_all_8_groups_end_to_end_pg() {
     )
     .bind(&[0x33u8; 32][..])
     .bind(b2_id)
-    .bind(b1_ts_ms + 10_000)
+    .bind(today_block_ts_ms)
     .fetch_one(&pool)
     .await
     .unwrap();
@@ -942,7 +1002,7 @@ async fn worker_all_8_groups_end_to_end_pg() {
     )
     .bind(rgbpp_cell_id)
     .bind(BigDecimal::from(tx3_id))
-    .bind(BigDecimal::from(b1_ts_ms + 10_000))
+    .bind(BigDecimal::from(today_block_ts_ms))
     .execute(&pool)
     .await
     .unwrap();
@@ -980,14 +1040,36 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .await
     .unwrap();
     assert_eq!(spend_bab_cnt, 1, "cross-block RGB++ spend must create spending btc_account_books");
-    let vout_status_after: i32 = sqlx::query_scalar(
-        "SELECT status FROM bitcoin_vouts WHERE cell_output_id = $1 AND op_return = false LIMIT 1",
+    // Without a distinct spending BTC tx in bitcoin_transfers, vout must NOT self-reference creating BTC tx!
+    let (vout_status_mid, vout_consumed_mid): (i32, Option<i64>) = sqlx::query_as(
+        "SELECT status, consumed_by_id FROM bitcoin_vouts WHERE cell_output_id = $1 AND op_return = false LIMIT 1",
     )
     .bind(rgbpp_cell_id)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(vout_status_after, 3, "cross-block RGB++ spend must transition binding (2) -> normal (3)");
+    assert_eq!(vout_status_mid, 2, "must remain binding (2) until distinct spending BTC tx is resolved");
+    assert_eq!(vout_consumed_mid, None, "must NEVER corrupt consumed_by_id with creating BTC tx id");
+
+    // Reset vout spent cursor and run spent checker -> resolves true spent_txid & transitions binding (2) -> normal (3)!
+    set_watermark(&pool, "bitcoin_vout_spent_cursor", 0).await.unwrap();
+    let spent_resolved = run_bitcoin_vout_spent_checker(&pool, &cfg, &btc_client)
+        .await
+        .expect("resolve spent vout after CKB cell dead");
+    assert_eq!(spent_resolved, 1);
+    let (vout_status_after, vout_creating_id, vout_consumed_after): (i32, i64, Option<i64>) = sqlx::query_as(
+        "SELECT status, bitcoin_transaction_id, consumed_by_id FROM bitcoin_vouts WHERE cell_output_id = $1 AND op_return = false LIMIT 1",
+    )
+    .bind(rgbpp_cell_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(vout_status_after, 3, "vout_spent_checker must transition dead binding (2) -> normal (3)");
+    assert!(
+        vout_consumed_after.is_some() && vout_consumed_after != Some(vout_creating_id),
+        "consumed_by_id must point to the distinct spending BTC transaction"
+    );
+
     let spend_annot_cnt: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM bitcoin_annotations WHERE ckb_transaction_id = $1",
     )

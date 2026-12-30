@@ -95,7 +95,7 @@ pub async fn run_cota_step<C: CotaRpcClient>(
                     (SELECT MAX(ct.block_number) FROM token_transfers tt \
                      JOIN token_items ti ON ti.id = tt.item_id \
                      JOIN token_collections tc ON tc.id = ti.collection_id \
-                     JOIN ckb_transactions ct ON ct.id = tt.transaction_id \
+                     JOIN ckb_transactions ct ON ct.id = tt.transaction_id AND ct.tx_status = 2 \
                      WHERE tc.standard = 'cota'), \
                     $1 \
                  )",
@@ -361,7 +361,11 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
             .bind(lh.as_bytes())
             .fetch_optional(&mut **db_tx)
             .await?
-            .map(|id| id as i32)
+            .and_then(|id| {
+                i32::try_from(id).map_err(|_| {
+                    tracing::warn!(address_id = id, "cota creator_id overflows i32");
+                }).ok()
+            })
     } else {
         None
     };
@@ -399,16 +403,29 @@ async fn find_or_create_cota_collection<C: CotaRpcClient>(
             if let Some(th) = mint.get("tx_hash").and_then(|v| v.as_str()) {
                 if let Ok(raw) = hex::decode(th.trim_start_matches("0x")) {
                     if let Some(row) = sqlx::query(
-                        "SELECT id, type_script_id FROM cell_outputs WHERE tx_hash = $1 LIMIT 1",
+                        "SELECT id, type_script_id FROM cell_outputs \
+                         WHERE tx_hash = $1 AND status IN (0, 1) \
+                         ORDER BY id ASC LIMIT 1",
                     )
                     .bind(&raw)
                     .fetch_optional(&mut **db_tx)
                     .await?
                     {
-                        cell_id = Some(row.try_get::<i64, _>("id")? as i32);
+                        let raw_cid: i64 = row.try_get("id")?;
+                        cell_id = i32::try_from(raw_cid)
+                            .map_err(|_| {
+                                tracing::warn!(cell_id = raw_cid, "cota cell_id overflows i32");
+                            })
+                            .ok();
                         type_script_id = row
                             .try_get::<Option<i64>, _>("type_script_id")?
-                            .map(|v| v as i32);
+                            .and_then(|v| {
+                                i32::try_from(v)
+                                    .map_err(|_| {
+                                        tracing::warn!(ts_id = v, "cota type_script_id overflows i32");
+                                    })
+                                    .ok()
+                            });
                     }
                 }
             }
@@ -482,18 +499,37 @@ async fn find_or_create_address_by_hash(
             _ => "type",
         };
         let args_hex = format!("0x{}", hex::encode(&args));
-        let ls_id: i64 = sqlx::query_scalar(
-            "INSERT INTO lock_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
-             VALUES ($1, $2, $3, $4, NOW(), NOW()) \
-             ON CONFLICT (script_hash) DO UPDATE SET updated_at = NOW() \
-             RETURNING id",
+        let ls_id: i64 = if let Some(existing_ls) = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM lock_scripts WHERE script_hash = $1 LIMIT 1",
         )
-        .bind(&args_hex)
-        .bind(&ch)
-        .bind(ht_str)
         .bind(&lock_hash)
-        .fetch_one(&mut **db_tx)
-        .await?;
+        .fetch_optional(&mut **db_tx)
+        .await?
+        {
+            existing_ls
+        } else {
+            let inserted: Option<i64> = sqlx::query_scalar(
+                "INSERT INTO lock_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
+                 VALUES ($1, $2, $3, $4, NOW(), NOW()) \
+                 ON CONFLICT (script_hash) DO NOTHING \
+                 RETURNING id",
+            )
+            .bind(&args_hex)
+            .bind(&ch)
+            .bind(ht_str)
+            .bind(&lock_hash)
+            .fetch_optional(&mut **db_tx)
+            .await?;
+            match inserted {
+                Some(id) => id,
+                None => sqlx::query_scalar(
+                    "SELECT id FROM lock_scripts WHERE script_hash = $1 LIMIT 1",
+                )
+                .bind(&lock_hash)
+                .fetch_one(&mut **db_tx)
+                .await?,
+            }
+        };
         (full_addr, Some(ls_id))
     } else {
         (addr.to_string(), None)

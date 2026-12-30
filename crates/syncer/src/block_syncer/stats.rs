@@ -36,9 +36,9 @@ pub async fn maybe_upsert_epoch_statistic(
             (SELECT timestamp FROM blocks WHERE epoch = $1 ORDER BY number ASC LIMIT 1) AS first_ts, \
             (SELECT timestamp FROM blocks WHERE epoch = $1 ORDER BY number DESC LIMIT 1) AS last_ts, \
             COALESCE(SUM(uncles_count), 0)::bigint AS total_uncles, \
-            (SELECT number FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC LIMIT 1) AS largest_block_number, \
-            (SELECT block_size FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC LIMIT 1) AS largest_block_size, \
-            (SELECT cycles FROM blocks WHERE epoch = $1 AND cycles IS NOT NULL ORDER BY cycles DESC LIMIT 1) AS max_block_cycles \
+            (SELECT number FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_number, \
+            (SELECT block_size FROM blocks WHERE epoch = $1 AND block_size IS NOT NULL ORDER BY block_size DESC, number ASC LIMIT 1) AS largest_block_size, \
+            (SELECT cycles FROM blocks WHERE epoch = $1 AND cycles IS NOT NULL ORDER BY cycles DESC, number ASC LIMIT 1) AS max_block_cycles \
          FROM blocks WHERE epoch = $1",
     )
     .bind(epoch_number)
@@ -76,11 +76,11 @@ pub async fn maybe_upsert_epoch_statistic(
     let tx_row = sqlx::query(
         "SELECT \
             (SELECT t.tx_hash FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC LIMIT 1) AS largest_tx_hash, \
+             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC, t.id ASC LIMIT 1) AS largest_tx_hash, \
             (SELECT t.bytes FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC LIMIT 1) AS largest_tx_bytes, \
+             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.bytes IS NOT NULL ORDER BY t.bytes DESC, t.id ASC LIMIT 1) AS largest_tx_bytes, \
             (SELECT t.cycles FROM ckb_transactions t JOIN blocks b ON b.id = t.block_id \
-             WHERE b.epoch = $1 AND t.cycles IS NOT NULL ORDER BY t.cycles DESC LIMIT 1) AS max_tx_cycles",
+             WHERE t.tx_status = 2 AND b.epoch = $1 AND t.cycles IS NOT NULL ORDER BY t.cycles DESC, t.id ASC LIMIT 1) AS max_tx_cycles",
     )
     .bind(epoch_number)
     .fetch_one(&mut **db_tx)
@@ -249,7 +249,7 @@ pub async fn refresh_light_statistic_infos(conn: &mut PgConnection, cfg: &Config
             if let Some(ud) = uncle_diff {
                 total_diff += ud;
             }
-            Some((total_diff / BigDecimal::from(total_time)).with_scale(6))
+            Some((total_diff / BigDecimal::from(total_time)).with_scale_round(6, RoundingMode::Down))
         } else {
             None
         }
