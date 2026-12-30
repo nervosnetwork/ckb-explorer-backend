@@ -1396,4 +1396,55 @@ async fn worker_all_8_groups_end_to_end_pg() {
     .unwrap();
     assert_eq!(ckb_tx_day1, BigDecimal::from(1i64), "day1 must count only day1_tx_id (excluding yesterday & today)");
     assert_eq!(ckb_tx_yday, BigDecimal::from(2i64), "yesterday must count day1_tx_id + yday_tx_id (excluding today tx3_id)");
+
+    // === 12. Regression check: `refresh_statistic_info_hourly` bounds `transaction_fee_rates` scan ===
+    // Advance tip block by 30 days with NO new confirmation_time > 0 txs (simulating poolsyncer disabled):
+    // 1) Existing cached `transaction_fee_rates` must be preserved without scanning across the 30-day gap.
+    // 2) Even if cache is cleared, 7-day lookback must NOT scan back 30 days into historical rows.
+    let future_ts_ms = today_block_ts_ms + 30 * 86_400 * 1000;
+    sqlx::query(
+        "INSERT INTO blocks \
+            (block_hash, number, parent_hash, timestamp, epoch, start_number, length, dao, \
+             ckb_transactions_count, created_at, updated_at) \
+         VALUES ($1, 200, $2, $3, 0, 0, 10, $4, 0, NOW(), NOW())",
+    )
+    .bind(&[0x55u8; 32][..])
+    .bind(&[0x22u8; 32][..])
+    .bind(future_ts_ms)
+    .bind(&dao_b1)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    refresh_statistic_info_hourly(&pool, &cfg)
+        .await
+        .expect("refresh_statistic_info_hourly preserves cached fee rates when poolsyncer idle");
+    let preserved_fees: Value =
+        sqlx::query_scalar("SELECT transaction_fee_rates FROM statistic_infos LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        preserved_fees.as_array().unwrap().len(),
+        2,
+        "cached transaction_fee_rates must be preserved when no recent confirmation_time > 0 exists"
+    );
+
+    sqlx::query("UPDATE statistic_infos SET transaction_fee_rates = '[]'::jsonb")
+        .execute(&pool)
+        .await
+        .unwrap();
+    refresh_statistic_info_hourly(&pool, &cfg)
+        .await
+        .expect("refresh_statistic_info_hourly bounded lookback when empty");
+    let bounded_fees: Value =
+        sqlx::query_scalar("SELECT transaction_fee_rates FROM statistic_infos LIMIT 1")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        bounded_fees.as_array().unwrap().len(),
+        0,
+        "7-day bounded scan must not reach 30-day-old transactions"
+    );
 }

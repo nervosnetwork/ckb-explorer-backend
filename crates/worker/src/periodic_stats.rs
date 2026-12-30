@@ -353,7 +353,21 @@ pub async fn refresh_average_block_time_views(pool: &PgPool) -> Result<()> {
 }
 
 /// Hourly `statistic_infos` refresh: `blockchain_info` (from CKB RPC) and `transaction_fee_rates` (last 10k txs).
+///
+/// `confirmation_time` is only populated when `poolsyncer` captures a transaction before it is
+/// committed. When `poolsyncer` is stopped (or just restarted with <10k new txs), an unbounded
+/// `WHERE confirmation_time > 0 ORDER BY id DESC LIMIT 10000` scans tens of millions of recent
+/// `NULL` rows backward across months (~85 min on Testnet).
+/// To guarantee bounded millisecond-to-second latency in every regime:
+/// 1. Probe the last 24h via `ckb_transactions_committed_block_timestamp_id_idx` (`<20ms`).
+///    If no tx in the last 24h has `confirmation_time > 0` and `transaction_fee_rates` already has
+///    cached entries, preserve the cached array unchanged.
+/// 2. Otherwise query strictly within a 7-day window in index order
+///    (`ORDER BY block_timestamp DESC NULLS LAST, id ASC LIMIT 10000`) and sort by `id DESC` in memory.
 pub async fn refresh_statistic_info_hourly(pool: &PgPool, cfg: &Config) -> Result<()> {
+    const PROBE_WINDOW_MS: i64 = 24 * 3600 * 1000;
+    const LOOKBACK_WINDOW_MS: i64 = 7 * 86_400 * 1000;
+
     let blockchain_info = match fetch_filtered_blockchain_info(&cfg.ckb_node_url).await {
         Ok(info) => Some(info),
         Err(err) => {
@@ -362,45 +376,112 @@ pub async fn refresh_statistic_info_hourly(pool: &PgPool, cfg: &Config) -> Resul
         }
     };
 
-    let fee_rows = sqlx::query(
-        "SELECT id, FLOOR(EXTRACT(EPOCH FROM (created_at AT TIME ZONE 'UTC')))::bigint AS ts, \
-                transaction_fee, bytes, confirmation_time \
-         FROM ckb_transactions \
-         WHERE tx_status = 2 AND bytes > 0 AND transaction_fee > 0 AND confirmation_time > 0 \
-         ORDER BY id DESC LIMIT 10000",
+    let sid = ensure_statistic_info_row(pool).await?;
+    let existing_len: i32 = sqlx::query_scalar(
+        "SELECT COALESCE( \
+             CASE WHEN jsonb_typeof(transaction_fee_rates) = 'array' \
+                  THEN jsonb_array_length(transaction_fee_rates) \
+                  ELSE 0 \
+             END, \
+             0 \
+         ) \
+         FROM statistic_infos WHERE id = $1",
     )
-    .fetch_all(pool)
+    .bind(sid)
+    .fetch_one(pool)
     .await?;
 
-    let fee_rates: Vec<Value> = fee_rows
-        .into_iter()
-        .filter_map(|r| {
-            let id: i64 = r.try_get("id").ok()?;
-            let ts: i64 = r.try_get("ts").ok()?;
-            let fee: i64 = r.try_get("transaction_fee").ok()?;
-            let bytes: i64 = r.try_get("bytes").ok()?;
-            let conf: i64 = r.try_get("confirmation_time").ok()?;
-            Some(json!({
-                "id": id,
-                "timestamp": ts,
-                "fee_rate": (fee as f64) / (bytes as f64),
-                "confirmation_time": conf,
-            }))
-        })
-        .collect();
-    let fee_rates_val = Value::Array(fee_rates);
+    let tip_ts_ms: Option<i64> = sqlx::query_scalar(
+        "SELECT timestamp FROM blocks \
+         WHERE timestamp IS NOT NULL \
+         ORDER BY timestamp DESC NULLS LAST LIMIT 1",
+    )
+    .fetch_optional(pool)
+    .await?;
 
-    let sid = ensure_statistic_info_row(pool).await?;
+    let fee_rates_opt: Option<Value> = if let Some(tip_ts) = tip_ts_ms {
+        let probe_cutoff = tip_ts.saturating_sub(PROBE_WINDOW_MS);
+        let has_recent: bool = sqlx::query_scalar(
+            "SELECT EXISTS( \
+                 SELECT 1 FROM ckb_transactions \
+                 WHERE tx_status = 2 \
+                   AND block_timestamp >= $1 \
+                   AND bytes > 0 \
+                   AND transaction_fee > 0 \
+                   AND confirmation_time > 0 \
+             )",
+        )
+        .bind(probe_cutoff)
+        .fetch_one(pool)
+        .await?;
+
+        if !has_recent && existing_len > 0 {
+            tracing::debug!(
+                existing_len,
+                "no committed txs with confirmation_time > 0 in last 24h; keeping cached transaction_fee_rates"
+            );
+            None
+        } else {
+            let lookback_cutoff = tip_ts.saturating_sub(LOOKBACK_WINDOW_MS);
+            let fee_rows = sqlx::query(
+                "SELECT id, FLOOR(EXTRACT(EPOCH FROM (created_at AT TIME ZONE 'UTC')))::bigint AS ts, \
+                        transaction_fee, bytes, confirmation_time \
+                 FROM ckb_transactions \
+                 WHERE tx_status = 2 \
+                   AND block_timestamp >= $1 \
+                   AND bytes > 0 \
+                   AND transaction_fee > 0 \
+                   AND confirmation_time > 0 \
+                 ORDER BY block_timestamp DESC NULLS LAST, id ASC \
+                 LIMIT 10000",
+            )
+            .bind(lookback_cutoff)
+            .fetch_all(pool)
+            .await?;
+
+            let mut parsed: Vec<(i64, Value)> = fee_rows
+                .into_iter()
+                .filter_map(|r| {
+                    let id: i64 = r.try_get("id").ok()?;
+                    let ts: i64 = r.try_get("ts").ok()?;
+                    let fee: i64 = r.try_get("transaction_fee").ok()?;
+                    let bytes: i64 = r.try_get("bytes").ok()?;
+                    let conf: i64 = r.try_get("confirmation_time").ok()?;
+                    Some((
+                        id,
+                        json!({
+                            "id": id,
+                            "timestamp": ts,
+                            "fee_rate": (fee as f64) / (bytes as f64),
+                            "confirmation_time": conf,
+                        }),
+                    ))
+                })
+                .collect();
+            parsed.sort_by_key(|a| std::cmp::Reverse(a.0));
+            let fee_rates: Vec<Value> = parsed.into_iter().map(|(_, v)| v).collect();
+            if fee_rates.is_empty() && existing_len > 0 {
+                None
+            } else {
+                Some(Value::Array(fee_rates))
+            }
+        }
+    } else if existing_len > 0 {
+        None
+    } else {
+        Some(Value::Array(Vec::new()))
+    };
+
     sqlx::query(
         "UPDATE statistic_infos SET \
             blockchain_info = COALESCE($2, blockchain_info), \
-            transaction_fee_rates = $3, \
+            transaction_fee_rates = COALESCE($3, transaction_fee_rates), \
             updated_at = NOW() \
          WHERE id = $1",
     )
     .bind(sid)
     .bind(blockchain_info.as_deref())
-    .bind(&fee_rates_val)
+    .bind(&fee_rates_opt)
     .execute(pool)
     .await?;
 
