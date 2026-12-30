@@ -3142,95 +3142,317 @@ async fn address_cells(s: AppState, id: String, q: Q, live: bool) -> Response {
         (c, d)
     };
 
+    const MEGA_ADDRESS_LIVE_CELLS_THRESHOLD: i64 = 50_000;
+    const DEPLOYMENT_DRIVE_FROM_CONTRACTS_THRESHOLD: i64 = 5_000;
+
+    let stored_live_cells: i64 = addrs.iter().map(|a| get_i64(a, "live_cells_count")).sum();
+    let stored_txs: i64 = addrs
+        .iter()
+        .map(|a| get_i64(a, "ckb_transactions_count"))
+        .sum();
+    let all_have_lock_script = addrs
+        .iter()
+        .all(|a| !get_str(a, "lock_script_id").is_empty());
+    let effective_sort_col = if live
+        && sort_col == "co.block_timestamp"
+        && stored_live_cells < DEPLOYMENT_DRIVE_FROM_CONTRACTS_THRESHOLD
+    {
+        "(co.block_timestamp + 0)"
+    } else {
+        sort_col
+    };
+
     let (rows, total) = if !live {
         // Deployed cells: Contract.joins(:deployed_cell_output).where(cell_outputs: { address_id: aids })
-        let list_sql = format!(
-            "SELECT co.* FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
-        );
-        let cnt_sql = "SELECT count(*) AS c FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1)";
-        let p1 = [int_list(&aids)];
-        let p2 = [int_list(&aids)];
-        tokio::join!(all_bound(&s, &list_sql, &p1), count_bound(&s, cnt_sql, &p2))
+        // For mega-addresses, drive from the small `contracts` table (~few thousand rows) via
+        // `cell_outputs` PK lookup instead of scanning hundreds of thousands of address cells.
+        if stored_live_cells >= DEPLOYMENT_DRIVE_FROM_CONTRACTS_THRESHOLD
+            || stored_txs >= DEPLOYMENT_DRIVE_FROM_CONTRACTS_THRESHOLD
+        {
+            let dep_rows = all(
+                &s,
+                "SELECT deployed_cell_output_id FROM contracts WHERE deployed_cell_output_id IS NOT NULL",
+            )
+            .await;
+            let dep_ids: Vec<String> = dep_rows
+                .iter()
+                .map(|r| get_str(r, "deployed_cell_output_id"))
+                .filter(|v| !v.is_empty())
+                .collect();
+            if dep_ids.is_empty() {
+                (vec![], 0)
+            } else {
+                let matched_rows = all_bound(
+                    &s,
+                    "SELECT co.id FROM cell_outputs co \
+                     WHERE co.id = ANY($1) AND co.status IN (0, 1) AND (co.address_id + 0) = ANY($2)",
+                    &[int_list(&dep_ids), int_list(&aids)],
+                )
+                .await;
+                let matched_ids: Vec<String> = matched_rows
+                    .iter()
+                    .map(|r| get_str(r, "id"))
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                if matched_ids.is_empty() {
+                    (vec![], 0)
+                } else {
+                    let tot = matched_ids.len() as i64;
+                    let list_sql = format!(
+                        "SELECT co.* FROM cell_outputs co \
+                         WHERE co.id = ANY($1) AND co.status IN (0, 1) \
+                         ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+                    );
+                    let rows = all_bound(&s, &list_sql, &[int_list(&matched_ids)]).await;
+                    (rows, tot)
+                }
+            }
+        } else {
+            let list_sql = format!(
+                "SELECT co.* FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+            );
+            let cnt_sql = "SELECT count(*) AS c FROM cell_outputs co JOIN contracts ct ON ct.deployed_cell_output_id = co.id WHERE co.address_id = ANY($1)";
+            let p1 = [int_list(&aids)];
+            let p2 = [int_list(&aids)];
+            tokio::join!(all_bound(&s, &list_sql, &p1), count_bound(&s, cnt_sql, &p2))
+        }
     } else {
         let bound_status = q.get("bound_status").filter(|x| !x.is_empty());
         let tag = q.get("tag").filter(|x| !x.is_empty()).map(|x| x.as_str());
-        let mut joins = String::new();
-        let mut conds: Vec<String> = Vec::new();
-        let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
-        let mut idx = 1usize;
 
-        if let Some(bs) = bound_status {
-            let bs_int: i64 = match bs.as_str() {
-                "bound" => 0,
-                "unbound" => 1,
-                "binding" => 2,
-                "normal" => 3,
-                _ => -1,
-            };
-            joins.push_str(" JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id");
-            conds.push(format!("bv.address_id = ANY(${idx})"));
-            params.push(int_list(&aids));
-            idx += 1;
-            conds.push(format!("bv.status = ${idx}"));
-            params.push(int(bs_int));
-            idx += 1;
-        } else {
-            conds.push(format!("co.address_id = ANY(${idx})"));
-            params.push(int_list(&aids));
-            idx += 1;
-        }
-
-        let mut empty_short_circuit = false;
-        if let Some(tag_val) = tag {
-            match tag_val {
-                "fiber" => {
-                    if let Some(ch) = s.cfg.fiber_funding_code_hash.as_deref().and_then(hex_bytes) {
-                        joins.push_str(" JOIN lock_scripts ls ON ls.id = co.lock_script_id");
-                        conds.push(format!("ls.code_hash = ${idx}"));
-                        params.push(bytes(ch));
-                    } else {
-                        empty_short_circuit = true;
-                    }
+        if bound_status.is_none()
+            && tag == Some("deployment")
+            && stored_live_cells >= DEPLOYMENT_DRIVE_FROM_CONTRACTS_THRESHOLD
+        {
+            // Drive from the small `contracts` table via `cell_outputs_live_pkey (id, status)`
+            // so mega-addresses with 100k+ live cells do not scan all their live cells twice.
+            let dep_rows = all(
+                &s,
+                "SELECT deployed_cell_output_id FROM contracts WHERE deployed_cell_output_id IS NOT NULL",
+            )
+            .await;
+            let dep_ids: Vec<String> = dep_rows
+                .iter()
+                .map(|r| get_str(r, "deployed_cell_output_id"))
+                .filter(|v| !v.is_empty())
+                .collect();
+            if dep_ids.is_empty() {
+                (vec![], 0)
+            } else {
+                let matched_rows = all_bound(
+                    &s,
+                    "SELECT co.id FROM cell_outputs_live co \
+                     WHERE co.id = ANY($1) AND co.status = 0 AND (co.address_id + 0) = ANY($2)",
+                    &[int_list(&dep_ids), int_list(&aids)],
+                )
+                .await;
+                let matched_ids: Vec<String> = matched_rows
+                    .iter()
+                    .map(|r| get_str(r, "id"))
+                    .filter(|v| !v.is_empty())
+                    .collect();
+                if matched_ids.is_empty() {
+                    (vec![], 0)
+                } else {
+                    let tot = matched_ids.len() as i64;
+                    let list_sql = format!(
+                        "SELECT co.* FROM cell_outputs_live co \
+                         WHERE co.id = ANY($1) AND co.status = 0 \
+                         ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+                    );
+                    let rows = all_bound(&s, &list_sql, &[int_list(&matched_ids)]).await;
+                    (rows, tot)
                 }
-                "multisig" => {
-                    let m1 = s.cfg.multisig_code_hash.as_deref().and_then(hex_bytes);
-                    let m2 = s
-                        .cfg
-                        .secp_multisig_cell_type_hash
-                        .as_deref()
-                        .and_then(hex_bytes);
-                    match (m1, m2) {
-                        (Some(c1), Some(c2)) => {
-                            joins.push_str(" JOIN lock_scripts ls ON ls.id = co.lock_script_id");
-                            conds.push(format!(
-                                "((ls.code_hash = ${idx} AND ls.hash_type = 'data1') OR (ls.code_hash = ${} AND ls.hash_type = 'type'))",
-                                idx + 1
-                            ));
-                            params.push(bytes(c1));
-                            params.push(bytes(c2));
+            }
+        } else {
+            let mut effective_aids = aids.clone();
+            let mut tag_resolved_by_address = false;
+            let mut empty_short_circuit = false;
+
+            // Every CKB address has a single `lock_script_id`. Pre-filter `addresses` against
+            // `lock_scripts` (~0.1ms PK lookup) for `fiber` / `multisig` tags when `bound_status`
+            // is absent: non-matching addresses short-circuit immediately instead of scanning
+            // `cell_outputs_live_block_timestamp_idx` to a 15s statement timeout.
+            if bound_status.is_none() && all_have_lock_script {
+                match tag {
+                    Some("fiber") => {
+                        if let Some(ch) =
+                            s.cfg.fiber_funding_code_hash.as_deref().and_then(hex_bytes)
+                        {
+                            let matched = all_bound(
+                                &s,
+                                "SELECT a.id FROM addresses a \
+                                 JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+                                 WHERE a.id = ANY($1) AND ls.code_hash = $2",
+                                &[int_list(&aids), bytes(ch)],
+                            )
+                            .await;
+                            effective_aids = matched
+                                .iter()
+                                .map(|r| get_str(r, "id"))
+                                .filter(|v| !v.is_empty())
+                                .collect();
+                            tag_resolved_by_address = true;
+                            if effective_aids.is_empty() {
+                                empty_short_circuit = true;
+                            }
+                        } else {
+                            empty_short_circuit = true;
+                        }
+                    }
+                    Some("multisig") => {
+                        let m1 = s.cfg.multisig_code_hash.as_deref().and_then(hex_bytes);
+                        let m2 = s
+                            .cfg
+                            .secp_multisig_cell_type_hash
+                            .as_deref()
+                            .and_then(hex_bytes);
+                        match (m1, m2) {
+                            (Some(c1), Some(c2)) => {
+                                let matched = all_bound(
+                                    &s,
+                                    "SELECT a.id FROM addresses a \
+                                     JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+                                     WHERE a.id = ANY($1) \
+                                       AND ((ls.code_hash = $2 AND ls.hash_type = 'data1') \
+                                         OR (ls.code_hash = $3 AND ls.hash_type = 'type'))",
+                                    &[int_list(&aids), bytes(c1), bytes(c2)],
+                                )
+                                .await;
+                                effective_aids = matched
+                                    .iter()
+                                    .map(|r| get_str(r, "id"))
+                                    .filter(|v| !v.is_empty())
+                                    .collect();
+                                tag_resolved_by_address = true;
+                                if effective_aids.is_empty() {
+                                    empty_short_circuit = true;
+                                }
+                            }
+                            _ => empty_short_circuit = true,
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut joins = String::new();
+            let mut conds: Vec<String> = Vec::new();
+            let mut params: Vec<ckb_explorer_core::db::Bound> = Vec::new();
+            let mut idx = 1usize;
+
+            if let Some(bs) = bound_status {
+                let bs_int: i64 = match bs.as_str() {
+                    "bound" => 0,
+                    "unbound" => 1,
+                    "binding" => 2,
+                    "normal" => 3,
+                    _ => -1,
+                };
+                joins.push_str(" JOIN bitcoin_vouts bv ON bv.cell_output_id = co.id");
+                conds.push(format!("bv.address_id = ANY(${idx})"));
+                params.push(int_list(&effective_aids));
+                idx += 1;
+                conds.push(format!("bv.status = ${idx}"));
+                params.push(int(bs_int));
+                idx += 1;
+            } else {
+                conds.push(format!("co.address_id = ANY(${idx})"));
+                params.push(int_list(&effective_aids));
+                idx += 1;
+            }
+
+            if !empty_short_circuit && !tag_resolved_by_address {
+                if let Some(tag_val) = tag {
+                    match tag_val {
+                        "fiber" => {
+                            if let Some(ch) =
+                                s.cfg.fiber_funding_code_hash.as_deref().and_then(hex_bytes)
+                            {
+                                joins.push_str(" JOIN lock_scripts ls ON ls.id = co.lock_script_id");
+                                conds.push(format!("ls.code_hash = ${idx}"));
+                                params.push(bytes(ch));
+                            } else {
+                                empty_short_circuit = true;
+                            }
+                        }
+                        "multisig" => {
+                            let m1 = s.cfg.multisig_code_hash.as_deref().and_then(hex_bytes);
+                            let m2 = s
+                                .cfg
+                                .secp_multisig_cell_type_hash
+                                .as_deref()
+                                .and_then(hex_bytes);
+                            match (m1, m2) {
+                                (Some(c1), Some(c2)) => {
+                                    joins.push_str(
+                                        " JOIN lock_scripts ls ON ls.id = co.lock_script_id",
+                                    );
+                                    conds.push(format!(
+                                        "((ls.code_hash = ${idx} AND ls.hash_type = 'data1') OR (ls.code_hash = ${} AND ls.hash_type = 'type'))",
+                                        idx + 1
+                                    ));
+                                    params.push(bytes(c1));
+                                    params.push(bytes(c2));
+                                }
+                                _ => empty_short_circuit = true,
+                            }
+                        }
+                        "deployment" => {
+                            joins.push_str(
+                                " JOIN contracts ct ON ct.deployed_cell_output_id = co.id",
+                            );
                         }
                         _ => empty_short_circuit = true,
                     }
                 }
-                "deployment" => {
-                    joins.push_str(" JOIN contracts ct ON ct.deployed_cell_output_id = co.id");
-                }
-                _ => empty_short_circuit = true,
             }
-        }
 
-        if empty_short_circuit {
-            (vec![], 0)
-        } else {
-            let where_sql = conds.join(" AND ");
-            let list_sql = format!(
-                "SELECT co.* FROM {table} co{joins} WHERE {where_sql} ORDER BY {sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
-            );
-            let cnt_sql = format!("SELECT count(*) AS c FROM {table} co{joins} WHERE {where_sql}");
-            tokio::join!(
-                all_bound(&s, &list_sql, &params),
-                count_bound(&s, &cnt_sql, &params),
-            )
+            if empty_short_circuit {
+                (vec![], 0)
+            } else {
+                let where_sql = conds.join(" AND ");
+                let list_sql = format!(
+                    "SELECT co.* FROM {table} co{joins} WHERE {where_sql} ORDER BY {effective_sort_col} {sort_dir} LIMIT {per} OFFSET {offset}"
+                );
+                let use_stored_count = bound_status.is_none()
+                    && (tag.is_none() || tag_resolved_by_address)
+                    && effective_aids.len() == aids.len()
+                    && stored_live_cells >= MEGA_ADDRESS_LIVE_CELLS_THRESHOLD;
+                if use_stored_count {
+                    let rows = all_bound(&s, &list_sql, &params).await;
+                    (rows, stored_live_cells)
+                } else {
+                    let cnt_sql =
+                        format!("SELECT count(*) AS c FROM {table} co{joins} WHERE {where_sql}");
+                    let can_cache_cnt = bound_status.is_none()
+                        && (tag.is_none() || tag_resolved_by_address);
+                    let cnt_fut = async {
+                        if can_cache_cnt {
+                            let max_upd = addrs
+                                .iter()
+                                .map(|a| epoch_secs(a, "updated_at"))
+                                .max()
+                                .unwrap_or_default();
+                            let ckey = format!(
+                                "rust:v1:addr_live_cells_cnt:{}:{max_upd}",
+                                effective_aids.join(",")
+                            );
+                            if let Some(cached) = s.cache_get(&ckey).await {
+                                if let Ok(c) = cached.parse::<i64>() {
+                                    return c;
+                                }
+                            }
+                            let c = count_bound(&s, &cnt_sql, &params).await;
+                            s.cache_put(&ckey, &c.to_string(), 15).await;
+                            c
+                        } else {
+                            count_bound(&s, &cnt_sql, &params).await
+                        }
+                    };
+                    tokio::join!(all_bound(&s, &list_sql, &params), cnt_fut)
+                }
+            }
         }
     };
 
