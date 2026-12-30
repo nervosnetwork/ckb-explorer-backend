@@ -18,7 +18,8 @@ use ckb_explorer_worker::{
     sliding_windows::{refresh_contracts_stats, refresh_token_collections_h24, refresh_udts_h24},
     ssri::{run_ssri_probe_step, SsriProbeClient, SsriUdtInfo},
     watermarks::{
-        beijing_beginning_of_day, ensure_watermarks_table, set_watermark, try_with_task_lock,
+        beijing_beginning_of_day, ensure_watermarks_table, get_watermark, set_watermark,
+        try_with_task_lock,
     },
 };
 use serde_json::{json, Value};
@@ -618,13 +619,34 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .await
         .expect("bitcoin vout spent checker");
     assert_eq!(spent_updated, 1);
-    let vout_status: i32 = sqlx::query_scalar(
-        "SELECT status FROM bitcoin_vouts WHERE op_return = false LIMIT 1",
+    let (vout_id, vout_status): (i64, i32) = sqlx::query_as(
+        "SELECT id, status FROM bitcoin_vouts WHERE op_return = false LIMIT 1",
     )
     .fetch_one(&pool)
     .await
     .unwrap();
     assert_eq!(vout_status, 2, "live CKB cell with spent BTC vout must transition to binding (2)");
+
+    // Verify BITCOIN_VOUT_SPENT_MIN_ID skips historical vouts (e.g. retired Bitcoin Testnet3)
+    // and wraps cursor back to `min_id` instead of `0`.
+    let mut cfg_with_min_id = cfg.clone();
+    cfg_with_min_id.bitcoin_vout_spent_min_id = vout_id;
+    set_watermark(&pool, "bitcoin_vout_spent_cursor", 0)
+        .await
+        .unwrap();
+    let skipped = run_bitcoin_vout_spent_checker(&pool, &cfg_with_min_id, &btc_client)
+        .await
+        .expect("vout spent checker with min_id");
+    assert_eq!(skipped, 0, "vouts with id <= bitcoin_vout_spent_min_id must be skipped");
+    assert_eq!(
+        get_watermark(&pool, "bitcoin_vout_spent_cursor").await.unwrap(),
+        Some(vout_id),
+        "cursor must advance/wrap to bitcoin_vout_spent_min_id rather than 0"
+    );
+    // Restore cursor to 0 for subsequent default-config assertions in this test.
+    set_watermark(&pool, "bitcoin_vout_spent_cursor", 0)
+        .await
+        .unwrap();
 
     // === 2. Group A-2: CoTA Aggregator block cursor (integer info mismatch + lagging backoff + "type":"mint") ===
     set_watermark(&pool, "cota_fetch", 0).await.unwrap();

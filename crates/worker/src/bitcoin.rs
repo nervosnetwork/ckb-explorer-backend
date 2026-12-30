@@ -1147,9 +1147,11 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
     client: &C,
 ) -> Result<usize> {
     let desired_limit: i64 = if cfg.net_mode == "mainnet" { 166 } else { 2000 };
-    let last_id = get_watermark(pool, WATERMARK_VOUT_SPENT_CURSOR)
+    let min_id = cfg.bitcoin_vout_spent_min_id.max(0);
+    let stored_cursor = get_watermark(pool, WATERMARK_VOUT_SPENT_CURSOR)
         .await?
-        .unwrap_or(0);
+        .unwrap_or(min_id);
+    let last_id = stored_cursor.max(min_id);
 
     let rows = sqlx::query(
         "SELECT bv.id, bv.index, btx.txid \
@@ -1165,8 +1167,8 @@ pub async fn run_bitcoin_vout_spent_checker<C: BitcoinClient>(
     .await?;
 
     if rows.is_empty() {
-        if last_id > 0 {
-            set_watermark(pool, WATERMARK_VOUT_SPENT_CURSOR, 0).await?;
+        if stored_cursor != min_id {
+            set_watermark(pool, WATERMARK_VOUT_SPENT_CURSOR, min_id).await?;
         }
         return Ok(0);
     }

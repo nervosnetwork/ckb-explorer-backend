@@ -18,6 +18,7 @@ pub struct Config {
     pub bitcoin_signet_node_url: Option<String>,
     pub bitcoin_signet_user: Option<String>,
     pub bitcoin_signet_pass: Option<String>,
+    pub bitcoin_vout_spent_min_id: i64,
     pub fiber_node_url: Option<String>,
     pub ssri_url: Option<String>,
     pub homepage_block_records_count: i64,
@@ -333,6 +334,11 @@ impl Default for Config {
             bitcoin_signet_node_url: env::var("BITCOIN_SIGNET_NODE_URL").ok(),
             bitcoin_signet_user: env::var("BITCOIN_SIGNET_USER").ok(),
             bitcoin_signet_pass: env::var("BITCOIN_SIGNET_PASS").ok(),
+            bitcoin_vout_spent_min_id: env::var("BITCOIN_VOUT_SPENT_MIN_ID")
+                .ok()
+                .and_then(|v| v.trim().parse::<i64>().ok())
+                .filter(|&n| n >= 0)
+                .unwrap_or(0),
             fiber_node_url: env::var("FIBER_NODE_URL").ok(),
             ssri_url: env::var("SSRI_URL").ok(),
             homepage_block_records_count: 15,
@@ -511,6 +517,7 @@ mod tests {
             bitcoin_signet_node_url: None,
             bitcoin_signet_user: None,
             bitcoin_signet_pass: None,
+            bitcoin_vout_spent_min_id: 0,
             fiber_node_url: None,
             ssri_url: None,
             homepage_block_records_count: 15,
