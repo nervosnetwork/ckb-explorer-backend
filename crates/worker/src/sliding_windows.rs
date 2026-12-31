@@ -267,34 +267,58 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         });
     }
 
-    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass via
-    // a sequential `MATERIALIZED` scan of live `addresses` joined to `lock_scripts` on
-    // `a.lock_hash = convert_to(ls.script_hash, 'UTF8')`:
-    // 1. `(a.balance + 0) > 0 OR a.live_cells_count > 0` prevents PostgreSQL from using the
-    //    unclustered `index_addresses_on_balance` + random `lock_scripts_pkey` Nested Loop
-    //    (which took 47.92s on Testnet gp3 EBS IOPS) and forces a 100% sequential Hash Join.
-    // 2. Joining on `lock_hash` instead of `a.lock_script_id` also includes legacy Rails
-    //    `addresses` rows whose `lock_script_id` is NULL (fixing 25 vs 27 missing verified
-    //    lock contracts observed on Testnet).
+    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass:
+    // 1. Materialize `addresses WHERE a.balance > 0` once via `index_addresses_on_balance`
+    //    (skipping 90%+ empty addresses instead of full-scanning `addresses`).
+    // 2. Run inside a short read-only transaction with `SET LOCAL work_mem = '128MB'` so the
+    //    8-byte `bigint` Hash Join (`ls.id = a.lock_script_id`) stays in memory with zero temp
+    //    disk spill (default 4MB `work_mem` caused 48s–75s disk-spilling joins on Testnet).
+    // 3. Handle rare legacy Rails `addresses` with `lock_script_id IS NULL` via `encode(..., 'escape')`
+    //    + `LATERAL LIMIT 1` probing `index_lock_scripts_on_script_hash` (UNIQUE B-tree, <1ms)
+    //    without rescanning `lock_scripts`.
     let mut lock_addr_counts: std::collections::HashMap<Vec<u8>, i64> =
         std::collections::HashMap::new();
     if !all_lock_hashes.is_empty() {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL work_mem = '128MB'")
+            .execute(&mut *tx)
+            .await?;
         let rows = sqlx::query(
             "WITH live_addrs AS MATERIALIZED ( \
-                SELECT a.lock_hash \
+                SELECT a.lock_script_id, \
+                       CASE WHEN a.lock_script_id IS NULL AND octet_length(a.lock_hash) = 66 \
+                            THEN encode(a.lock_hash, 'escape') END AS script_hash \
                 FROM addresses a \
-                WHERE (a.balance + 0) > 0 OR a.live_cells_count > 0 \
+                WHERE a.balance > 0 \
              ) \
-             SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
-             FROM lock_scripts ls \
-             JOIN live_addrs a ON a.lock_hash = convert_to(ls.script_hash, 'UTF8') \
-             WHERE ls.code_hash = ANY($1) \
-               AND ls.script_hash IS NOT NULL \
-             GROUP BY ls.code_hash",
+             SELECT code_hash, SUM(cnt)::bigint AS cnt \
+             FROM ( \
+                SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
+                FROM live_addrs a \
+                JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+                WHERE a.lock_script_id IS NOT NULL \
+                  AND ls.code_hash = ANY($1) \
+                GROUP BY ls.code_hash \
+                UNION ALL \
+                SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
+                FROM live_addrs a \
+                CROSS JOIN LATERAL ( \
+                    SELECT ls.code_hash \
+                    FROM lock_scripts ls \
+                    WHERE ls.script_hash = a.script_hash \
+                      AND ls.code_hash = ANY($1) \
+                    LIMIT 1 \
+                ) ls \
+                WHERE a.lock_script_id IS NULL \
+                  AND a.script_hash IS NOT NULL \
+                GROUP BY ls.code_hash \
+             ) combined \
+             GROUP BY code_hash",
         )
         .bind(&all_lock_hashes)
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         for r in rows {
             let ch: Vec<u8> = r.try_get("code_hash")?;
             let cnt: i64 = r.try_get("cnt")?;
