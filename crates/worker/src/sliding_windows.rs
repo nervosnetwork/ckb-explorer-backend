@@ -267,15 +267,11 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         });
     }
 
-    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass:
-    // 1. Materialize `addresses WHERE a.balance > 0` once via `index_addresses_on_balance`
-    //    (skipping 90%+ empty addresses instead of full-scanning `addresses`).
-    // 2. Run inside a short read-only transaction with `SET LOCAL work_mem = '128MB'` so the
-    //    8-byte `bigint` Hash Join (`ls.id = a.lock_script_id`) stays in memory with zero temp
-    //    disk spill (default 4MB `work_mem` caused 48s–75s disk-spilling joins on Testnet).
-    // 3. Handle rare legacy Rails `addresses` with `lock_script_id IS NULL` via `encode(..., 'escape')`
-    //    + `LATERAL LIMIT 1` probing `index_lock_scripts_on_script_hash` (UNIQUE B-tree, <1ms)
-    //    without rescanning `lock_scripts`.
+    // Batch-compute `addresses_count` for ALL verified lock contracts in ONE parallelizable pass
+    // via `addresses` (`index_addresses_on_balance` WHERE `balance > 0`) joined to `lock_scripts`.
+    // Avoid `MATERIALIZED` CTEs (which act as a PostgreSQL parallelism barrier and regressed
+    // Testnet from 47.92s to 75–91s), and run inside a short read-only transaction with
+    // `SET LOCAL work_mem = '128MB'` so Parallel Hash Join stays in memory without EBS disk spill.
     let mut lock_addr_counts: std::collections::HashMap<Vec<u8>, i64> =
         std::collections::HashMap::new();
     if !all_lock_hashes.is_empty() {
@@ -284,36 +280,13 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
             .execute(&mut *tx)
             .await?;
         let rows = sqlx::query(
-            "WITH live_addrs AS MATERIALIZED ( \
-                SELECT a.lock_script_id, \
-                       CASE WHEN a.lock_script_id IS NULL AND octet_length(a.lock_hash) = 66 \
-                            THEN encode(a.lock_hash, 'escape') END AS script_hash \
-                FROM addresses a \
-                WHERE a.balance > 0 \
-             ) \
-             SELECT code_hash, SUM(cnt)::bigint AS cnt \
-             FROM ( \
-                SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
-                FROM live_addrs a \
-                JOIN lock_scripts ls ON ls.id = a.lock_script_id \
-                WHERE a.lock_script_id IS NOT NULL \
-                  AND ls.code_hash = ANY($1) \
-                GROUP BY ls.code_hash \
-                UNION ALL \
-                SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
-                FROM live_addrs a \
-                CROSS JOIN LATERAL ( \
-                    SELECT ls.code_hash \
-                    FROM lock_scripts ls \
-                    WHERE ls.script_hash = a.script_hash \
-                      AND ls.code_hash = ANY($1) \
-                    LIMIT 1 \
-                ) ls \
-                WHERE a.lock_script_id IS NULL \
-                  AND a.script_hash IS NOT NULL \
-                GROUP BY ls.code_hash \
-             ) combined \
-             GROUP BY code_hash",
+            "SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
+             FROM addresses a \
+             JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+             WHERE a.balance > 0 \
+               AND a.lock_script_id IS NOT NULL \
+               AND ls.code_hash = ANY($1) \
+             GROUP BY ls.code_hash",
         )
         .bind(&all_lock_hashes)
         .fetch_all(&mut *tx)
