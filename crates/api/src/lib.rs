@@ -8,7 +8,7 @@ pub mod v2;
 
 use axum::{
     body::Body,
-    http::{header, HeaderMap, HeaderValue, Method, Request, StatusCode, Uri},
+    http::{header, HeaderMap, HeaderName, HeaderValue, Method, Request, StatusCode, Uri},
     middleware::{self, Next},
     response::Response,
     routing::get,
@@ -182,7 +182,11 @@ fn collapse_duplicate_slashes(mut req: Request<Body>) -> Request<Body> {
     req
 }
 
-/// Structured HTTP access log middleware recording method, path, status, and latency_ms.
+const X_RUNTIME: HeaderName = HeaderName::from_static("x-runtime");
+
+/// Structured HTTP access log + Rails `Rack::Runtime` (`X-Runtime`) middleware.
+/// Records method, path, status, and latency_ms, and sets `x-runtime: <secs.6dp>`
+/// on every response that does not already carry one.
 async fn access_log(req: Request<Body>, next: Next) -> Response {
     let method = req.method().clone();
     let path = req
@@ -191,9 +195,15 @@ async fn access_log(req: Request<Body>, next: Next) -> Response {
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| req.uri().path().to_string());
     let start = Instant::now();
-    let resp = next.run(req).await;
+    let mut resp = next.run(req).await;
+    let elapsed = start.elapsed();
+    if !resp.headers().contains_key(&X_RUNTIME) {
+        if let Ok(hv) = HeaderValue::from_str(&format!("{:.6}", elapsed.as_secs_f64())) {
+            resp.headers_mut().insert(X_RUNTIME, hv);
+        }
+    }
     let status = resp.status().as_u16();
-    let latency_ms = start.elapsed().as_millis() as u64;
+    let latency_ms = elapsed.as_millis() as u64;
     if status >= 500 {
         tracing::error!(
             target: "http_access",
@@ -530,5 +540,26 @@ mod tests {
             .headers()
             .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn x_runtime_header_matches_rails_format_on_success_and_404() {
+        let app = build_router_with_partner_domains(AppState::for_tests(None), None);
+        let re = regex::Regex::new(r"^\d+\.\d{6}$").unwrap();
+
+        for (uri, expected_status) in [("/", StatusCode::OK), ("/does-not-exist", StatusCode::NOT_FOUND)] {
+            let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), expected_status);
+            let runtime = resp
+                .headers()
+                .get("x-runtime")
+                .and_then(|v| v.to_str().ok())
+                .expect("x-runtime header must be present");
+            assert!(
+                re.is_match(runtime),
+                "x-runtime must match Rails 6-decimal format, got {runtime:?}"
+            );
+        }
     }
 }
