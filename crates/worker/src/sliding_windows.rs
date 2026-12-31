@@ -268,21 +268,28 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
     }
 
     // Batch-compute `addresses_count` for ALL verified lock contracts in ONE single pass via
-    // `addresses` (`index_addresses_on_balance` WHERE `balance > 0`) joined to `lock_scripts`,
-    // instead of scanning millions of `cell_outputs_live` rows + disk-spilling `DISTINCT`
-    // (63.5s on Testnet). Every live CKB cell has capacity >= 61 CKB > 0 and every address has
-    // a unique `lock_script_id`, so `addresses.balance > 0` matches distinct live lock addresses
-    // 1:1 while scanning ~30x fewer rows with no `DISTINCT` aggregation.
+    // a sequential `MATERIALIZED` scan of live `addresses` joined to `lock_scripts` on
+    // `a.lock_hash = convert_to(ls.script_hash, 'UTF8')`:
+    // 1. `(a.balance + 0) > 0 OR a.live_cells_count > 0` prevents PostgreSQL from using the
+    //    unclustered `index_addresses_on_balance` + random `lock_scripts_pkey` Nested Loop
+    //    (which took 47.92s on Testnet gp3 EBS IOPS) and forces a 100% sequential Hash Join.
+    // 2. Joining on `lock_hash` instead of `a.lock_script_id` also includes legacy Rails
+    //    `addresses` rows whose `lock_script_id` is NULL (fixing 25 vs 27 missing verified
+    //    lock contracts observed on Testnet).
     let mut lock_addr_counts: std::collections::HashMap<Vec<u8>, i64> =
         std::collections::HashMap::new();
     if !all_lock_hashes.is_empty() {
         let rows = sqlx::query(
-            "SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
-             FROM addresses a \
-             JOIN lock_scripts ls ON ls.id = a.lock_script_id \
-             WHERE a.balance > 0 \
-               AND a.lock_script_id IS NOT NULL \
-               AND ls.code_hash = ANY($1) \
+            "WITH live_addrs AS MATERIALIZED ( \
+                SELECT a.lock_hash \
+                FROM addresses a \
+                WHERE (a.balance + 0) > 0 OR a.live_cells_count > 0 \
+             ) \
+             SELECT ls.code_hash, COUNT(*)::bigint AS cnt \
+             FROM lock_scripts ls \
+             JOIN live_addrs a ON a.lock_hash = convert_to(ls.script_hash, 'UTF8') \
+             WHERE ls.code_hash = ANY($1) \
+               AND ls.script_hash IS NOT NULL \
              GROUP BY ls.code_hash",
         )
         .bind(&all_lock_hashes)
