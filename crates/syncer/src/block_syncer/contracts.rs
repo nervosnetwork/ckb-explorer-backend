@@ -819,30 +819,108 @@ async fn recompute_contract_counters_from_db(
             }
         }
 
+        const SMALL_SCRIPTS_LIMIT: i64 = 1000;
+
         let (ref_cells, ref_cap): (i64, BigDecimal) = if code_hash_raws.is_empty() {
             (0, BigDecimal::from(0u8))
         } else if is_lock {
-            let r = sqlx::query(
-                "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
-                 FROM cell_outputs co \
-                 JOIN lock_scripts ls ON ls.id = co.lock_script_id \
-                 WHERE co.status = 0 AND ls.code_hash = ANY($1)",
+            // Two-stage lock contract aggregation via `addresses` instead of scanning `cell_outputs_live`
+            // (whose generic prepared plan full-scanned millions of rows for 1.5s–17.8s on Testnet).
+            // Both `apply.rs` (Step 14 -> Step 17) and `revert.rs` (Step 6 -> Step 11) update
+            // `addresses.{live_cells_count, balance}` before contract counter recomputation.
+            let script_hashes: Vec<String> = sqlx::query_scalar(
+                "SELECT script_hash \
+                 FROM lock_scripts \
+                 WHERE code_hash = ANY($1) \
+                   AND script_hash IS NOT NULL \
+                 LIMIT $2",
             )
             .bind(&code_hash_raws)
-            .fetch_one(&mut **db_tx)
+            .bind(SMALL_SCRIPTS_LIMIT + 1)
+            .fetch_all(&mut **db_tx)
             .await?;
-            (r.try_get("cnt")?, r.try_get("cap")?)
+
+            if script_hashes.is_empty() {
+                (0, BigDecimal::from(0u8))
+            } else if (script_hashes.len() as i64) <= SMALL_SCRIPTS_LIMIT {
+                // Stage 1 (common case: <= 1,000 lock_scripts): point-lookup `addresses` via
+                // `unique_lock_hash` / `index_addresses_on_lock_hash` (<1ms).
+                let mut lock_hash_variants: Vec<Vec<u8>> =
+                    Vec::with_capacity(script_hashes.len() * 2);
+                for sh in &script_hashes {
+                    lock_hash_variants.push(sh.as_bytes().to_vec());
+                    if let Ok(raw) = hex::decode(sh.trim_start_matches("0x")) {
+                        if raw.len() == 32 {
+                            lock_hash_variants.push(raw);
+                        }
+                    }
+                }
+                let r = sqlx::query(
+                    "SELECT COALESCE(SUM(a.live_cells_count), 0)::bigint AS cnt, \
+                            COALESCE(SUM(a.balance), 0)::numeric(40,0) AS cap \
+                     FROM addresses a \
+                     WHERE a.lock_hash = ANY($1)",
+                )
+                .bind(&lock_hash_variants)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                (r.try_get("cnt")?, r.try_get("cap")?)
+            } else {
+                // Stage 2 (mega lock script, e.g. re-deployed secp256k1/Omnilock/JoyID):
+                // scan live `addresses` via `index_addresses_on_balance` (`balance > 0`),
+                // touching ~30x fewer rows than `cell_outputs_live`.
+                let r = sqlx::query(
+                    "SELECT COALESCE(SUM(a.live_cells_count), 0)::bigint AS cnt, \
+                            COALESCE(SUM(a.balance), 0)::numeric(40,0) AS cap \
+                     FROM addresses a \
+                     JOIN lock_scripts ls ON ls.id = a.lock_script_id \
+                     WHERE a.balance > 0 \
+                       AND a.lock_script_id IS NOT NULL \
+                       AND ls.code_hash = ANY($1)",
+                )
+                .bind(&code_hash_raws)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                (r.try_get("cnt")?, r.try_get("cap")?)
+            }
         } else if is_type {
-            let r = sqlx::query(
-                "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
-                 FROM cell_outputs co \
-                 JOIN type_scripts ts ON ts.id = co.type_script_id \
-                 WHERE co.status = 0 AND ts.code_hash = ANY($1)",
+            let type_script_ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id \
+                 FROM type_scripts \
+                 WHERE code_hash = ANY($1) \
+                 LIMIT $2",
             )
             .bind(&code_hash_raws)
-            .fetch_one(&mut **db_tx)
+            .bind(SMALL_SCRIPTS_LIMIT + 1)
+            .fetch_all(&mut **db_tx)
             .await?;
-            (r.try_get("cnt")?, r.try_get("cap")?)
+
+            if type_script_ids.is_empty() {
+                (0, BigDecimal::from(0u8))
+            } else if (type_script_ids.len() as i64) <= SMALL_SCRIPTS_LIMIT {
+                // Stage 1 (common case: <= 1,000 type_scripts): probe `cell_outputs_live_type_script_id_idx`
+                // directly without joining `type_scripts`, avoiding generic-plan full scans of `cell_outputs_live`.
+                let r = sqlx::query(
+                    "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
+                     FROM cell_outputs co \
+                     WHERE co.status = 0 AND co.type_script_id = ANY($1)",
+                )
+                .bind(&type_script_ids)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                (r.try_get("cnt")?, r.try_get("cap")?)
+            } else {
+                let r = sqlx::query(
+                    "SELECT COUNT(*)::bigint AS cnt, COALESCE(SUM(co.capacity), 0)::numeric(40,0) AS cap \
+                     FROM cell_outputs co \
+                     JOIN type_scripts ts ON ts.id = co.type_script_id \
+                     WHERE co.status = 0 AND ts.code_hash = ANY($1)",
+                )
+                .bind(&code_hash_raws)
+                .fetch_one(&mut **db_tx)
+                .await?;
+                (r.try_get("cnt")?, r.try_get("cap")?)
+            }
         } else {
             (0, BigDecimal::from(0u8))
         };

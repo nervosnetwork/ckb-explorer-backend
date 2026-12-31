@@ -732,16 +732,44 @@ async fn block_syncer_apply_revert_identity_all_domains() {
         .await
         .unwrap();
     assert_eq!(contract_cnt, 1, "custom lock script cell_dep must be inline-discovered");
-    // Regression check (P0 #5): newly discovered lock contract with pre-existing cells must NOT go negative!
-    let (ref_cnt, ref_cap): (BigDecimal, BigDecimal) = sqlx::query_as(
-        "SELECT referring_cells_count, total_referring_cells_capacity FROM contracts WHERE is_lock_script = true LIMIT 1",
+    // Regression check (P0 #5 + PR #63): newly discovered lock contract with pre-existing cells
+    // must initialize exact positive live referring cells via `addresses` matching `cell_outputs_live` 1:1!
+    let (ref_cnt, ref_cap, raw_th, raw_dh): (BigDecimal, BigDecimal, Option<Vec<u8>>, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT referring_cells_count, total_referring_cells_capacity, type_hash, data_hash \
+         FROM contracts WHERE is_lock_script = true LIMIT 1",
     )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let ch_bins: Vec<Vec<u8>> = [raw_th, raw_dh]
+        .into_iter()
+        .flatten()
+        .filter_map(|raw| {
+            let s = String::from_utf8(raw).ok()?;
+            hex::decode(s.trim_start_matches("0x")).ok()
+        })
+        .collect();
+    let (gt_cnt, gt_cap): (i64, BigDecimal) = sqlx::query_as(
+        "SELECT COUNT(*)::bigint, COALESCE(SUM(co.capacity), 0)::numeric(40,0) \
+         FROM cell_outputs co JOIN lock_scripts ls ON ls.id = co.lock_script_id \
+         WHERE co.status = 0 AND ls.code_hash = ANY($1)",
+    )
+    .bind(&ch_bins)
     .fetch_one(&pool)
     .await
     .unwrap();
     assert!(
         ref_cnt > 0u8 && ref_cap > 0u8,
         "newly discovered lock contract must initialize exact positive live referring cells (got cnt={ref_cnt}, cap={ref_cap})"
+    );
+    assert_eq!(
+        ref_cnt,
+        BigDecimal::from(gt_cnt),
+        "lock contract referring_cells_count via addresses must match cell_outputs_live 1:1"
+    );
+    assert_eq!(
+        ref_cap, gt_cap,
+        "lock contract total_referring_cells_capacity via addresses must match cell_outputs_live 1:1"
     );
 
     // Regression check (P0 #2): height guard under CkbSyncer lock must reject out-of-sequence heights!
