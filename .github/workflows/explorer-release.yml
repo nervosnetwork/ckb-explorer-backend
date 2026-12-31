@@ -1,0 +1,255 @@
+name: Explorer release
+'on':
+  push:
+    tags: ['v*']
+permissions: {}
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    outputs:
+      network: ${{ steps.ref.outputs.network }}
+    steps:
+      - id: ref
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == nervosnetwork/ckb-explorer-backend ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || exit 1
+          if [[ "$GITHUB_REF_NAME" == *-rc* ]]; then
+            echo "network=testnet" >> "$GITHUB_OUTPUT"
+          else
+            echo "network=mainnet" >> "$GITHUB_OUTPUT"
+          fi
+  build_check:
+    # This workflow only consumes images from a successful push of the tagged commit.
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 32
+    permissions:
+      actions: read
+      contents: read
+      packages: read
+    concurrency:
+      group: explorer-build-wait-${{ needs.validate.outputs.network }}
+      cancel-in-progress: true
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - id: check
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REPOSITORY" == nervosnetwork/ckb-explorer-backend ]]
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?$ ]] || exit 1
+          branch=main
+          deadline=$((SECONDS + 1800))
+          while true; do
+            ready=true
+            for workflow in docker.yml ci.yml; do
+              state=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$workflow/runs?event=push&branch=$branch&head_sha=$GITHUB_SHA&per_page=1" \
+                --jq '.workflow_runs[0] | if .status=="completed" then .conclusion else (.status // "waiting") end')
+              echo "$workflow $state"
+              case "$state" in
+                success) ;;
+                waiting|queued|pending|in_progress|requested) ready=false ;;
+                *) exit 1 ;;
+              esac
+            done
+            if "$ready"; then break; fi
+            (( SECONDS < deadline )) || exit 1
+            sleep 30
+          done
+          tag="sha-${GITHUB_SHA:0:7}"
+          image="ghcr.io/nervosnetwork/ckb-explorer-backend:$tag"
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker pull "$image"
+          [[ "$(docker image inspect "$image" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')" == "$GITHUB_SHA" ]]
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+  deploy:
+    needs: [validate, build_check]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    if: ${{ needs.build_check.result == 'success' }}
+    concurrency:
+      group: explorer-rollout-${{ needs.validate.outputs.network }}
+      cancel-in-progress: false
+    outputs:
+      report: ${{ steps.roll.outputs.report }}
+    steps:
+      - id: roll
+        shell: python
+        env:
+          BASE: ${{ secrets.KUBOARD_URL }}
+          CLUSTER: ${{ secrets.KUBOARD_CLUSTER_ID }}
+          CLIENT: ${{ secrets.CF_ACCESS_CLIENT_ID }}
+          SECRET: ${{ secrets.CF_ACCESS_CLIENT_SECRET }}
+          KEY: ${{ secrets.KUBOARD_ACCESS_KEY }}
+          IMAGE_TAG: ${{ needs.build_check.outputs.tag }}
+        run: |
+          import json, os, re, time, urllib.request as http, urllib.error as err
+          from urllib.parse import urlsplit, quote
+          e = os.environ
+          match = re.fullmatch(r'refs/tags/v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?', e['GITHUB_REF'])
+          if not match: raise SystemExit('Invalid release ref')
+          ns = 'explorer-' + ('testnet' if match[1] else 'mainnet')
+          tag = e['IMAGE_TAG']
+          if tag != 'sha-'+e['GITHUB_SHA'][:7]:
+              raise SystemExit('Image tag does not match release')
+          repo = 'ghcr.io/nervosnetwork/ckb-explorer-backend'
+          target = repo + ':' + tag
+          base = e['BASE'].rstrip('/')
+          url = urlsplit(base)
+          if url.scheme != 'https' or not url.hostname or url.username or url.query or url.fragment:
+              raise SystemExit('Invalid endpoint')
+          if not all(e.get(x) for x in ('CLUSTER','CLIENT','SECRET','KEY')):
+              raise SystemExit('Missing credentials')
+          headers = {'User-Agent':'CKB-Explorer-Deploy/1.0 (GitHub Actions)','Content-Type':'application/json','CF-Access-Client-Id':e['CLIENT'],
+                     'CF-Access-Client-Secret':e['SECRET'],'Kb-Access-Key':e['KEY']}
+          class NoRedirect(http.HTTPRedirectHandler):
+              def redirect_request(self,*args): return None
+          client = http.build_opener(NoRedirect)
+          class Failure(Exception): pass
+          def api(path, payload=None):
+              try:
+                  req = http.Request(base+path, json.dumps(payload).encode() if payload else None, headers)
+                  with client.open(req, timeout=12) as r:
+                      body = json.load(r)
+              except err.HTTPError as ex:
+                  match = re.search(rb'(?i)error code:[ ]*(1[0-9]{3})',ex.read(2048)) if hasattr(ex.fp, 'read') else None
+                  suffix = ' Cloudflare '+match[1].decode() if match else ''
+                  raise Failure('HTTP '+str(ex.code)+suffix) from None
+              except Exception:
+                  raise Failure('Network or JSON error') from None
+              if not isinstance(body,dict) or body.get('code',200) != 200:
+                  raise Failure('API rejected request')
+              d = body.get('data',body)
+              if d['metadata']['name'] != name or d['metadata']['namespace'] != ns:
+                  raise Failure('Unexpected deployment')
+              return d
+          def image(d):
+              # Kuboard matches prefixes. Reject ambiguous matches before any write.
+              spec = d['spec']['template']['spec']
+              containers = spec['containers'] + (spec.get('initContainers') or [])
+              matches = [c for c in containers if c['image'].startswith(repo)]
+              if len(matches) != 1 or matches[0] not in spec['containers']:
+                  raise Failure('Missing or ambiguous upstream image')
+              current = matches[0]['image']
+              if not re.fullmatch(re.escape(repo) + r':[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}', current):
+                  raise Failure('Expected the upstream repository with a tag only')
+              return current
+          def ready(d):
+              n = d['spec']['replicas']
+              s = d.get('status',{})
+              if s.get('observedGeneration',0) < d['metadata']['generation']: return False
+              if any(c.get('reason')=='ProgressDeadlineExceeded' and c.get('status')=='False'
+                     for c in s.get('conditions',[])): raise Failure('ProgressDeadlineExceeded')
+              return (n>0 and all(s.get(k,0)==n for k in ('replicas','updatedReplicas','readyReplicas','availableReplicas'))
+                      and not s.get('unavailableReplicas') and not s.get('terminatingReplicas'))
+          states = dict.fromkeys(['api','blocksyncer','worker'],'未执行')
+          root = '/k8s-api/'+quote(e['CLUSTER'],safe='')+'/apis/apps/v1/namespaces/'+ns+'/deployments/'
+          try:
+              for part in states:
+                  name = 'ckb-explorer-rust-'+part
+                  d = api(root+name)
+                  if d['spec'].get('paused') or not d['spec']['replicas']: raise Failure('Paused or scaled to zero')
+                  image(d)
+              for part in states:
+                  name = 'ckb-explorer-rust-'+part
+                  print('Checking '+part,flush=True)
+                  d = api(root+name)
+                  if image(d)!=target:
+                      updated = api('/api/cd.kuboard.cn/v4/update-image-tag',
+                              dict(cluster=e['CLUSTER'],kind='deployments',namespace=ns,name=name,images={repo:target}))
+                      if updated['metadata']['uid'] != d['metadata']['uid'] or image(updated) != target:
+                          raise Failure('Unexpected image update response')
+                  end = time.monotonic()+600
+                  stable = 0
+                  while time.monotonic()<end:
+                      current = api(root+name)
+                      if image(current)!=target: raise Failure('Image mismatch')
+                      if current['metadata']['uid']!=d['metadata']['uid']: raise Failure('Deployment replaced')
+                      stable = stable+1 if ready(current) else 0
+                      if stable>=2: break
+                      time.sleep(10)
+                  else: raise Failure('Timeout 600s')
+                  n = current['spec']['replicas']
+                  states[part] = f'✅ {n}/{n} Ready'
+                  print(part, states[part])
+          except Exception as ex:
+              reason = str(ex) if isinstance(ex,Failure) else 'Unexpected response'
+              states[part] = '❌ '+reason
+              raise SystemExit(part+' '+reason)
+          finally:
+              with open(e['GITHUB_OUTPUT'],'a') as f:
+                  print('report='+' | '.join(k+' '+v for k,v in states.items()),file=f)
+  notify:
+    needs: [validate, build_check, deploy]
+    if: ${{ always() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Send Discord summary
+        shell: python
+        env:
+          HOOK: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          VALIDATE: ${{ needs.validate.result }}
+          BUILD: ${{ needs.build_check.result }}
+          RESULT: ${{ needs.deploy.result }}
+          REPORT: ${{ needs.deploy.outputs.report }}
+        run: |
+          import json, os, time, re, urllib.request as http
+          e = os.environ
+          tag = e['GITHUB_REF_NAME']
+          if not re.fullmatch(r'v[0-9]+\.[0-9]+\.[0-9]+(-rc[0-9]+)?',tag): tag = 'invalid'
+          network = 'Unknown' if tag=='invalid' else ('Testnet' if '-rc' in tag else 'Mainnet')
+          if e['VALIDATE'] != 'success':
+              result = e['VALIDATE']
+          elif e['BUILD'] != 'success':
+              result = e['BUILD']
+          else:
+              result = e['RESULT']
+          if result == 'success':
+              title, color = '✅ 部署成功', 0x2ECC71
+          elif result == 'failure':
+              title = '❌ 部署失败' if e['BUILD']=='success' else '❌ 构建检查失败'
+              color = 0xE74C3C
+          else:
+              title = '🟠 已取消' if result=='cancelled' else '🟠 已跳过'
+              color = 0xF39C12
+          repo = e['GITHUB_SERVER_URL']+'/'+e['GITHUB_REPOSITORY']
+          run = repo+'/actions/runs/'+e['GITHUB_RUN_ID']
+          sha = e['GITHUB_SHA']
+          rows = []
+          labels = {'api':'API','blocksyncer':'BlockSyncer','worker':'Worker'}
+          for item in e['REPORT'].split(' | '):
+              key, _, status = item.partition(' ')
+              if key not in labels: continue
+              if status.startswith(('✅ ', '❌ ')):
+                  icon, status = status.split(' ',1)
+              else:
+                  icon = '⚪'
+              rows.append(f"{icon} **{labels[key]}**　{status[:180]}")
+          if not rows:
+              rows.append('未执行部署' if e['BUILD']!='success' else '未收到组件状态，请查看运行日志。')
+          embed = {
+              'title': f'{title} · CKB Explorer · {network}',
+              'color': color,
+              'description': f'**版本**  `{tag}`　·　**提交**  [{sha[:7]}]({repo}/commit/{sha})',
+              'fields': [{'name':'组件状态', 'value':'\n'.join(rows)},
+                         {'name':'GitHub Actions', 'value':f'[查看运行日志 ↗]({run})'}],
+          }
+          hook = e['HOOK'].split('?')[0]
+          if not re.fullmatch(r'https://discord\.com/api/(?:v[0-9]+/)?webhooks/[0-9]+/[\w.-]+',hook):
+              raise SystemExit('Check Discord webhook configuration')
+          payload = json.dumps({'embeds':[embed],'allowed_mentions':{'parse':[]}}).encode()
+          for delay in (0,3,8):
+              time.sleep(delay)
+              try:
+                  req = http.Request(hook+'?wait=true',payload,{'Content-Type':'application/json','User-Agent':'ExplorerCI/1.0'})
+                  with http.urlopen(req,timeout=12) as resp:
+                      if json.load(resp).get('id'): break
+              except Exception: pass
+          else: raise SystemExit('Discord delivery failed after 3 attempts')

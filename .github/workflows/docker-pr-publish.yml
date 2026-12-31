@@ -1,0 +1,151 @@
+name: Publish PR Docker image
+
+on:
+  # GitHub restricts manual dispatch to users with repository write access.
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 'Open PR number targeting main (e.g. 42)'
+        required: true
+        type: number
+  workflow_run:
+    workflows: ['Docker images']
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  resolve:
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.event == 'pull_request' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.path == '.github/workflows/docker.yml' &&
+       github.event.workflow_run.head_repository.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    permissions:
+      pull-requests: read
+    outputs:
+      number: ${{ steps.pr.outputs.number }}
+      sha: ${{ steps.pr.outputs.sha }}
+      tag: ${{ steps.pr.outputs.tag }}
+    steps:
+      - uses: actions/github-script@v7
+        id: pr
+        env:
+          PR_NUMBER: ${{ inputs.pr_number }}
+        with:
+          script: |
+            let pr
+            if (context.eventName === 'workflow_dispatch') {
+              const pull_number = Number(process.env.PR_NUMBER)
+              if (!Number.isSafeInteger(pull_number) || pull_number < 1)
+                return core.setFailed('Provide a positive PR number')
+              pr = (await github.rest.pulls.get({ ...context.repo, pull_number })).data
+              if (pr.state !== 'open' || pr.base.ref !== 'main' || !pr.head.repo)
+                return core.setFailed('Expected an open PR targeting main with an available source')
+            } else {
+              // Restrict automatic workflow_run publishing to same-repo PRs;
+              // external fork PRs require manual workflow_dispatch after review.
+              const run = context.payload.workflow_run
+              const source = run.head_repository
+              if (!source || source.id !== context.payload.repository?.id)
+                return core.notice('Skipping automatic preview for external fork PR; use workflow_dispatch after review')
+              const { data } = await github.rest.pulls.list({
+                ...context.repo, state: 'open', base: 'main',
+                head: source.owner.login + ':' + run.head_branch
+              })
+              pr = data.find(p => p.head.repo?.id === source.id &&
+                p.head.ref === run.head_branch && p.head.sha === run.head_sha)
+              if (!pr) return core.notice('No current PR for this run')
+            }
+            core.setOutput('number', pr.number)
+            core.setOutput('sha', pr.head.sha)
+            core.setOutput('tag', 'pr-' + pr.number + '-' + pr.head.sha.slice(0, 7))
+
+  manual-build:
+    needs: resolve
+    if: github.event_name == 'workflow_dispatch' && needs.resolve.outputs.sha
+    permissions:
+      contents: read
+    uses: ./.github/workflows/docker-pr-build.yml
+    with:
+      sha: ${{ needs.resolve.outputs.sha }}
+
+  publish:
+    needs: [resolve, manual-build]
+    if: >-
+      !cancelled() && needs.resolve.result == 'success' && needs.resolve.outputs.number &&
+      (github.event_name == 'workflow_run' || needs.manual-build.result == 'success')
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: preview-pr-${{ needs.resolve.outputs.number }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      packages: write
+      pull-requests: write
+    env:
+      PR: ${{ needs.resolve.outputs.number }}
+      TAG: ${{ needs.resolve.outputs.tag }}
+      HEAD_SHA: ${{ needs.resolve.outputs.sha }}
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: preview-api
+          path: ${{ runner.temp }}/api
+          run-id: ${{ github.event.workflow_run.id || github.run_id }}
+          github-token: ${{ github.token }}
+
+      # Never check out PR code, run the image or use tags from the archive.
+      - name: Publish preview tags only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          check_head() {
+            local current
+            current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR" --jq 'select(.state == "open" and .base.ref == "main") | .head.sha')
+            if [[ "$current" != "$HEAD_SHA" ]]; then
+              echo "Skipping obsolete preview for #$PR"
+              exit 0
+            fi
+          }
+          check_head
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          if ! command -v skopeo >/dev/null; then sudo apt-get update && sudo apt-get install -y skopeo; fi
+          echo "$GH_TOKEN" | skopeo login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          archive="$RUNNER_TEMP/api/image.tar"
+          test -f "$archive" && ! test -L "$archive" || exit 1
+          skopeo copy "docker-archive:$archive" "docker://$image:$TAG"
+          check_head
+          skopeo copy "docker://$image:$TAG" "docker://$image:pr-$PR"
+
+      - name: Update preview comment
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const issue_number = Number(process.env.PR)
+            const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: issue_number })
+            if (pr.state !== 'open' || pr.base.ref !== 'main' ||
+                pr.head.sha !== process.env.HEAD_SHA) return
+            const marker = '<!-- docker-pr-preview -->'
+            const image = 'ghcr.io/' + process.env.GITHUB_REPOSITORY.toLowerCase()
+            const body = [
+              marker, '### Docker preview available (linux/amd64)',
+              '', 'PR #' + issue_number + ' · Commit ' + pr.head.sha,
+              '', '```sh',
+              'docker pull ' + image + ':' + process.env.TAG,
+              '```', 'Rolling tag: `pr-' + issue_number + '`.',
+              '', 'Untrusted PR build. Review the changes before deploying manually.'
+            ].join('\n')
+            const comments = await github.paginate(github.rest.issues.listComments,
+              { ...context.repo, issue_number, per_page: 100 })
+            const existing = comments.find(c => c.user?.login === 'github-actions[bot]' &&
+              c.body?.startsWith(marker))
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body })
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number, body })
+            }
