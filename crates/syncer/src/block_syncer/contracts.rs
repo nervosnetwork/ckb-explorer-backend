@@ -867,16 +867,21 @@ async fn recompute_contract_counters_from_db(
                 (r.try_get("cnt")?, r.try_get("cap")?)
             } else {
                 // Stage 2 (mega lock script, e.g. re-deployed secp256k1/Omnilock/JoyID):
-                // scan live `addresses` via `index_addresses_on_balance` (`balance > 0`),
-                // touching ~30x fewer rows than `cell_outputs_live`.
+                // sequential `MATERIALIZED` scan of live `addresses` hash-joined to `lock_scripts`
+                // on `lock_hash` — avoids both random `index_addresses_on_balance` + `lock_scripts_pkey`
+                // Nested Loops (47.9s on Testnet) and missing legacy rows with `lock_script_id IS NULL`.
                 let r = sqlx::query(
-                    "SELECT COALESCE(SUM(a.live_cells_count), 0)::bigint AS cnt, \
+                    "WITH live_addrs AS MATERIALIZED ( \
+                        SELECT a.lock_hash, a.live_cells_count, a.balance \
+                        FROM addresses a \
+                        WHERE (a.balance + 0) > 0 OR a.live_cells_count > 0 \
+                     ) \
+                     SELECT COALESCE(SUM(a.live_cells_count), 0)::bigint AS cnt, \
                             COALESCE(SUM(a.balance), 0)::numeric(40,0) AS cap \
-                     FROM addresses a \
-                     JOIN lock_scripts ls ON ls.id = a.lock_script_id \
-                     WHERE a.balance > 0 \
-                       AND a.lock_script_id IS NOT NULL \
-                       AND ls.code_hash = ANY($1)",
+                     FROM lock_scripts ls \
+                     JOIN live_addrs a ON a.lock_hash = convert_to(ls.script_hash, 'UTF8') \
+                     WHERE ls.code_hash = ANY($1) \
+                       AND ls.script_hash IS NOT NULL",
                 )
                 .bind(&code_hash_raws)
                 .fetch_one(&mut **db_tx)
