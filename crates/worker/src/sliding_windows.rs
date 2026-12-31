@@ -299,6 +299,66 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         }
     }
 
+    // Pre-probe verified `is_type` contracts (not lock):
+    // - Small contracts (<= 1,000 `type_scripts`): cache their `type_script_id`s for fast direct
+    //   `cell_outputs_live_type_script_id_idx` lookups (<10ms each).
+    // - Mega contracts (> 1,000 `type_scripts`, e.g. Spore/xUDT): batch ALL of them into ONE
+    //   parallelizable query inside a short read-only transaction with `SET LOCAL work_mem = '128MB'`
+    //   instead of running separate 4MB-spilling `cell_outputs_live` scans per contract
+    //   (5.44s + 56.81s + 1.57s = 63.82s on Testnet).
+    const SMALL_TYPE_SCRIPTS_LIMIT: i64 = 1000;
+    let mut small_type_script_ids: std::collections::HashMap<i64, Vec<i64>> =
+        std::collections::HashMap::new();
+    let mut mega_type_cids: Vec<i64> = Vec::new();
+    let mut mega_type_hashes: Vec<Vec<u8>> = Vec::new();
+    for entry in &entries {
+        if !entry.is_lock && entry.is_type && !entry.raw_hashes.is_empty() {
+            let ts_ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM type_scripts WHERE code_hash = ANY($1) LIMIT $2",
+            )
+            .bind(&entry.raw_hashes)
+            .bind(SMALL_TYPE_SCRIPTS_LIMIT + 1)
+            .fetch_all(pool)
+            .await?;
+            if (ts_ids.len() as i64) <= SMALL_TYPE_SCRIPTS_LIMIT {
+                small_type_script_ids.insert(entry.cid, ts_ids);
+            } else {
+                for h in &entry.raw_hashes {
+                    mega_type_cids.push(entry.cid);
+                    mega_type_hashes.push(h.clone());
+                }
+            }
+        }
+    }
+
+    let mut mega_type_addr_counts: std::collections::HashMap<i64, i64> =
+        std::collections::HashMap::new();
+    if !mega_type_cids.is_empty() {
+        let mut tx = pool.begin().await?;
+        sqlx::query("SET LOCAL work_mem = '128MB'")
+            .execute(&mut *tx)
+            .await?;
+        let rows = sqlx::query(
+            "SELECT target.cid, COUNT(DISTINCT co.address_id)::bigint AS cnt \
+             FROM UNNEST($1::bigint[], $2::bytea[]) AS target(cid, code_hash) \
+             JOIN type_scripts ts ON ts.code_hash = target.code_hash \
+             JOIN cell_outputs co ON co.type_script_id = ts.id \
+             WHERE co.status = 0 \
+               AND co.type_script_id IS NOT NULL \
+             GROUP BY target.cid",
+        )
+        .bind(&mega_type_cids)
+        .bind(&mega_type_hashes)
+        .fetch_all(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        for r in rows {
+            let cid: i64 = r.try_get("cid")?;
+            let cnt: i64 = r.try_get("cnt")?;
+            mega_type_addr_counts.insert(cid, cnt);
+        }
+    }
+
     let mut updated = 0usize;
     for entry in entries {
         let cid = entry.cid;
@@ -341,42 +401,21 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
                 .map(|h| lock_addr_counts.get(h).copied().unwrap_or(0))
                 .sum()
         } else if entry.is_type {
-            // Two-stage probe via `index_type_scripts_on_code_hash_and_hash_type_and_args`:
-            // for contracts with <= 1,000 `type_scripts` (e.g. Nervos DAO, sUDT, mNFT, unique cell),
-            // query `cell_outputs_live_type_script_id_idx` directly without joining `type_scripts`,
-            // preventing generic-plan full scans of `cell_outputs_live` (9.45s on Testnet).
-            const SMALL_TYPE_SCRIPTS_LIMIT: i64 = 1000;
-            let type_script_ids: Vec<i64> = sqlx::query_scalar(
-                "SELECT id FROM type_scripts WHERE code_hash = ANY($1) LIMIT $2",
-            )
-            .bind(&entry.raw_hashes)
-            .bind(SMALL_TYPE_SCRIPTS_LIMIT + 1)
-            .fetch_all(pool)
-            .await?;
-
-            if type_script_ids.is_empty() {
-                0
-            } else if (type_script_ids.len() as i64) <= SMALL_TYPE_SCRIPTS_LIMIT {
-                sqlx::query_scalar(
-                    "SELECT COUNT(DISTINCT co.address_id)::bigint \
-                     FROM cell_outputs co \
-                     WHERE co.status = 0 AND co.type_script_id = ANY($1)",
-                )
-                .bind(&type_script_ids)
-                .fetch_one(pool)
-                .await?
+            if let Some(type_script_ids) = small_type_script_ids.get(&cid) {
+                if type_script_ids.is_empty() {
+                    0
+                } else {
+                    sqlx::query_scalar(
+                        "SELECT COUNT(DISTINCT co.address_id)::bigint \
+                         FROM cell_outputs co \
+                         WHERE co.status = 0 AND co.type_script_id = ANY($1)",
+                    )
+                    .bind(type_script_ids)
+                    .fetch_one(pool)
+                    .await?
+                }
             } else {
-                sqlx::query_scalar(
-                    "SELECT COUNT(DISTINCT co.address_id)::bigint \
-                     FROM cell_outputs co \
-                     JOIN type_scripts ts ON ts.id = co.type_script_id \
-                     WHERE co.status = 0 \
-                       AND co.type_script_id IS NOT NULL \
-                       AND ts.code_hash = ANY($1)",
-                )
-                .bind(&entry.raw_hashes)
-                .fetch_one(pool)
-                .await?
+                mega_type_addr_counts.get(&cid).copied().unwrap_or(0)
             }
         } else {
             0
