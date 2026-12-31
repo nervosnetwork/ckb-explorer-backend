@@ -4335,42 +4335,103 @@ async fn script_txs(State(s): State<AppState>, Query(q): Query<Q>) -> Response {
         );
     }
     let limit = s.cfg.query_default_limit.max(1);
-    let restrict_clause = if q.get("restrict").map(|v| v.as_str()) == Some("true") {
-        " AND is_used = true"
-    } else {
-        ""
-    };
-    // Fetch top `limit` committed tx IDs in ONE zero-sort LATERAL scan per `contract_cell_id`
+    let restrict = q.get("restrict").map(|v| v.as_str()) == Some("true");
+    let offset_i64 = (page - 1).max(0).saturating_mul(per.max(0));
+    let per_i64 = per.max(0);
+    // Fetch committed tx IDs in ONE zero-sort LATERAL scan per `contract_cell_id`
     // using `index_on_cell_dependencies_contract_cell_block_tx (contract_cell_id, block_number DESC, tx_index DESC)`.
     // Filtering `block_number IS NOT NULL` + `DESC` (instead of `DESC NULLS LAST`) lets PostgreSQL
     // read the index in order and stop at `LIMIT`, avoiding a 10s+ full sort of all contract txs.
-    let top_cd_sql = format!(
-        "SELECT cd.ckb_transaction_id \
-         FROM UNNEST($1::bigint[]) AS cc(cid) \
-         CROSS JOIN LATERAL ( \
-             SELECT ckb_transaction_id, block_number, tx_index \
-             FROM cell_dependencies \
-             WHERE contract_cell_id = cc.cid \
-               AND block_number IS NOT NULL{restrict_clause} \
-             ORDER BY block_number DESC, tx_index DESC \
-             LIMIT {limit} \
-         ) cd \
-         ORDER BY cd.block_number DESC, cd.tx_index DESC \
-         LIMIT {limit}"
-    );
-    let top_cd_rows = all_bound(&s, &top_cd_sql, &[int_list(&cell_ids)]).await;
-    let top_tx_ids: Vec<String> = top_cd_rows
-        .iter()
-        .map(|r| get_str(r, "ckb_transaction_id"))
-        .filter(|x| !x.is_empty())
-        .collect();
-    let total = top_tx_ids.len() as i64;
-    let offset = ((page - 1).max(0) * per) as usize;
-    let per_usize = per.max(0) as usize;
-    let page_tx_ids: Vec<String> = if offset < top_tx_ids.len() {
-        top_tx_ids[offset..(offset + per_usize).min(top_tx_ids.len())].to_vec()
+    //
+    // When `restrict=false` and the requested page ends before `limit` (the common case, e.g.
+    // `page=1&page_size=10` vs `limit=500`), only fetch `offset + per` heap rows per
+    // `contract_cell_id` (50x fewer random heap reads on cold pages) and compute `meta.total`
+    // (capped at `limit`) via an Index-Only Scan on `index_on_cell_dependencies_contract_cell_block_tx`.
+    const TOP_CD_SQL: &str = "\
+        SELECT cd.ckb_transaction_id \
+        FROM UNNEST($1::bigint[]) AS cc(cid) \
+        CROSS JOIN LATERAL ( \
+            SELECT ckb_transaction_id, block_number, tx_index \
+            FROM cell_dependencies \
+            WHERE contract_cell_id = cc.cid \
+              AND block_number IS NOT NULL \
+            ORDER BY block_number DESC, tx_index DESC \
+            LIMIT $2 \
+        ) cd \
+        ORDER BY cd.block_number DESC, cd.tx_index DESC \
+        LIMIT $2";
+    const TOP_CD_RESTRICT_SQL: &str = "\
+        SELECT cd.ckb_transaction_id \
+        FROM UNNEST($1::bigint[]) AS cc(cid) \
+        CROSS JOIN LATERAL ( \
+            SELECT ckb_transaction_id, block_number, tx_index \
+            FROM cell_dependencies \
+            WHERE contract_cell_id = cc.cid \
+              AND block_number IS NOT NULL \
+              AND is_used = true \
+            ORDER BY block_number DESC, tx_index DESC \
+            LIMIT $2 \
+        ) cd \
+        ORDER BY cd.block_number DESC, cd.tx_index DESC \
+        LIMIT $2";
+    const COUNT_CD_SQL: &str = "\
+        SELECT COUNT(*)::bigint AS c FROM ( \
+            SELECT 1 \
+            FROM UNNEST($1::bigint[]) AS cc(cid) \
+            CROSS JOIN LATERAL ( \
+                SELECT 1 \
+                FROM cell_dependencies \
+                WHERE contract_cell_id = cc.cid \
+                  AND block_number IS NOT NULL \
+                ORDER BY block_number DESC, tx_index DESC \
+                LIMIT $2 \
+            ) cd \
+            LIMIT $2 \
+        ) t";
+
+    let cell_ids_param = int_list(&cell_ids);
+    let (total, page_tx_ids): (i64, Vec<String>) = if !restrict && offset_i64 >= limit {
+        // Page lies past the `query_default_limit` cap: skip heap fetches and count via Index-Only Scan.
+        let total = count_bound(&s, COUNT_CD_SQL, &[cell_ids_param, int(limit)]).await;
+        (total, vec![])
+    } else if !restrict && offset_i64.saturating_add(per_i64) < limit {
+        let fetch_limit = offset_i64.saturating_add(per_i64).max(1);
+        let top_cd_rows = all_bound(&s, TOP_CD_SQL, &[cell_ids_param.clone(), int(fetch_limit)]).await;
+        let top_tx_ids: Vec<String> = top_cd_rows
+            .iter()
+            .map(|r| get_str(r, "ckb_transaction_id"))
+            .filter(|x| !x.is_empty())
+            .collect();
+        let total = if (top_tx_ids.len() as i64) < fetch_limit {
+            top_tx_ids.len() as i64
+        } else {
+            count_bound(&s, COUNT_CD_SQL, &[cell_ids_param, int(limit)]).await
+        };
+        let offset = offset_i64 as usize;
+        let per_usize = per_i64 as usize;
+        let page_tx_ids = if offset < top_tx_ids.len() {
+            top_tx_ids[offset..(offset + per_usize).min(top_tx_ids.len())].to_vec()
+        } else {
+            vec![]
+        };
+        (total, page_tx_ids)
     } else {
-        vec![]
+        let sql = if restrict { TOP_CD_RESTRICT_SQL } else { TOP_CD_SQL };
+        let top_cd_rows = all_bound(&s, sql, &[cell_ids_param, int(limit)]).await;
+        let top_tx_ids: Vec<String> = top_cd_rows
+            .iter()
+            .map(|r| get_str(r, "ckb_transaction_id"))
+            .filter(|x| !x.is_empty())
+            .collect();
+        let total = top_tx_ids.len() as i64;
+        let offset = offset_i64 as usize;
+        let per_usize = per_i64 as usize;
+        let page_tx_ids = if offset < top_tx_ids.len() {
+            top_tx_ids[offset..(offset + per_usize).min(top_tx_ids.len())].to_vec()
+        } else {
+            vec![]
+        };
+        (total, page_tx_ids)
     };
     let rows = if page_tx_ids.is_empty() {
         vec![]
