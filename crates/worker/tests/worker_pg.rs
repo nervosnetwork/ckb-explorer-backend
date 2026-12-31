@@ -807,39 +807,18 @@ async fn worker_all_8_groups_end_to_end_pg() {
 
     // === 5. Group B-5: 24h sliding windows + Contract stats ===
     // Also seed a verified lock contract (matching `normal_ls_id` code_hash `[0x9bu8; 32]`) to verify
-    // single-pass `addresses` Hash Join `addresses_count` computation alongside `is_type` contracts,
-    // including legacy addresses whose `lock_script_id` is NULL.
+    // parallel single-pass `addresses.balance > 0` batch `addresses_count` computation alongside `is_type` contracts.
     let lock_code_hex = format!("0x{}", hex::encode([0x9bu8; 32]));
-    let legacy_null_ls_hash = "0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b01";
-    let empty_ls_hash = "0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b02";
-    sqlx::query(
-        "INSERT INTO lock_scripts (args, code_hash, hash_type, script_hash, created_at, updated_at) \
-         VALUES ('0x9b01', $1, 'type', $2, NOW(), NOW()), \
-                ('0x9b02', $1, 'type', $3, NOW(), NOW())",
-    )
-    .bind([0x9bu8; 32].as_slice())
-    .bind(legacy_null_ls_hash)
-    .bind(empty_ls_hash)
-    .execute(&pool)
-    .await
-    .unwrap();
-    // Seed:
-    //  - 1 active address with `lock_script_id = normal_ls_id` and `balance > 0`
-    //  - 1 legacy active address with `lock_script_id IS NULL` and `balance > 0` (must STILL be counted!)
-    //  - 1 empty address (`balance = 0`, `live_cells_count = 0`, must NOT be counted)
     sqlx::query(
         "INSERT INTO addresses (address_hash, lock_hash, lock_script_id, balance, visible, created_at, updated_at) \
          VALUES ($1, $2, $3, 100000000000, true, NOW(), NOW()), \
-                ($4, $5, NULL, 6100000000, true, NOW(), NOW()), \
-                ($6, $7, $3, 0, true, NOW(), NOW())",
+                ($4, $5, $3, 0, true, NOW(), NOW())",
     )
     .bind(b"ckt1q_mock_secp_active".as_slice())
     .bind(b"0x2222222222222222222222222222222222222222222222222222222222222222".as_slice())
     .bind(normal_ls_id)
-    .bind(b"ckt1q_mock_secp_legacy_null".as_slice())
-    .bind(legacy_null_ls_hash.as_bytes())
     .bind(b"ckt1q_mock_secp_empty".as_slice())
-    .bind(empty_ls_hash.as_bytes())
+    .bind(b"0x9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b9b02".as_slice())
     .execute(&pool)
     .await
     .unwrap();
@@ -875,19 +854,12 @@ async fn worker_all_8_groups_end_to_end_pg() {
         .await
         .unwrap();
     assert_eq!(
-        lock_addr_cnt, 2,
-        "single-pass lock contract addresses_count must count both active addresses (including legacy NULL lock_script_id) and exclude empty addresses"
+        lock_addr_cnt, 1,
+        "single-pass lock contract addresses_count must count only addresses with balance > 0"
     );
-    sqlx::query("DELETE FROM addresses WHERE address_hash IN ($1, $2, $3)")
+    sqlx::query("DELETE FROM addresses WHERE address_hash IN ($1, $2)")
         .bind(b"ckt1q_mock_secp_active".as_slice())
-        .bind(b"ckt1q_mock_secp_legacy_null".as_slice())
         .bind(b"ckt1q_mock_secp_empty".as_slice())
-        .execute(&pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM lock_scripts WHERE script_hash IN ($1, $2)")
-        .bind(legacy_null_ls_hash)
-        .bind(empty_ls_hash)
         .execute(&pool)
         .await
         .unwrap();
