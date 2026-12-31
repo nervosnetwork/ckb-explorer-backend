@@ -1656,3 +1656,237 @@ async fn pg_github_issues_regressions() {
         let _ = sqlx::query(q).execute(&pool).await;
     }
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL with seeded PG"]
+async fn pg_script_txs_two_step_pagination_and_limit_cap() {
+    let _guard = PG_LOCK.lock().await;
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL not set");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .unwrap();
+
+    // Clean any leftover fixture rows first.
+    for q in [
+        "DELETE FROM cell_dependencies WHERE id BETWEEN 930001 AND 930010",
+        "DELETE FROM cell_deps_out_points WHERE id BETWEEN 930001 AND 930002",
+        "DELETE FROM contracts WHERE id = 930001",
+        "DELETE FROM ckb_transactions WHERE id BETWEEN 930001 AND 930006",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+
+    let code_hash = "0x9300019300019300019300019300019300019300019300019300019300019300";
+    sqlx::query(
+        "INSERT INTO contracts (id, hash_type, name, description, verified, deprecated, \
+         ckb_transactions_count, referring_cells_count, total_referring_cells_capacity, \
+         addresses_count, type_hash, data_hash, deployed_cell_output_id, is_type_script, \
+         is_lock_script, deployed_block_timestamp, contract_cell_id, created_at, updated_at) \
+         VALUES (930001, 'type', 'Pagination Test', 'test', true, false, 5, 0, 0, 0, \
+                 decode('9300019300019300019300019300019300019300019300019300019300019300','hex'), \
+                 decode('9300029300029300029300029300029300029300029300029300029300029300','hex'), \
+                 930001, true, false, 1700000000000, 930001, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Two distinct contract_cell_ids mapped to the same deployed_cell_output_id.
+    sqlx::query(
+        "INSERT INTO cell_deps_out_points (id, tx_hash, cell_index, deployed_cell_output_id, contract_cell_id, created_at, updated_at) \
+         VALUES (930001, decode('9300019300019300019300019300019300019300019300019300019300019300','hex'), 0, 930001, 930001, now(), now()), \
+                (930002, decode('9300019300019300019300019300019300019300019300019300019300019300','hex'), 1, 930001, 930002, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // 5 committed transactions (blocks 101..105) + 1 pending (block_number IS NULL)
+    for (id, bn, ti, status) in [
+        (930001i64, Some(101i64), Some(0i32), 2i16),
+        (930002, Some(102), Some(0), 2),
+        (930003, Some(103), Some(0), 2),
+        (930004, Some(104), Some(0), 2),
+        (930005, Some(105), Some(1), 2),
+        (930006, None, None, 0),
+    ] {
+        let h = format!("{id:064x}");
+        sqlx::query(
+            "INSERT INTO ckb_transactions (id, tx_hash, block_id, block_number, block_timestamp, \
+             tx_status, version, is_cellbase, transaction_fee, live_cell_changes, capacity_involved, \
+             bytes, cycles, tx_index) \
+             VALUES ($1, decode($2,'hex'), 1, $3, 1700000000000, $4, 0, false, 1000, 0, 10000000000, 200, 500, $5)",
+        )
+        .bind(id)
+        .bind(h)
+        .bind(bn)
+        .bind(status)
+        .bind(ti)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Interleave the 5 committed rows across contract_cell_id 930001 & 930002; only 2 have is_used = true.
+    for (cd_id, tx_id, cc_id, bn, ti, is_used) in [
+        (930001i64, 930001i64, 930001i64, Some(101i64), Some(0i32), false),
+        (930002, 930002, 930002, Some(102), Some(0), true),
+        (930003, 930003, 930001, Some(103), Some(0), false),
+        (930004, 930004, 930002, Some(104), Some(0), true),
+        (930005, 930005, 930001, Some(105), Some(1), false),
+        (930006, 930006, 930001, None, None, true),
+    ] {
+        sqlx::query(
+            "INSERT INTO cell_dependencies (id, ckb_transaction_id, contract_cell_id, dep_type, block_number, tx_index, is_used) \
+             VALUES ($1, $2, $3, 0, $4, $5, $6)",
+        )
+        .bind(cd_id)
+        .bind(tx_id)
+        .bind(cc_id)
+        .bind(bn)
+        .bind(ti)
+        .bind(is_used)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Cap query_default_limit = 4 to exercise all three branches (two-step, full-limit, past-limit).
+    let mut state_cap4 = AppState::for_tests(Some(pool.clone()));
+    state_cap4.cfg.query_default_limit = 4;
+    let app_cap4 = build_router(state_cap4);
+
+    // 1) page=1, page_size=2 (offset+per=2 < limit=4, full page -> Index-Only count capped at 4)
+    let r = app_cap4
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/ckb_transactions?code_hash={code_hash}&hash_type=type&restrict=false&page=1&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 4);
+    let hashes: Vec<&str> = v["data"]["ckb_transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tx_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hashes,
+        vec![format!("0x{:064x}", 930005u64), format!("0x{:064x}", 930004u64)]
+    );
+
+    // 2) page=2, page_size=2 (offset+per=4 == limit=4 -> single-query branch)
+    let r = app_cap4
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/ckb_transactions?code_hash={code_hash}&hash_type=type&restrict=false&page=2&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 4);
+    let hashes: Vec<&str> = v["data"]["ckb_transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tx_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hashes,
+        vec![format!("0x{:064x}", 930003u64), format!("0x{:064x}", 930002u64)]
+    );
+
+    // 3) page=3, page_size=2 (offset=4 >= limit=4 -> count-only Index-Only branch, empty page)
+    let r = app_cap4
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/ckb_transactions?code_hash={code_hash}&hash_type=type&restrict=false&page=3&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 4);
+    assert!(v["data"]["ckb_transactions"].as_array().unwrap().is_empty());
+
+    // 4) restrict=true (only 2 committed rows have is_used = true)
+    let r = app_cap4
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/ckb_transactions?code_hash={code_hash}&hash_type=type&restrict=true&page=1&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 2);
+    let hashes: Vec<&str> = v["data"]["ckb_transactions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["tx_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hashes,
+        vec![format!("0x{:064x}", 930004u64), format!("0x{:064x}", 930002u64)]
+    );
+
+    // 5) Small result set under higher limit (limit=10, fetch_limit=6 > 5 committed rows -> skips count query)
+    let mut state_cap10 = AppState::for_tests(Some(pool.clone()));
+    state_cap10.cfg.query_default_limit = 10;
+    let app_cap10 = build_router(state_cap10);
+    let r = app_cap10
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/ckb_transactions?code_hash={code_hash}&hash_type=type&restrict=false&page=1&page_size=6"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 5);
+    assert_eq!(v["data"]["ckb_transactions"].as_array().unwrap().len(), 5);
+
+    for q in [
+        "DELETE FROM cell_dependencies WHERE id BETWEEN 930001 AND 930010",
+        "DELETE FROM cell_deps_out_points WHERE id BETWEEN 930001 AND 930002",
+        "DELETE FROM contracts WHERE id = 930001",
+        "DELETE FROM ckb_transactions WHERE id BETWEEN 930001 AND 930006",
+    ] {
+        let _ = sqlx::query(q).execute(&pool).await;
+    }
+}
