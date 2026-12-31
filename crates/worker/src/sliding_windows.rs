@@ -338,6 +338,14 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
         sqlx::query("SET LOCAL work_mem = '128MB'")
             .execute(&mut *tx)
             .await?;
+        // Every contract in `mega_type_cids` has >1,000 `type_scripts` rows (high MCV skew).
+        // Because `target.code_hash` comes from `UNNEST(...)`, PostgreSQL cannot consult MCV stats
+        // and may pick a Nested Loop over `cell_outputs_live_type_script_id_idx` / `type_scripts_pkey`,
+        // causing 35x cold-cache degradation (1.59s warm -> 55.52s cold on Testnet).
+        // `SET LOCAL enable_nestloop = off` forces a Parallel Hash Join for this single query only.
+        sqlx::query("SET LOCAL enable_nestloop = off")
+            .execute(&mut *tx)
+            .await?;
         let rows = sqlx::query(
             "SELECT target.cid, COUNT(DISTINCT co.address_id)::bigint AS cnt \
              FROM UNNEST($1::bigint[], $2::bytea[]) AS target(cid, code_hash) \
