@@ -337,15 +337,43 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
                 .map(|h| lock_addr_counts.get(h).copied().unwrap_or(0))
                 .sum()
         } else if entry.is_type {
-            sqlx::query_scalar(
-                "SELECT COUNT(DISTINCT co.address_id)::bigint \
-                 FROM cell_outputs co \
-                 JOIN type_scripts ts ON ts.id = co.type_script_id \
-                 WHERE co.status = 0 AND ts.code_hash = ANY($1)",
+            // Two-stage probe via `index_type_scripts_on_code_hash_and_hash_type_and_args`:
+            // for contracts with <= 1,000 `type_scripts` (e.g. Nervos DAO, sUDT, mNFT, unique cell),
+            // query `cell_outputs_live_type_script_id_idx` directly without joining `type_scripts`,
+            // preventing generic-plan full scans of `cell_outputs_live` (9.45s on Testnet).
+            const SMALL_TYPE_SCRIPTS_LIMIT: i64 = 1000;
+            let type_script_ids: Vec<i64> = sqlx::query_scalar(
+                "SELECT id FROM type_scripts WHERE code_hash = ANY($1) LIMIT $2",
             )
             .bind(&entry.raw_hashes)
-            .fetch_one(pool)
-            .await?
+            .bind(SMALL_TYPE_SCRIPTS_LIMIT + 1)
+            .fetch_all(pool)
+            .await?;
+
+            if type_script_ids.is_empty() {
+                0
+            } else if (type_script_ids.len() as i64) <= SMALL_TYPE_SCRIPTS_LIMIT {
+                sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT co.address_id)::bigint \
+                     FROM cell_outputs co \
+                     WHERE co.status = 0 AND co.type_script_id = ANY($1)",
+                )
+                .bind(&type_script_ids)
+                .fetch_one(pool)
+                .await?
+            } else {
+                sqlx::query_scalar(
+                    "SELECT COUNT(DISTINCT co.address_id)::bigint \
+                     FROM cell_outputs co \
+                     JOIN type_scripts ts ON ts.id = co.type_script_id \
+                     WHERE co.status = 0 \
+                       AND co.type_script_id IS NOT NULL \
+                       AND ts.code_hash = ANY($1)",
+                )
+                .bind(&entry.raw_hashes)
+                .fetch_one(pool)
+                .await?
+            }
         } else {
             0
         };
