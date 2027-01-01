@@ -339,10 +339,11 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
             .execute(&mut *tx)
             .await?;
         // Every contract in `mega_type_cids` has >1,000 `type_scripts` rows (high MCV skew).
-        // Because `target.code_hash` comes from `UNNEST(...)`, PostgreSQL cannot consult MCV stats
-        // and may pick a Nested Loop over `cell_outputs_live_type_script_id_idx` / `type_scripts_pkey`,
-        // causing 35x cold-cache degradation (1.59s warm -> 55.52s cold on Testnet).
-        // `SET LOCAL enable_nestloop = off` forces a Parallel Hash Join for this single query only.
+        // `SET LOCAL enable_nestloop = off` prevents Nested Loop cold-cache random I/O into
+        // `cell_outputs_live` (55.52s cold on Testnet), while `AND ts.code_hash = ANY($2)`
+        // lets PostgreSQL push the 9 code_hashes into `Bitmap Index Scan` on
+        // `index_type_scripts_on_code_hash_and_hash_type_and_args` instead of Seq Scanning
+        // all of `type_scripts` (which caused 22.24s warm / 65.41s cold without the predicate).
         sqlx::query("SET LOCAL enable_nestloop = off")
             .execute(&mut *tx)
             .await?;
@@ -353,6 +354,7 @@ pub async fn refresh_contracts_stats(pool: &PgPool) -> Result<usize> {
              JOIN cell_outputs co ON co.type_script_id = ts.id \
              WHERE co.status = 0 \
                AND co.type_script_id IS NOT NULL \
+               AND ts.code_hash = ANY($2) \
              GROUP BY target.cid",
         )
         .bind(&mega_type_cids)
