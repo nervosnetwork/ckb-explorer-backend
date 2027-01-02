@@ -2510,3 +2510,139 @@ async fn pg_referring_cells_two_step_cap_and_ordering() {
 
     cleanup(pool).await;
 }
+
+/// Regression test for `/api/v1/udt_transactions/:id` index-only count, ordering, and error handling.
+#[tokio::test]
+#[ignore]
+async fn pg_udt_transactions_pagination_and_error_handling() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect pg");
+
+    let cleanup = |pool: sqlx::PgPool| async move {
+        for q in [
+            "DELETE FROM udt_transactions WHERE udt_id = 960001",
+            "DELETE FROM ckb_transactions WHERE id BETWEEN 960001 AND 960004",
+            "DELETE FROM udts WHERE id = 960001",
+        ] {
+            let _ = sqlx::query(q).execute(&pool).await;
+        }
+    };
+    cleanup(pool.clone()).await;
+
+    let udt_th = format!("0x{:064x}", 960001u64);
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, full_name, symbol, decimal, udt_type, published, block_timestamp, created_at, updated_at) \
+         VALUES (960001, $1, 'FastUdt', 'FUDT', 8, 5, true, 1700000000000, now(), now())",
+    )
+    .bind(&udt_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    for (txid, bts, tx_idx) in [
+        (960001i64, 1700000100000i64, 0i32),
+        (960002i64, 1700000200000i64, 1i32),
+        (960003i64, 1700000200000i64, 3i32),
+        (960004i64, 1700000300000i64, 0i32),
+    ] {
+        let th_bytes = hex::decode(format!("{:064x}", txid as u64)).unwrap();
+        sqlx::query(
+            "INSERT INTO ckb_transactions (id, tx_hash, tx_status, block_id, block_number, block_timestamp, tx_index, created_at, updated_at) \
+             VALUES ($1, $2, 2, 1, 960001, $3, $4, now(), now())",
+        )
+        .bind(txid)
+        .bind(&th_bytes)
+        .bind(bts)
+        .bind(tx_idx)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES (960001, $1)")
+            .bind(txid)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let app = build_router(AppState::for_tests(Some(pool.clone())));
+
+    // Page 1 (2 rows): 960004, 960003
+    let r1 = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/udt_transactions/{udt_th}?page=1&page_size=2"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    let v1_body = j(r1).await;
+    assert_eq!(v1_body["meta"]["total"], 4);
+    let hashes1: Vec<&str> = v1_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["attributes"]["transaction_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        hashes1,
+        vec![format!("0x{:064x}", 960004u64), format!("0x{:064x}", 960003u64)]
+    );
+
+    // Page 3 (offset >= total -> short-circuits cleanly with empty data and total=4)
+    let r3 = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/udt_transactions/{udt_th}?page=3&page_size=2"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let v3_body = j(r3).await;
+    assert_eq!(v3_body["meta"]["total"], 4);
+    assert!(v3_body["data"].as_array().unwrap().is_empty());
+
+    // Filtered by tx_hash
+    let target_tx = format!("0x{:064x}", 960002u64);
+    let rf = app
+        .oneshot(v1(&format!(
+            "/api/v1/udt_transactions/{udt_th}?tx_hash={target_tx}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(rf.status(), StatusCode::OK);
+    let vf = j(rf).await;
+    assert_eq!(vf["meta"]["total"], 1);
+    assert_eq!(vf["data"][0]["attributes"]["transaction_hash"], target_tx);
+
+    // DB error after find_udt returns 500 + no-cache (not 200 with empty data)
+    let single_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect single pg");
+    sqlx::query("CREATE TEMP TABLE udts AS SELECT * FROM public.udts WHERE id = 960001")
+        .execute(&single_pool)
+        .await
+        .unwrap();
+    sqlx::query("SET search_path = pg_temp")
+        .execute(&single_pool)
+        .await
+        .unwrap();
+    let partial_app = build_router(AppState::for_tests(Some(single_pool)));
+    let r_err = partial_app
+        .oneshot(v1(&format!(
+            "/api/v1/udt_transactions/{udt_th}?page=1&page_size=10"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        r_err.headers().get("cache-control").and_then(|h| h.to_str().ok()),
+        Some("no-cache")
+    );
+
+    cleanup(pool).await;
+}

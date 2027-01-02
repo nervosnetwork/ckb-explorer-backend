@@ -7159,13 +7159,17 @@ async fn udt_txs_show(
         return udt_err();
     };
     let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
+    let tx_hash_filter = q.get("tx_hash").filter(|v| !v.is_empty());
+    let addr_hash_filter = q.get("address_hash").filter(|v| !v.is_empty());
+    let has_filter = tx_hash_filter.is_some() || addr_hash_filter.is_some();
+
     let mut conds = vec!["ut.udt_id = $1".to_string(), "t.tx_status = 2".to_string()];
     let mut params: Vec<ckb_explorer_core::db::Bound> = vec![int(uid)];
     let mut extra_join = String::new();
     let mut distinct = "";
     let mut idx = 2usize;
 
-    if let Some(txh) = q.get("tx_hash").filter(|v| !v.is_empty()) {
+    if let Some(txh) = tx_hash_filter {
         if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
             return e(
                 1005,
@@ -7178,7 +7182,7 @@ async fn udt_txs_show(
         params.push(bytes_list(hash_bytea_variants(txh)));
         idx += 1;
     }
-    if let Some(ah) = q.get("address_hash").filter(|v| !v.is_empty()) {
+    if let Some(ah) = addr_hash_filter {
         let a = match find_address(&s, ah).await {
             Ok(a) => a,
             Err(r) => return r,
@@ -7189,18 +7193,110 @@ async fn udt_txs_show(
         params.push(int(aid));
         distinct = "DISTINCT ";
     }
-    let where_sql = conds.join(" AND ");
     let offset = (page - 1).max(0) * per;
-    let list_sql = format!(
-        "SELECT {distinct}t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql} ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"
-    );
-    let cnt_sql = format!(
-        "SELECT count({distinct}t.id) AS c FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql}"
-    );
-    let (rows, total) = tokio::join!(
-        all_bound(&s, &list_sql, &params),
-        count_bound(&s, &cnt_sql, &params),
-    );
+    const MEGA_UDT_TX_THRESHOLD: i64 = 2_000;
+
+    let (rows, total) = if !has_filter {
+        // Unfiltered path: `udt_transactions` only stores committed txs and has composite
+        // PK `(udt_id, ckb_transaction_id)`. Count via pure Index-Only Scan (~5ms vs 4.4s
+        // joining `ckb_transactions_committed`), then:
+        // - For mega UDTs (> 2,000 txs, e.g. 304k-tx tBtc which previously timed out at 15s),
+        //   slice `per` IDs via Index-Only Scan Backward on `pk` and PK-join just those rows.
+        // - For smaller UDTs (<= 2,000 txs), suppress `ckb_transactions_committed_block_timestamp_id_idx`
+        //   with `(t.block_timestamp + 0)` so PG never walks millions of non-UDT transactions.
+        let p_uid = [int(uid)];
+        let Some(total) = count_bound_opt(
+            &s,
+            "SELECT count(*) AS c FROM udt_transactions WHERE udt_id = $1",
+            &p_uid,
+        )
+        .await
+        else {
+            tracing::warn!(udt_id = uid, "udt_transactions count query failed (not caching)");
+            return e(
+                500,
+                "Internal Server Error",
+                "Failed to query UDT transactions",
+                500,
+            );
+        };
+        if total == 0 || offset >= total {
+            (vec![], total)
+        } else {
+            let p_page = [int(uid), int(per), int(offset)];
+            let list_res = if total > MEGA_UDT_TX_THRESHOLD {
+                try_all_bound(
+                    &s,
+                    "WITH page_ids AS MATERIALIZED ( \
+                        SELECT ut.ckb_transaction_id \
+                        FROM udt_transactions ut \
+                        WHERE ut.udt_id = $1 \
+                        ORDER BY ut.ckb_transaction_id DESC \
+                        LIMIT $2 OFFSET $3 \
+                     ) \
+                     SELECT t.* \
+                     FROM page_ids p \
+                     JOIN ckb_transactions t ON t.id = p.ckb_transaction_id AND t.tx_status = 2 \
+                     ORDER BY (t.block_timestamp + 0) DESC NULLS LAST, t.tx_index DESC",
+                    &p_page,
+                )
+                .await
+            } else {
+                try_all_bound(
+                    &s,
+                    "SELECT t.* \
+                     FROM ckb_transactions t \
+                     JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id \
+                     WHERE ut.udt_id = $1 AND t.tx_status = 2 \
+                     ORDER BY (t.block_timestamp + 0) DESC NULLS LAST, t.tx_index DESC \
+                     LIMIT $2 OFFSET $3",
+                    &p_page,
+                )
+                .await
+            };
+            match list_res {
+                Ok(rows) => (rows, total),
+                Err(err) => {
+                    tracing::warn!(udt_id = uid, error = %err, "udt_transactions list query failed (not caching)");
+                    return e(
+                        500,
+                        "Internal Server Error",
+                        "Failed to query UDT transactions",
+                        500,
+                    );
+                }
+            }
+        }
+    } else {
+        let where_sql = conds.join(" AND ");
+        let list_sql = format!(
+            "SELECT {distinct}t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql} ORDER BY (t.block_timestamp + 0) DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"
+        );
+        let cnt_sql = format!(
+            "SELECT count({distinct}t.id) AS c FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id{extra_join} WHERE {where_sql}"
+        );
+        let (rows_res, total_opt) = tokio::join!(
+            try_all_bound(&s, &list_sql, &params),
+            count_bound_opt(&s, &cnt_sql, &params),
+        );
+        match (rows_res, total_opt) {
+            (Ok(rows), Some(total)) => (rows, total),
+            (rows_res, total_opt) => {
+                tracing::warn!(
+                    udt_id = uid,
+                    rows_ok = rows_res.is_ok(),
+                    total_ok = total_opt.is_some(),
+                    "filtered udt_transactions query failed (not caching)"
+                );
+                return e(
+                    500,
+                    "Internal Server Error",
+                    "Failed to query UDT transactions",
+                    500,
+                );
+            }
+        }
+    };
     with_cache_control(txs_json(&s, rows, page, per, total).await, CC)
 }
 async fn udt_verification_update(
