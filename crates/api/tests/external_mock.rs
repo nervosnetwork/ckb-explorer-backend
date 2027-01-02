@@ -265,4 +265,63 @@ async fn external_clients_via_mock_servers() {
             "en".to_string()
         )]
     );
+
+    // #53-8: POST /api/v2/das_accounts must NOT negative-cache transient DAS upstream failures
+    let das_flaky = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/reverse/record"))
+        .respond_with(ResponseTemplate::new(500).set_body_string("upstream error"))
+        .up_to_n_times(1)
+        .mount(&das_flaky)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/reverse/record"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(json!({"err_no": 0, "data": {"account": "recovered.bit"}})),
+        )
+        .mount(&das_flaky)
+        .await;
+    let mut flaky_state = AppState::for_tests(None);
+    flaky_state.das = Arc::new(HttpExternal::with_url(das_flaky.uri()));
+    let flaky_app = build_router(flaky_state);
+    let flaky_addr = {
+        let mut payload: Vec<u8> = vec![0x00, 0x02];
+        payload.extend_from_slice(&[0x44u8; 32]);
+        payload.push(0x05);
+        payload.extend_from_slice(&[0x55u8; 20]);
+        payload.extend_from_slice(&[0x66u8; 20]);
+        ckb_explorer_core::external::bech32_encode("ckb", &payload).unwrap()
+    };
+    let r1 = flaky_app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/das_accounts")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"addresses": [flaky_addr.clone()]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+    assert_eq!(j(r1).await[&flaky_addr], serde_json::Value::Null);
+    let r2 = flaky_app
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/v2/das_accounts")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"addresses": [flaky_addr.clone()]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    assert_eq!(j(r2).await[&flaky_addr], "recovered.bit");
 }

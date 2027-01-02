@@ -78,17 +78,24 @@ async fn das_query(State(s): State<AppState>, Json(body): Json<Value>) -> Respon
             );
             continue;
         }
-        let name = s.das.query_account(a).await.unwrap_or(Value::Null);
-        let name_str = name.as_str().unwrap_or("").to_string();
-        s.cache.set(a, &name_str, 3600).await;
-        out.insert(
-            a.clone(),
-            if name_str.is_empty() {
-                Value::Null
-            } else {
-                Value::String(name_str)
-            },
-        );
+        match s.das.query_account(a).await {
+            Ok(name) => {
+                let name_str = name.as_str().unwrap_or("").to_string();
+                s.cache.set(a, &name_str, 3600).await;
+                out.insert(
+                    a.clone(),
+                    if name_str.is_empty() {
+                        Value::Null
+                    } else {
+                        Value::String(name_str)
+                    },
+                );
+            }
+            Err(err) => {
+                tracing::warn!(address = %a, error = %err, "das_accounts lookup failed (not caching)");
+                out.insert(a.clone(), Value::Null);
+            }
+        }
     }
     json(Value::Object(out))
 }
@@ -262,7 +269,7 @@ async fn fiber_node_item(s: &AppState, r: &Map<String, Value>, include_open_coun
         Value::String(
             cap_row
                 .as_ref()
-                .map(|x| get_str(x, "c"))
+                .map(|x| trim_decimal_str(&get_str(x, "c")))
                 .unwrap_or_else(|| "0".into()),
         ),
     );
@@ -3213,10 +3220,45 @@ async fn cota_classes(State(s): State<AppState>, Query(q): Query<Q>) -> Response
 }
 async fn cota_tokens(
     State(s): State<AppState>,
-    Path(_cid): Path<String>,
+    Path(cid): Path<String>,
     Query(q): Query<Q>,
 ) -> Response {
-    generic_list(&s, &q, "token_items", "id", "").await
+    let (page, per) = match pagination(&q) {
+        Ok(v) => v,
+        Err(e) => return err(e),
+    };
+    let Some(coll) = find_token_collection(&s, &cid).await else {
+        return notfound();
+    };
+    let coll_id: i64 = get_str(&coll, "id").parse().unwrap_or(-1);
+    let offset = (page - 1).max(0) * per;
+    let p_list = [int(coll_id), int(per), int(offset)];
+    let p_cnt = [int(coll_id)];
+    let (rows, total) = tokio::join!(
+        all_bound(
+            &s,
+            "SELECT * FROM token_items WHERE collection_id = $1 ORDER BY id DESC LIMIT $2 OFFSET $3",
+            &p_list,
+        ),
+        count_bound(
+            &s,
+            "SELECT count(*) AS c FROM token_items WHERE collection_id = $1",
+            &p_cnt,
+        ),
+    );
+    let items: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let mut v = generic_v2(r);
+            if let (Some(obj), Some(raw_status)) = (v.as_object_mut(), r.get("status")) {
+                if let Some(mapped) = enum_name("token_item_status", raw_status) {
+                    obj.insert("status".into(), mapped);
+                }
+            }
+            v
+        })
+        .collect();
+    json(v2_list(items, total, per))
 }
 async fn cota_token_claimed(
     State(s): State<AppState>,
@@ -4492,10 +4534,26 @@ async fn script_cells(s: AppState, q: Q, deployed: bool) -> Response {
         );
         let p1 = [int_list(&ids)];
         let p2 = [int_list(&ids)];
-        let (rows, total) = tokio::join!(
-            all_bound(&s, &list_sql, &p1),
-            count_bound(&s, "SELECT count(*) AS c FROM cell_outputs WHERE id = ANY($1)", &p2),
+        let (rows_res, total_opt) = tokio::join!(
+            try_all_bound(&s, &list_sql, &p1),
+            count_bound_opt(&s, "SELECT count(*) AS c FROM cell_outputs WHERE id = ANY($1)", &p2),
         );
+        let (rows, total) = match (rows_res, total_opt) {
+            (Ok(rows), Some(total)) => (rows, total),
+            (rows_res, total_opt) => {
+                tracing::warn!(
+                    rows_ok = rows_res.is_ok(),
+                    total_ok = total_opt.is_some(),
+                    "scripts/deployed_cells query failed (not caching)"
+                );
+                return e2(
+                    500,
+                    "Internal Server Error",
+                    "Failed to query deployed cells",
+                    500,
+                );
+            }
+        };
         let resp = json(
             serde_json::json!({"data": {"deployed_cells": rows.iter().map(cell_pick).collect::<Vec<_>>(), "meta": {"total": total, "page_size": per}}}),
         );
@@ -4616,11 +4674,26 @@ async fn script_cells(s: AppState, q: Q, deployed: bool) -> Response {
         );
         let cnt_sql = format!("SELECT count(*) AS c FROM ({base}) sub");
         let p2 = params.clone();
-        let (rows, total) = tokio::join!(
-            all_bound(&s, &list_sql, &params),
-            count_bound(&s, &cnt_sql, &p2),
+        let (rows_res, total_opt) = tokio::join!(
+            try_all_bound(&s, &list_sql, &params),
+            count_bound_opt(&s, &cnt_sql, &p2),
         );
-        (rows, total)
+        match (rows_res, total_opt) {
+            (Ok(rows), Some(total)) => (rows, total),
+            (rows_res, total_opt) => {
+                tracing::warn!(
+                    rows_ok = rows_res.is_ok(),
+                    total_ok = total_opt.is_some(),
+                    "scripts/referring_cells query failed (not caching)"
+                );
+                return e2(
+                    500,
+                    "Internal Server Error",
+                    "Failed to query referring cells",
+                    500,
+                );
+            }
+        }
     };
     let resp = json(
         serde_json::json!({"data": {"referring_cells": rows.iter().map(cell_pick).collect::<Vec<_>>(), "meta": {"total": total, "page_size": per}}}),
@@ -4946,44 +5019,42 @@ async fn fiber_node_x(s: AppState, id: String, q: Q, kind: &str) -> Response {
         }
     }
     if let Some(th) = q.get("type_hash").filter(|v| !v.is_empty()) {
+        let min_val = q
+            .get("min_token_amount")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<u128>().ok());
+        let max_val = q
+            .get("max_token_amount")
+            .filter(|v| !v.is_empty())
+            .and_then(|v| v.parse::<u128>().ok());
         if th == "0x0" {
             conds.push("fgc.udt_id IS NULL".to_string());
-            if let Some(min_a) = q.get("min_token_amount").filter(|v| !v.is_empty()) {
-                if let Ok(v) = min_a.parse::<i64>() {
-                    conds.push(format!("fgc.capacity >= ${idx}"));
-                    params.push(int(v));
-                    idx += 1;
-                }
+            if let Some(v) = min_val {
+                conds.push(format!("fgc.capacity >= ${idx}::numeric"));
+                params.push(txt(&v.to_string()));
+                idx += 1;
             }
-            if let Some(max_a) = q.get("max_token_amount").filter(|v| !v.is_empty()) {
-                if let Ok(v) = max_a.parse::<i64>() {
-                    conds.push(format!("fgc.capacity <= ${idx}"));
-                    params.push(int(v));
-                    idx += 1;
-                }
+            if let Some(v) = max_val {
+                conds.push(format!("fgc.capacity <= ${idx}::numeric"));
+                params.push(txt(&v.to_string()));
+                idx += 1;
             }
         } else {
             joins.push_str(" JOIN udts u ON u.id = fgc.udt_id");
             conds.push(format!("u.type_hash = ${idx}"));
             params.push(txt(th));
             idx += 1;
-            let has_min = q.get("min_token_amount").filter(|v| !v.is_empty()).is_some();
-            let has_max = q.get("max_token_amount").filter(|v| !v.is_empty()).is_some();
-            if has_min || has_max {
+            if min_val.is_some() || max_val.is_some() {
                 joins.push_str(" JOIN cell_outputs fco ON fco.id = fgc.cell_output_id");
-                if let Some(min_a) = q.get("min_token_amount").filter(|v| !v.is_empty()) {
-                    if let Ok(v) = min_a.parse::<i64>() {
-                        conds.push(format!("fco.udt_amount >= ${idx}"));
-                        params.push(int(v));
-                        idx += 1;
-                    }
+                if let Some(v) = min_val {
+                    conds.push(format!("fco.udt_amount >= ${idx}::numeric"));
+                    params.push(txt(&v.to_string()));
+                    idx += 1;
                 }
-                if let Some(max_a) = q.get("max_token_amount").filter(|v| !v.is_empty()) {
-                    if let Ok(v) = max_a.parse::<i64>() {
-                        conds.push(format!("fco.udt_amount <= ${idx}"));
-                        params.push(int(v));
-                        idx += 1;
-                    }
+                if let Some(v) = max_val {
+                    conds.push(format!("fco.udt_amount <= ${idx}::numeric"));
+                    params.push(txt(&v.to_string()));
+                    idx += 1;
                 }
             }
         }
@@ -5226,7 +5297,10 @@ async fn fiber_channels_index(State(s): State<AppState>, Query(q): Query<Q>) -> 
                 "fee_rate_of_node2".into(),
                 Value::String(get_str(r, "fee_rate_of_node2")),
             );
-            o.insert("capacity".into(), Value::String(get_str(r, "capacity")));
+            o.insert(
+                "capacity".into(),
+                Value::String(trim_decimal_str(&get_str(r, "capacity"))),
+            );
             o.insert(
                 "udt_cfg_info".into(),
                 udt_cfg_infos.get(&ch_id).cloned().unwrap_or(Value::Null),
