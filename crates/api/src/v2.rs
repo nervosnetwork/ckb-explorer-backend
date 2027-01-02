@@ -4666,32 +4666,52 @@ async fn script_cells(s: AppState, q: Q, deployed: bool) -> Response {
             let _ = idx;
         }
         let where_sql = top_conds.join(" AND ");
-        let base = format!(
-            "SELECT co.* FROM cell_outputs_live co{joins} WHERE {where_sql} ORDER BY co.block_timestamp DESC, co.cell_index DESC LIMIT {limit}"
+        // Two-step capped lookup:
+        // 1) Count up to `limit + 1` WITHOUT `ORDER BY` so PG uses an Index-Only Scan on
+        //    `cell_outputs_live_{lock,type}_script_id_idx` (~2ms) instead of walking all
+        //    millions of live cells backwards by `block_timestamp DESC` on rare scripts
+        //    (e.g., zero-lock has 475 live cells, which previously timed out at 15s cold).
+        // 2) If `probe_cnt <= limit` (rare script), suppress `block_timestamp` index ordering
+        //    with `(co.block_timestamp + 0)` so PG fetches and sorts only the <=500 matching
+        //    rows. If `probe_cnt > limit` (common script like secp256k1), let PG walk
+        //    `block_timestamp DESC` stopping after just `offset + eff_per` rows.
+        let probe_limit = limit.saturating_add(1);
+        let probe_sql = format!(
+            "SELECT count(*) AS c FROM (SELECT 1 FROM cell_outputs_live co{joins} WHERE {where_sql} LIMIT {probe_limit}) sub"
         );
-        let list_sql = format!(
-            "SELECT * FROM ({base}) sub ORDER BY block_timestamp DESC, cell_index DESC LIMIT {per} OFFSET {offset}"
-        );
-        let cnt_sql = format!("SELECT count(*) AS c FROM ({base}) sub");
-        let p2 = params.clone();
-        let (rows_res, total_opt) = tokio::join!(
-            try_all_bound(&s, &list_sql, &params),
-            count_bound_opt(&s, &cnt_sql, &p2),
-        );
-        match (rows_res, total_opt) {
-            (Ok(rows), Some(total)) => (rows, total),
-            (rows_res, total_opt) => {
-                tracing::warn!(
-                    rows_ok = rows_res.is_ok(),
-                    total_ok = total_opt.is_some(),
-                    "scripts/referring_cells query failed (not caching)"
-                );
-                return e2(
-                    500,
-                    "Internal Server Error",
-                    "Failed to query referring cells",
-                    500,
-                );
+        let Some(probe_cnt) = count_bound_opt(&s, &probe_sql, &params).await else {
+            tracing::warn!("scripts/referring_cells count probe failed (not caching)");
+            return e2(
+                500,
+                "Internal Server Error",
+                "Failed to query referring cells",
+                500,
+            );
+        };
+        let total = probe_cnt.min(limit);
+        if total == 0 || offset >= total {
+            (vec![], total)
+        } else {
+            let eff_per = per.min(total - offset);
+            let order_expr = if probe_cnt <= limit {
+                "(co.block_timestamp + 0) DESC, co.cell_index DESC"
+            } else {
+                "co.block_timestamp DESC, co.cell_index DESC"
+            };
+            let list_sql = format!(
+                "SELECT co.* FROM cell_outputs_live co{joins} WHERE {where_sql} ORDER BY {order_expr} LIMIT {eff_per} OFFSET {offset}"
+            );
+            match try_all_bound(&s, &list_sql, &params).await {
+                Ok(rows) => (rows, total),
+                Err(err) => {
+                    tracing::warn!(error = %err, "scripts/referring_cells list query failed (not caching)");
+                    return e2(
+                        500,
+                        "Internal Server Error",
+                        "Failed to query referring cells",
+                        500,
+                    );
+                }
             }
         }
     };
