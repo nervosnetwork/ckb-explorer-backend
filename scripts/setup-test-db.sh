@@ -13,5 +13,6 @@ if [ ! -d "$PGDATA" ]; then "$INITDB" -D "$PGDATA" -U postgres --auth=trust >/de
 psql -h /tmp -p "$PORT" -U postgres -qc "SELECT 1 FROM pg_database WHERE datname='ckb_explorer_test'" | grep -q 1 || \
   psql -h /tmp -p "$PORT" -U postgres -c "create database ckb_explorer_test" >/dev/null
 psql -h /tmp -p "$PORT" -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f "$ROOT/../ckb-explorer/db/structure.sql"
+psql -h /tmp -p "$PORT" -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f "$ROOT/scripts/quantum-statistics.sql"
 psql -h /tmp -p "$PORT" -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f "$ROOT/tests/parity/seed.sql"
 echo "TEST_DATABASE_URL=postgres://postgres@127.0.0.1:$PORT/ckb_explorer_test?host=/tmp"

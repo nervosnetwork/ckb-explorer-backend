@@ -69,12 +69,14 @@ jobs:
             psql -h 127.0.0.1 -U postgres -d postgres -v ON_ERROR_STOP=1 -c "CREATE DATABASE $db;"
             psql -h 127.0.0.1 -U postgres -d "$db" -v ON_ERROR_STOP=1 -q -f _ref_schema/db/structure.sql
           done
+          psql -h 127.0.0.1 -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f scripts/quantum-statistics.sql
           psql -h 127.0.0.1 -U postgres -d ckb_explorer_test -v ON_ERROR_STOP=1 -q -f tests/parity/seed.sql
 
       - name: Run API PostgreSQL integration tests
         env:
           TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/ckb_explorer_test
         run: |
+          cargo test -p ckb-explorer-api --test quantum -- --ignored
           cargo test -p ckb-explorer-api --test pg_contract -- --ignored
           cargo test -p ckb-explorer-api --test pg_all_routes -- --ignored
 

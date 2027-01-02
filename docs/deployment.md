@@ -1,9 +1,9 @@
 # Deployment Guide
 
 This guide covers deploying the Rust API (`ckb-explorer-rust api`) next to the
-existing Rails service for shadow comparison, and later cutover. No database
-migration is required: the Rust service reads/writes the **same PostgreSQL
-schema** (`db/structure.sql` of the Rails repo) and the same Redis instance.
+existing Rails service for shadow comparison, and later cutover. Both read and
+write the shared PostgreSQL schema and Redis instance. For installations without
+the Rails #2964 table, [create it before serving quantum history](#quantum-adoption).
 
 ## Architecture during shadow deployment
 
@@ -153,6 +153,63 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now ckb-explorer-rust
 sudo journalctl -u ckb-explorer-rust -f
 ```
+
+### Quantum adoption
+
+Use a separate database per network. Set `CKB_NET_MODE` to `mainnet` or
+`testnet` and use the matching `DATABASE_URL` for both the API and the worker.
+The job reads indexed blocks, cells and chart data from the existing Explorer
+database. The indexer and the producer of `daily_statistics` must keep running.
+
+From the repository root, apply the idempotent equivalent of the
+[Rails migration](https://github.com/nervosnetwork/ckb-explorer/blob/5474c0ed8d8252c24d97900a78be7ef293c734f4/db/migrate/20261210120000_create_quantum_statistics.rb)
+with a database owner account. Then run the backfill with the job account,
+which needs read access, write access to `quantum_statistics` and permission
+to use its ID sequence. The API can serve these endpoints with read access.
+
+```bash
+psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -1 -f scripts/quantum-statistics.sql
+ckb-explorer-rust quantum-backfill 90
+ckb-explorer-rust worker
+```
+
+`quantum-backfill [days]` rebuilds the last N completed UTC+8 days (default 30).
+It skips dates without a daily circulating supply or a fully indexed day. Each upsert uses a single
+database transaction and the date is unique. A cell spent exactly at midnight
+counts towards the previous day. A cell created at midnight counts from the new day.
+
+Configure the worker and API with the same Redis database (`REDIS_URL`) and
+`CKB_NET_MODE`. Start the worker first. Its `quantum_current` task runs at startup
+and every 10 minutes, even without API traffic. It reads the indexed tip, supply
+and live cells in one PostgreSQL snapshot and publishes the JSON response to
+`ckb_explorer_rust:quantum_stats/current/v3/<network>`. Without `REDIS_URL` the
+worker skips this task and logs a warning.
+
+The worker checks quantum history every 30 minutes in `daily_snapshots`,
+after daily supply generation and fork repair. Run one worker per network.
+No separate timer is needed. The first run fills gaps from the earliest snapshot
+or the last 30 days, whichever covers more time. Later runs also recompute dates
+affected by changes in supply or newer `forked_events`. Missing supply and days
+beyond the indexed tip are retried on the next pass. Use `quantum-backfill` to
+force a rebuild even when the source supply has not changed.
+
+Verify the three GET endpoints under `/api/v2/quantum_stats` on each network.
+
+- The current response includes the indexed block number and a timestamp.
+  The API only reads Redis. A failed refresh or an empty block table leaves
+  the last successful value in place until its 30-minute TTL expires. If the
+  key is missing or Redis cannot be read, the endpoint returns HTTP 503.
+- `/history?range=30d` returns ascending daily snapshots, cached for five
+  minutes. The server cache key changes when backfills update the rows.
+- `/address/{address}` checks that network's address and reads live cells
+  directly. Its DAO deposit excludes withdrawing cells. Both phases contribute
+  to adoption. Only distinct addresses with positive capacity count.
+
+Amounts are decimal strings in shannons and the ratio is a fraction rounded
+to 12 decimal places. For comparison with the Rails PR use the parity runner
+with `--cases tests/parity/quantum-cases.txt`. The contract test in
+`crates/api/tests/quantum.rs` also covers the current response, whose timestamp
+depends on when the cache was populated.
 
 ## 5. Run the diff sidecar
 

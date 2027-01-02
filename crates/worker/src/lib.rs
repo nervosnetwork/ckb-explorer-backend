@@ -4,6 +4,7 @@ pub mod daily_snapshots;
 pub mod dao_metrics;
 pub mod fiber;
 pub mod periodic_stats;
+pub mod quantum;
 pub mod sliding_windows;
 pub mod ssri;
 pub mod watermarks;
@@ -414,6 +415,13 @@ pub async fn run_worker() -> Result<()> {
                 let cfg = cfg.clone();
                 async move {
                     let ds = run_daily_statistics_and_fork_repair(&p, &cfg).await?;
+                    // A missing quantum migration must not block UDT or RGB++ snapshots.
+                    let today = ckb_explorer_core::quantum::today();
+                    match quantum::sync(&p, &cfg.net_mode, today, None).await {
+                        Ok(0) => {}
+                        Ok(saved) => tracing::info!(saved, "quantum snapshots completed"),
+                        Err(err) => tracing::error!(error = ?err, "quantum snapshots failed"),
+                    }
                     let uh = run_udt_hourly_statistics(&p).await?;
                     let rg = run_rgbpp_assets_statistics(&p).await?;
                     if ds > 0 || uh > 0 || rg > 0 {
@@ -428,6 +436,35 @@ pub async fn run_worker() -> Result<()> {
                 }
             },
         ));
+    }
+
+    // Current adoption is served exclusively from Redis. Warm it at startup.
+    if cfg
+        .redis_url
+        .as_deref()
+        .is_some_and(|url| !url.trim().is_empty())
+    {
+        let p = pool.clone();
+        let cfg = cfg.clone();
+        handles.push(spawn_periodic(
+            "quantum_current",
+            "quantum_current",
+            Duration::ZERO,
+            Duration::from_secs(quantum::CURRENT_INTERVAL_SECS),
+            shutdown_rx.clone(),
+            lock_pool.clone(),
+            Some(Arc::clone(&heavy_db_sem)),
+            move || {
+                let p = p.clone();
+                let cfg = cfg.clone();
+                async move {
+                    let cache = ckb_explorer_core::cache::Cache::connect(&cfg.redis_url).await?;
+                    quantum::refresh_current(&p, &cfg.net_mode, &cache).await
+                }
+            },
+        ));
+    } else {
+        tracing::warn!("quantum_current disabled: REDIS_URL is unset");
     }
 
     // --- Group B-8: UDT holder allocations (10m), Bitcoin stats (30m aligned to :00/:30), MatViews & StatisticInfo (1h/4h) ---

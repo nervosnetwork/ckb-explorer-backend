@@ -39,6 +39,19 @@ const ASCII_HEX_OR_BIN_BYTEA_COLS: &[&str] = &[
     "block_hash",
 ];
 
+/// Build the candidate `bytea` representations of a `0x`-prefixed hex hash for legacy
+/// non-`:ckb_hash` `bytea` columns (which store UTF-8 `"0x..."` in production Rails DBs
+/// and raw 32 bytes in some test fixtures).
+pub fn hash_bytea_variants(v: &str) -> Vec<Vec<u8>> {
+    let hex_part = v.strip_prefix("0x").unwrap_or(v);
+    let prefixed = format!("0x{hex_part}");
+    let mut out = vec![prefixed.into_bytes()];
+    if let Ok(raw) = hex::decode(hex_part) {
+        out.push(raw);
+    }
+    out
+}
+
 pub fn soft_delete_clause(table: &str, existing_where: &str) -> String {
     if !SOFT_DELETE_TABLES.contains(&table) {
         return existing_where.to_string();
