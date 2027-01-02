@@ -7,9 +7,26 @@ use ckb_explorer_syncer::codecs::{compute_token_collection_tags, hex_to_bigdecim
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Row, Transaction};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 const WATERMARK_COTA_DETECT: &str = "cota_fetch";
+static COTA_CONSECUTIVE_LAG_TICKS: AtomicU32 = AtomicU32::new(0);
+
+fn should_warn_cota_lag(
+    idx_n: Option<u64>,
+    node_n: Option<u64>,
+    sync_n: Option<u64>,
+    consecutive_lag: u32,
+) -> bool {
+    match (idx_n, node_n, sync_n) {
+        (Some(a), Some(b), Some(c)) => {
+            let spread = a.max(b).max(c) - a.min(b).min(c);
+            spread > 2 || consecutive_lag >= 5
+        }
+        _ => true,
+    }
+}
 
 /// Mockable CoTA Aggregator JSON-RPC 2.0 client.
 #[async_trait]
@@ -139,14 +156,30 @@ pub async fn run_cota_step<C: CotaRpcClient>(
     let node_n = parse_blk("node_block_number");
     let sync_n = parse_blk("syncer_block_number");
     match (idx_n, node_n, sync_n) {
-        (Some(a), Some(b), Some(c)) if a == b && b == c => {}
+        (Some(a), Some(b), Some(c)) if a == b && b == c => {
+            COTA_CONSECUTIVE_LAG_TICKS.store(0, Ordering::Relaxed);
+        }
         _ => {
-            tracing::warn!(
-                indexer = ?idx_n,
-                node = ?node_n,
-                syncer = ?sync_n,
-                "CoTA aggregator syncers out of sync or missing block numbers; backing off"
-            );
+            let consecutive_lag = COTA_CONSECUTIVE_LAG_TICKS
+                .fetch_add(1, Ordering::Relaxed)
+                .saturating_add(1);
+            if should_warn_cota_lag(idx_n, node_n, sync_n, consecutive_lag) {
+                tracing::warn!(
+                    indexer = ?idx_n,
+                    node = ?node_n,
+                    syncer = ?sync_n,
+                    consecutive_lag,
+                    "CoTA aggregator syncers out of sync or missing block numbers; backing off"
+                );
+            } else {
+                tracing::debug!(
+                    indexer = ?idx_n,
+                    node = ?node_n,
+                    syncer = ?sync_n,
+                    consecutive_lag,
+                    "CoTA aggregator trailing by 1-2 blocks; deferring fetch"
+                );
+            }
             return Ok(CotaStepOutcome::AggregatorLagging);
         }
     }
@@ -738,4 +771,18 @@ async fn find_or_create_address_by_hash(
     .fetch_one(&mut **db_tx)
     .await?;
     Ok(Some(id))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cota_lag_warns_only_on_missing_large_or_persistent_lag() {
+        assert!(!should_warn_cota_lag(Some(100), Some(100), Some(99), 1));
+        assert!(!should_warn_cota_lag(Some(100), Some(100), Some(98), 4));
+        assert!(should_warn_cota_lag(Some(100), Some(100), Some(99), 5));
+        assert!(should_warn_cota_lag(Some(100), Some(100), Some(97), 1));
+        assert!(should_warn_cota_lag(Some(100), None, Some(100), 1));
+    }
 }
