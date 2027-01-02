@@ -39,7 +39,27 @@ During shadow-traffic verification (`diff-sidecar`), these items will legitimate
   - V2 `/api/v2/scripts/general_info` & `/deployed_cells`: `capacity_of_deployed_cells`, `capacity` ([v2.rs](../crates/api/src/v2.rs))
 - **Related numeric text difference**:
   - V1 `/api/v1/distribution_data/average_block_time`: `avg_block_time_daily` / `avg_block_time_weekly` emit the PostgreSQL `numeric` text directly (may include trailing zeros such as `"89247.629549549550"` vs Rails `"89247.62954954955"`). The numeric values are identical.
-- **Rationale**: Shannon amounts and counts are integers; emitting `".0"` breaks integer parsers such as JavaScript `BigInt(...)` and reflects an ActiveRecord artifact rather than domain semantics.
+- **Rationale**: Shannon amounts and counts are integers; emitting `".0"` breaks integer parsers such as JavaScript `BigInt(...)` and reflects an ActiveRecord artifact rather than domain semantics. Similarly, client-supplied token amount filters such as `min_token_amount` / `max_token_amount` on `GET /api/v2/fiber/graph_nodes/:node_id/{graph_channels,transactions}` intentionally parse strict `u128` integers only (supporting 18-decimal UDTs beyond `i64::MAX`) and do not accept `.00` decimal inputs.
+
+### Temporary Legacy-DB Workaround: `daily_statistics.treasury_amount` (`#53-3`)
+
+- **Background**: Legacy Rails wrote 14 historical 2020 rows on **Testnet** (`daily_statistics.id` `46..59`, `created_at_unixtimestamp` `1593964800..1595088000`) with a trailing `.0` suffix in the `varchar` column `treasury_amount` (e.g., `'14076060494389688.0'`). **Mainnet** has `0` such rows, and the Rust worker (`crates/worker/src/daily_snapshots.rs`) always writes clean integer strings.
+- **Current Workaround**: In `crates/api/src/v1.rs` (`daily_statistics` `"burnt"` arm), `treasury_amount` tries `.parse::<i128>()` first and falls back to `BigDecimal` truncated to integer `i128` so those 14 Testnet rows do not silently collapse to `840_000_000_000_000_000`. The API response itself always emits a clean integer string without `.0`.
+- **How to Clean Up & Remove the Workaround**:
+  1. Normalize the legacy rows in PostgreSQL (and verify 0 rows remain on both Testnet and Mainnet):
+     ```sql
+     -- Preview affected rows (expected: 14 rows on Testnet, 0 on Mainnet)
+     SELECT id, created_at_unixtimestamp, treasury_amount
+     FROM daily_statistics
+     WHERE treasury_amount LIKE '%.%';
+
+     -- Normalize decimal strings to plain integer strings
+     UPDATE daily_statistics
+     SET treasury_amount = trunc(treasury_amount::numeric)::text,
+         updated_at = NOW()
+     WHERE treasury_amount LIKE '%.%';
+     ```
+  2. Once 0 rows match in both environments, remove the `BigDecimal` fallback in `crates/api/src/v1.rs` (`"burnt"` arm) and revert it to plain `.parse::<i128>()` (and update the corresponding test case in `crates/api/tests/pg_contract.rs`).
 
 ---
 
