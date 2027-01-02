@@ -17,11 +17,16 @@ const WATERMARK_SSRI_PROBE: &str = "ssri_contract_probe";
 /// so failing contracts can never monopolize the `LIMIT batch_limit` probe window and starve newer contracts.
 static FAILED_PROBE_COOLDOWN: OnceLock<Mutex<HashMap<i64, (u32, Instant)>>> = OnceLock::new();
 
-/// Process-local exponential backoff cooldown for `type_scripts.script_hash` values whose
-/// `fetch_udt_fields` RPC returned an error (e.g. contract bug `code: 1004`), preventing
-/// every-30s repeated RPC failures and WARN log spam while still retrying automatically up to 1h.
+/// Process-local cooldown for `type_scripts.script_hash` values whose `fetch_udt_fields` RPC
+/// returned an error:
+/// - Transient transport/HTTP errors back off exponentially (`60s -> 120s -> ... -> 3600s`).
+/// - Deterministic VM execution errors (e.g. `code: 1004 Failed to run program`) back off for 24h
+///   (still allowing re-check in case a `hash_type = "type"` contract is upgraded on-chain).
 static FAILED_UDT_BACKFILL_COOLDOWN: OnceLock<Mutex<HashMap<String, (u32, Instant)>>> =
     OnceLock::new();
+
+const SSRI_DETERMINISTIC_VM_BACKOFF_SECS: u64 = 86_400;
+const COOLDOWN_MAP_MAX_ENTRIES: usize = 10_000;
 
 fn cooldown_map() -> &'static Mutex<HashMap<i64, (u32, Instant)>> {
     FAILED_PROBE_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
@@ -31,26 +36,41 @@ fn udt_backfill_cooldown_map() -> &'static Mutex<HashMap<String, (u32, Instant)>
     FAILED_UDT_BACKFILL_COOLDOWN.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn is_deterministic_vm_error(err_msg: &str) -> bool {
+    err_msg.contains("SSRI batch RPC error")
+        || err_msg.contains("Failed to run program")
+        || err_msg.contains("\"code\":1004")
+}
+
 fn is_udt_backfill_cooled_down(script_hash: &str) -> bool {
+    let now = Instant::now();
+    let map = udt_backfill_cooldown_map()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    // Do NOT delete expired entries here: preserving `attempts` lets exponential backoff advance
+    // across retries instead of resetting back to attempt 1 on every expiry.
+    map.get(script_hash).is_some_and(|(_, until)| *until > now)
+}
+
+fn record_udt_backfill_failure(script_hash: &str, deterministic_vm_err: bool) -> (u32, u64) {
     let now = Instant::now();
     let mut map = udt_backfill_cooldown_map()
         .lock()
         .unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, (_, until)| *until > now);
-    map.contains_key(script_hash)
-}
-
-fn record_udt_backfill_failure(script_hash: &str) -> u64 {
-    let mut map = udt_backfill_cooldown_map()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    let attempts = map.get(script_hash).map(|(n, _)| *n + 1).unwrap_or(1);
-    let backoff_secs = (60u64 << attempts.saturating_sub(1).min(6)).min(3600);
+    if map.len() >= COOLDOWN_MAP_MAX_ENTRIES && !map.contains_key(script_hash) {
+        map.retain(|_, (_, until)| *until > now);
+    }
+    let attempts = map.get(script_hash).map(|(n, _)| n.saturating_add(1)).unwrap_or(1);
+    let backoff_secs = if deterministic_vm_err {
+        SSRI_DETERMINISTIC_VM_BACKOFF_SECS
+    } else {
+        (60u64 << attempts.saturating_sub(1).min(6)).min(3600)
+    };
     map.insert(
         script_hash.to_string(),
-        (attempts, Instant::now() + Duration::from_secs(backoff_secs)),
+        (attempts, now + Duration::from_secs(backoff_secs)),
     );
-    backoff_secs
+    (attempts, backoff_secs)
 }
 
 fn clear_udt_backfill_failure(script_hash: &str) {
@@ -62,19 +82,27 @@ fn clear_udt_backfill_failure(script_hash: &str) {
 
 fn active_cooldown_ids() -> Vec<i64> {
     let now = Instant::now();
-    let mut map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    map.retain(|_, (_, until)| *until > now);
-    map.keys().copied().collect()
+    let map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
+    // Keep expired entries so `attempts` persists across retries (cleared on success).
+    map.iter()
+        .filter(|(_, (_, until))| *until > now)
+        .map(|(&id, _)| id)
+        .collect()
 }
 
-fn record_probe_failure(contract_id: i64) {
+fn record_probe_failure(contract_id: i64) -> (u32, u64) {
+    let now = Instant::now();
     let mut map = cooldown_map().lock().unwrap_or_else(|e| e.into_inner());
-    let attempts = map.get(&contract_id).map(|(n, _)| *n + 1).unwrap_or(1);
+    if map.len() >= COOLDOWN_MAP_MAX_ENTRIES && !map.contains_key(&contract_id) {
+        map.retain(|_, (_, until)| *until > now);
+    }
+    let attempts = map.get(&contract_id).map(|(n, _)| n.saturating_add(1)).unwrap_or(1);
     let backoff_secs = (60u64 << attempts.saturating_sub(1).min(6)).min(3600);
     map.insert(
         contract_id,
-        (attempts, Instant::now() + Duration::from_secs(backoff_secs)),
+        (attempts, now + Duration::from_secs(backoff_secs)),
     );
+    (attempts, backoff_secs)
 }
 
 fn clear_probe_failure(contract_id: i64) {
@@ -384,14 +412,16 @@ pub async fn run_ssri_probe_step<C: SsriProbeClient>(
                 m
             }
             Err(err) => {
+                let (attempts, backoff_secs) = record_probe_failure(contract_id);
                 tracing::warn!(
                     contract_id,
                     tx_hash = %tx_hash_hex,
                     cell_index,
+                    attempts,
+                    backoff_secs,
                     error = %err,
                     "SSRI fetch_methods failed for contract; putting in cooldown and continuing"
                 );
-                record_probe_failure(contract_id);
                 probe_failures += 1;
                 had_gap_in_batch = true;
                 last_probe_err = Some(err);
@@ -557,13 +587,28 @@ async fn backfill_ssri_udt<C: SsriProbeClient>(
                 info
             }
             Err(err) => {
-                let backoff_secs = record_udt_backfill_failure(&script_hash);
-                tracing::warn!(
-                    script_hash = %script_hash,
-                    backoff_secs,
-                    error = %format!("{err:#}"),
-                    "SSRI fetch_udt_fields failed; backing off script so other scripts are not starved"
-                );
+                let err_str = format!("{err:#}");
+                let deterministic = is_deterministic_vm_error(&err_str);
+                let (attempts, backoff_secs) =
+                    record_udt_backfill_failure(&script_hash, deterministic);
+                if deterministic && attempts > 1 {
+                    tracing::debug!(
+                        script_hash = %script_hash,
+                        attempts,
+                        backoff_secs,
+                        error = %err_str,
+                        "SSRI fetch_udt_fields deterministic VM failure persists; extending 24h cooldown"
+                    );
+                } else {
+                    tracing::warn!(
+                        script_hash = %script_hash,
+                        attempts,
+                        backoff_secs,
+                        deterministic_vm_err = deterministic,
+                        error = %err_str,
+                        "SSRI fetch_udt_fields failed; backing off script so other scripts are not starved"
+                    );
+                }
                 continue;
             }
         };
@@ -768,5 +813,41 @@ mod tests {
         let content = "0x020000002f87f08056af234dc78a67cec2fcc54f";
         let methods = parse_ssri_methods_content(content);
         assert_eq!(methods, vec!["2f87f08056af234d", "c78a67cec2fcc54f"]);
+    }
+
+    #[test]
+    fn classifies_deterministic_vm_errors_and_preserves_backoff_attempts() {
+        assert!(is_deterministic_vm_error(
+            r#"SSRI batch RPC error (id 1): {"code":1004,"message":"Failed to run program: unexpected error"}"#
+        ));
+        assert!(!is_deterministic_vm_error(
+            "SSRI batch run_script_level_script returned HTTP 502 Bad Gateway"
+        ));
+
+        let key = "0xtest_transient_backoff_key";
+        clear_udt_backfill_failure(key);
+        let (a1, b1) = record_udt_backfill_failure(key, false);
+        assert_eq!((a1, b1), (1, 60));
+        assert!(is_udt_backfill_cooled_down(key));
+
+        // Simulate cooldown expiry without clearing the entry; checking cooldown must NOT reset `attempts`.
+        {
+            let mut map = udt_backfill_cooldown_map().lock().unwrap();
+            map.insert(
+                key.to_string(),
+                (1, Instant::now() - Duration::from_secs(1)),
+            );
+        }
+        assert!(!is_udt_backfill_cooled_down(key));
+        let (a2, b2) = record_udt_backfill_failure(key, false);
+        assert_eq!((a2, b2), (2, 120));
+        clear_udt_backfill_failure(key);
+
+        let vm_key = "0xtest_vm_error_backoff_key";
+        clear_udt_backfill_failure(vm_key);
+        let (va1, vb1) = record_udt_backfill_failure(vm_key, true);
+        assert_eq!((va1, vb1), (1, 86_400));
+        assert!(is_udt_backfill_cooled_down(vm_key));
+        clear_udt_backfill_failure(vm_key);
     }
 }
