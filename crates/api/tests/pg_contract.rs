@@ -1890,3 +1890,485 @@ async fn pg_script_txs_two_step_pagination_and_limit_cap() {
         let _ = sqlx::query(q).execute(&pool).await;
     }
 }
+
+/// Regression tests for GitHub open issues #53, #34, and #17.
+#[tokio::test]
+#[ignore]
+async fn pg_open_issues_53_34_17_regressions() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect pg");
+
+    let cleanup = |pool: sqlx::PgPool| async move {
+        for q in [
+            "DELETE FROM address_udt_transactions WHERE address_id IN (940001, 940002)",
+            "DELETE FROM udt_transactions WHERE udt_id IN (940001, 940002, 940003, 940004)",
+            "DELETE FROM account_books WHERE address_id IN (940001, 940002)",
+            "DELETE FROM fiber_graph_channels WHERE id IN (940001, 940002)",
+            "DELETE FROM fiber_graph_nodes WHERE id = 940001",
+            "DELETE FROM cell_outputs WHERE id IN (940001, 940002)",
+            "DELETE FROM omiga_inscription_infos WHERE id IN (940001, 940002)",
+            "DELETE FROM udts WHERE id IN (940001, 940002, 940003, 940004)",
+            "DELETE FROM token_items WHERE id IN (940001, 940002, 940003)",
+            "DELETE FROM token_collections WHERE id IN (940001, 940002)",
+            "DELETE FROM daily_statistics WHERE id = 940001",
+            "DELETE FROM epoch_statistics WHERE id IN (940001, 940002)",
+            "DELETE FROM ckb_transactions WHERE id BETWEEN 940001 AND 940006",
+            "DELETE FROM addresses WHERE id IN (940001, 940002)",
+        ] {
+            let _ = sqlx::query(q).execute(&pool).await;
+        }
+    };
+    cleanup(pool.clone()).await;
+
+    let make_addr = |tag: u8| -> (String, Vec<u8>) {
+        let mut payload: Vec<u8> = vec![0x00];
+        payload.extend_from_slice(&[
+            0x9b, 0xd7, 0xe0, 0x6f, 0x3e, 0xcf, 0x4b, 0xe0, 0xf2, 0xfc, 0xd2, 0x18, 0x8b, 0x23,
+            0xf1, 0xb9, 0xfc, 0xc8, 0x8e, 0x5d, 0x4b, 0x65, 0xa8, 0x63, 0x7b, 0x17, 0x72, 0x3b,
+            0xbd, 0xa3, 0xcc, 0xe8,
+        ]);
+        payload.push(0x01);
+        payload.extend_from_slice(&[tag; 20]);
+        let addr = ckb_explorer_core::external::bech32_encode("ckb", &payload).unwrap();
+        let lh = ckb_explorer_core::external::address_to_lock_hash(&addr);
+        let lh_bytes = hex::decode(lh.trim_start_matches("0x")).unwrap();
+        (addr, lh_bytes)
+    };
+    let (addr1, lh1) = make_addr(0x71);
+    let (addr2, lh2) = make_addr(0x72);
+    for (id, a, lh) in [(940001i64, &addr1, &lh1), (940002i64, &addr2, &lh2)] {
+        sqlx::query(
+            "INSERT INTO addresses (id, address_hash, lock_hash, balance, created_at, updated_at) \
+             VALUES ($1, $2, $3, 0, now(), now())",
+        )
+        .bind(id)
+        .bind(a.as_bytes())
+        .bind(lh.as_slice())
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed committed txs for #53-1 (addr1 has tx 940001, addr2 has tx 940002, same UDT 940001)
+    let udt_th = format!("0x{:064x}", 940001u64);
+    sqlx::query(
+        "INSERT INTO udts (id, code_hash, hash_type, args, type_hash, full_name, symbol, decimal, udt_type, published, block_timestamp, created_at, updated_at) \
+         VALUES (940001, decode('0202020202020202020202020202020202020202020202020202020202020202','hex'), 'type', decode('9401','hex'), $1, 'AddrUDT', 'AUDT', 18, 5, true, 1700000000000, now(), now())",
+    )
+    .bind(&udt_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+    for (txid, bts) in [(940001i64, 1700000010000i64), (940002i64, 1700000020000i64)] {
+        let th_bytes = hex::decode(format!("{:064x}", txid as u64)).unwrap();
+        sqlx::query(
+            "INSERT INTO ckb_transactions (id, tx_hash, tx_status, block_id, block_number, block_timestamp, tx_index, created_at, updated_at) \
+             VALUES ($1, $2, 2, 1, 940001, $3, 0, now(), now())",
+        )
+        .bind(txid)
+        .bind(&th_bytes)
+        .bind(bts)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO udt_transactions (udt_id, ckb_transaction_id) VALUES (940001, $1)")
+            .bind(txid)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    sqlx::query(
+        "INSERT INTO address_udt_transactions (address_id, ckb_transaction_id) VALUES (940001, 940001), (940002, 940002)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed pending txs with NULL block_timestamp for #53-5
+    for txid in [940003i64, 940004i64, 940005i64] {
+        let th_bytes = hex::decode(format!("{:064x}", txid as u64)).unwrap();
+        sqlx::query(
+            "INSERT INTO ckb_transactions (id, tx_hash, tx_status, block_timestamp, created_at, updated_at) \
+             VALUES ($1, $2, 0, NULL, now(), now())",
+        )
+        .bind(txid)
+        .bind(&th_bytes)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO account_books (id, address_id, ckb_transaction_id, income) VALUES ($1, 940001, $1, 100)",
+        )
+        .bind(txid)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Seed token collections + items for #53-2
+    sqlx::query(
+        "INSERT INTO token_collections (id, standard, name, sn, created_at, updated_at) VALUES \
+         (940001, 'cota', 'CoTA Class A', 'cota-sn-a', now(), now()), \
+         (940002, 'cota', 'CoTA Class B', 'cota-sn-b', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO token_items (id, collection_id, token_id, name, status, created_at, updated_at) VALUES \
+         (940001, 940001, 1, 'Normal Item', 1, now(), now()), \
+         (940002, 940001, 2, 'Burnt Item', 0, now(), now()), \
+         (940003, 940002, 1, 'Other Collection Item', 1, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed daily_statistics decimal treasury_amount for #53-3
+    sqlx::query(
+        "INSERT INTO daily_statistics (id, created_at_unixtimestamp, treasury_amount, created_at, updated_at) \
+         VALUES (940001, 1799999999, '14076060494389688.0', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed Omiga inscriptions for #53-6:
+    // 940002 = published Omiga (should return 200)
+    // 940003 = unpublished Omiga (should return 404)
+    // 940004 = regular published xUDT without omiga_inscription_infos (should return 404)
+    let omiga_pub_th = format!("0x{:064x}", 940002u64);
+    let omiga_unpub_th = format!("0x{:064x}", 940003u64);
+    let non_omiga_th = format!("0x{:064x}", 940004u64);
+    sqlx::query(
+        "INSERT INTO udts (id, type_hash, full_name, symbol, decimal, udt_type, published, block_timestamp, created_at, updated_at) VALUES \
+         (940002, $1, 'OmigaPub', 'OPUB', 8, 4, true, 1700000000000, now(), now()), \
+         (940003, $2, 'OmigaUnpub', 'OUNP', 8, 4, false, 1700000000000, now(), now()), \
+         (940004, $3, 'PlainXudt', 'PX', 8, 5, true, 1700000000000, now(), now())",
+    )
+    .bind(&omiga_pub_th)
+    .bind(&omiga_unpub_th)
+    .bind(&non_omiga_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO omiga_inscription_infos (id, udt_id, udt_hash, mint_status, type_hash, created_at, updated_at) VALUES \
+         (940001, 940002, $1, 0, decode('9400000000000000000000000000000000000000000000000000000000094002','hex'), now(), now()), \
+         (940002, 940003, $2, 0, decode('9400000000000000000000000000000000000000000000000000000000094003','hex'), now(), now())",
+    )
+    .bind(&omiga_pub_th)
+    .bind(&omiga_unpub_th)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed Fiber node + channels (with 18-decimal UDT > i64::MAX and .00 numeric capacity) for #53-4 & #53-7
+    sqlx::query(
+        "INSERT INTO cell_outputs (id, capacity, status, ckb_transaction_id, cell_index, udt_amount, cell_type, created_at, updated_at) VALUES \
+         (940001, 10000000000, 0, 940001, 0, 5000000000000000000, 5, now(), now()), \
+         (940002, 20000000000, 0, 940002, 0, 25000000000000000000, 5, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiber_graph_nodes (id, node_name, node_id, addresses, timestamp, chain_hash, auto_accept_min_ckb_funding_amount, created_at, updated_at) \
+         VALUES (940001, 'Node94', '0xnode94', ARRAY[]::text[], 1700000000000, '0x00', 1000, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO fiber_graph_channels (id, channel_outpoint, node1, node2, created_timestamp, capacity, chain_hash, open_transaction_id, cell_output_id, udt_id, created_at, updated_at) VALUES \
+         (940001, '0xout94_1', '0xnode94', '0xpeer1', 1700000010000, 10000000000.00, '0x00', 940001, 940001, 940001, now(), now()), \
+         (940002, '0xout94_2', '0xnode94', '0xpeer2', 1700000020000, 20000000000.00, '0x00', 940002, 940002, 940001, now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed epoch_statistics with NULL largest_block_number & difficulty > i64::MAX for #53-9
+    sqlx::query(
+        "INSERT INTO epoch_statistics (id, epoch_number, epoch_length, largest_block_number, difficulty, hash_rate, uncle_rate, created_at, updated_at) VALUES \
+         (940001, 940001, 1000, 5000000, '10000000000000000000', '100', '0.01', now(), now()), \
+         (940002, 940002, 1200, NULL, '12000000000000000000', '200', '0.02', now(), now())",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let app = build_router(AppState::for_tests(Some(pool.clone())));
+
+    // 1) #53-1: address_udt_transactions returns ONLY addr1's tx (940001), not addr2's (940002)
+    let r = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/address_udt_transactions/{addr1}?type_hash={udt_th}"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["meta"]["total"], 1);
+    let arr = v["data"].as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(
+        arr[0]["attributes"]["transaction_hash"],
+        format!("0x{:064x}", 940001u64)
+    );
+
+    // 2) #53-2: cota_tokens filters by collection id and maps status 1->"normal", 0->"burnt"
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/nft/cota/nft_classes/940001/tokens?page=1&page_size=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["meta"]["total"], 2);
+    let items = v["data"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    // Ordered by id DESC -> 940002 (burnt) then 940001 (normal)
+    assert_eq!(items[0]["name"], "Burnt Item");
+    assert_eq!(items[0]["status"], "burnt");
+    assert_eq!(items[1]["name"], "Normal Item");
+    assert_eq!(items[1]["status"], "normal");
+    let r_nf = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/nft/cota/nft_classes/999999999/tokens")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_nf.status(), StatusCode::NOT_FOUND);
+
+    // 3) #53-3: daily_statistics burnt parses decimal treasury_amount instead of zeroing it
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/daily_statistics/burnt"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let found = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["attributes"]["created_at_unixtimestamp"] == "1799999999")
+        .expect("seeded daily_statistic row");
+    assert_eq!(found["attributes"]["burnt"], "854076060494389688");
+
+    // 4) #53-4 & #53-7: Fiber u128 min_token_amount (> i64::MAX) + trimmed .00 capacities
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/fiber/graph_nodes/0xnode94/graph_channels?type_hash={udt_th}&min_token_amount=10000000000000000000"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["meta"]["total"], 1);
+    assert_eq!(v["data"]["fiber_graph_channels"][0]["channel_outpoint"], "0xout94_2");
+
+    // #53-7: node total_capacity & graph_channels capacity omit trailing ".00"
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/graph_nodes/0xnode94")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["total_capacity"], "30000000000");
+
+    let r = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/fiber/graph_channels?page=1&page_size=20")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let ch = v["data"]["fiber_graph_channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["channel_outpoint"] == "0xout94_2")
+        .expect("seeded fiber channel");
+    assert_eq!(ch["capacity"], "20000000000");
+
+    // 5) #53-5: address_pending_transactions deterministic id DESC tie-breaker
+    let r = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/address_pending_transactions/{addr1}?page=1&page_size=2"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["meta"]["total"], 3);
+    let p_hashes: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|x| x["attributes"]["transaction_hash"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        p_hashes,
+        vec![format!("0x{:064x}", 940005u64), format!("0x{:064x}", 940004u64)]
+    );
+
+    // 6) #53-6: omiga_inscriptions rejects regular non-Omiga UDT & unpublished Omiga UDT
+    let r_ok = app
+        .clone()
+        .oneshot(v1(&format!("/api/v1/omiga_inscriptions/{omiga_pub_th}")))
+        .await
+        .unwrap();
+    assert_eq!(r_ok.status(), StatusCode::OK);
+    for bad_th in [&omiga_unpub_th, &non_omiga_th] {
+        let r_404 = app
+            .clone()
+            .oneshot(v1(&format!("/api/v1/omiga_inscriptions/{bad_th}")))
+            .await
+            .unwrap();
+        assert_eq!(r_404.status(), StatusCode::NOT_FOUND, "should reject {bad_th}");
+    }
+
+    // 7) #53-8: udt_transactions error responses must NOT carry public Cache-Control
+    let r_422 = app
+        .clone()
+        .oneshot(v1(&format!(
+            "/api/v1/udt_transactions/{udt_th}?tx_hash=not_a_hash"
+        )))
+        .await
+        .unwrap();
+    assert_eq!(r_422.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        r_422.headers().get("cache-control").and_then(|h| h.to_str().ok()),
+        Some("no-cache"),
+        "422 udt_transactions should carry no-cache, not public Cache-Control"
+    );
+
+    // 8) #53-9: statistic_info_charts u64 difficulty precision + cumulative NULL block_number
+    let r = app
+        .clone()
+        .oneshot(v1("/api/v1/statistic_info_charts"))
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    let diffs = v["data"]["attributes"]["difficulty"].as_array().unwrap();
+    let e2 = diffs
+        .iter()
+        .find(|d| d["epoch_number"] == 940002)
+        .expect("seeded epoch 940002");
+    assert_eq!(e2["block_number"], 5001200);
+    assert_eq!(e2["difficulty"], 12_000_000_000_000_000_000u64);
+
+    // 9) #34 empty-window returns {} (JSON object, not []), and DB failure returns 500 without public Cache-Control
+    let r_dist_empty = app
+        .clone()
+        .oneshot(v1("/api/v1/distribution_data/miner_address_distribution7"))
+        .await
+        .unwrap();
+    assert_eq!(r_dist_empty.status(), StatusCode::OK);
+    let v_dist_empty = j(r_dist_empty).await;
+    assert_eq!(
+        v_dist_empty["data"]["attributes"]["miner_address_distribution"],
+        serde_json::json!({})
+    );
+
+    let broken_pool = sqlx::postgres::PgPoolOptions::new()
+        .acquire_timeout(std::time::Duration::from_millis(50))
+        .connect_lazy("postgres://postgres:postgres@127.0.0.1:1/nonexistent")
+        .unwrap();
+    let broken_app = build_router(AppState::for_tests(Some(broken_pool)));
+
+    let r_dist_err = broken_app
+        .clone()
+        .oneshot(v1("/api/v1/distribution_data/miner_address_distribution7"))
+        .await
+        .unwrap();
+    assert_eq!(r_dist_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        r_dist_err.headers().get("cache-control").and_then(|h| h.to_str().ok()),
+        Some("no-cache")
+    );
+
+    let r_dao_err = broken_app
+        .oneshot(v1("/api/v1/contract_transactions/nervos_dao"))
+        .await
+        .unwrap();
+    assert_eq!(r_dao_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        r_dao_err.headers().get("cache-control").and_then(|h| h.to_str().ok()),
+        Some("no-cache")
+    );
+
+    // 10) #17: scripts/referring_cells DB failure after find_contracts returns 500 (not 200 [])
+    let single_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .expect("connect single pg");
+    sqlx::query(
+        "CREATE TEMP TABLE contracts AS SELECT * FROM public.contracts WHERE id = 1",
+    )
+    .execute(&single_pool)
+    .await
+    .unwrap();
+    sqlx::query("SET search_path = pg_temp")
+        .execute(&single_pool)
+        .await
+        .unwrap();
+    let partial_app = build_router(AppState::for_tests(Some(single_pool)));
+    let r_ref_err = partial_app
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/api/v2/scripts/referring_cells?code_hash=0x1111111111111111111111111111111111111111111111111111111111111111&hash_type=type&page=1&page_size=10")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_ref_err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        r_ref_err.headers().get("cache-control").and_then(|h| h.to_str().ok()),
+        Some("no-cache")
+    );
+
+    cleanup(pool).await;
+}

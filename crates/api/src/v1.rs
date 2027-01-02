@@ -3033,10 +3033,11 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             txs_preview_json(&s, rows, page, per, total, false).await
         }
         "udt" => {
-            let _a = match find_address(&s, &id).await {
+            let a = match find_address(&s, &id).await {
                 Ok(a) => a,
                 Err(r) => return r,
             };
+            let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
             let th = q.get("type_hash").map(|v| v.as_str()).unwrap_or("");
             let Some(u) = find_udt(&s, th).await else {
                 return udt_err();
@@ -3044,14 +3045,14 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
             let uid: i64 = get_str(&u, "id").parse().unwrap_or(-1);
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.* FROM ckb_transactions t JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id WHERE ut.udt_id = $1 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
-                &[int(uid)],
+                &format!("SELECT t.* FROM ckb_transactions t JOIN address_udt_transactions aut ON aut.ckb_transaction_id = t.id JOIN udt_transactions ut ON ut.ckb_transaction_id = t.id WHERE aut.address_id = $1 AND ut.udt_id = $2 AND t.tx_status = 2 ORDER BY t.block_timestamp DESC NULLS LAST, t.tx_index DESC LIMIT {per} OFFSET {offset}"),
+                &[int(aid), int(uid)],
             )
             .await;
             let total = count_bound(
                 &s,
-                "SELECT count(*) AS c FROM udt_transactions WHERE udt_id = $1",
-                &[int(uid)],
+                "SELECT count(*) AS c FROM address_udt_transactions aut JOIN udt_transactions ut ON ut.ckb_transaction_id = aut.ckb_transaction_id WHERE aut.address_id = $1 AND ut.udt_id = $2",
+                &[int(aid), int(uid)],
             )
             .await;
             txs_preview_json(&s, rows, page, per, total, false).await
@@ -3076,9 +3077,14 @@ async fn address_tx_list(s: AppState, id: String, q: Q, kind: &str) -> Response 
                 };
                 (c, d)
             };
+            let order_sql = if sort_col == "t.id" {
+                format!("t.id {sort_dir}")
+            } else {
+                format!("{sort_col} {sort_dir} NULLS LAST, t.id {sort_dir}")
+            };
             let rows = all_bound(
                 &s,
-                &format!("SELECT t.*, ab.income AS ab_income FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1) ORDER BY {sort_col} {sort_dir} NULLS LAST LIMIT {per} OFFSET {offset}"),
+                &format!("SELECT t.*, ab.income AS ab_income FROM ckb_transactions_pending t JOIN account_books ab ON ab.ckb_transaction_id = t.id WHERE ab.address_id = ANY($1) ORDER BY {order_sql} LIMIT {per} OFFSET {offset}"),
                 &[int_list(&aids)],
             )
             .await;
@@ -4595,6 +4601,8 @@ async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
                 let t = st.trim();
                 if let Ok(i) = t.parse::<i64>() {
                     Value::Number(i.into())
+                } else if let Ok(u) = t.parse::<u64>() {
+                    Value::Number(u.into())
                 } else if let Ok(f) = t.parse::<f64>() {
                     serde_json::Number::from_f64(f)
                         .map(Value::Number)
@@ -4606,14 +4614,30 @@ async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
             _ => val.clone(),
         }
     };
-    let hash_rate: Vec<Value> = rows
+    let mut running_blk: i64 = 0;
+    let row_blocks: Vec<i64> = rows
         .iter()
-        .map(|r| {
-            let ep = get_i64(r, "epoch_number");
+        .enumerate()
+        .map(|(idx, r)| {
+            let ep_len = get_i64(r, "epoch_length").max(1);
             let blk = r
                 .get("largest_block_number")
                 .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| ep.saturating_mul(get_i64(r, "epoch_length").max(1)));
+                .unwrap_or_else(|| {
+                    if idx == 0 {
+                        ep_len.saturating_sub(1)
+                    } else {
+                        running_blk.saturating_add(ep_len)
+                    }
+                });
+            running_blk = blk;
+            blk
+        })
+        .collect();
+    let hash_rate: Vec<Value> = rows
+        .iter()
+        .zip(&row_blocks)
+        .map(|(r, &blk)| {
             serde_json::json!({
                 "block_number": blk,
                 "hash_rate": parse_num_val(r.get("hash_rate")),
@@ -4622,12 +4646,9 @@ async fn statistic_charts(State(s): State<AppState>, Query(q): Query<Q>) -> Resp
         .collect();
     let difficulty: Vec<Value> = rows
         .iter()
-        .map(|r| {
+        .zip(&row_blocks)
+        .map(|(r, &blk)| {
             let ep = get_i64(r, "epoch_number");
-            let blk = r
-                .get("largest_block_number")
-                .and_then(|v| v.as_i64())
-                .unwrap_or_else(|| ep.saturating_mul(get_i64(r, "epoch_length").max(1)));
             serde_json::json!({
                 "epoch_number": ep,
                 "block_number": blk,
@@ -5005,11 +5026,24 @@ async fn contract_txs(
         }
         count_bound_opt(&s, &cnt_sql, &params).await
     });
-    let queries_ok = rows_res.is_ok() && total_opt.is_some();
-    let rows = rows_res.unwrap_or_default();
-    let total = total_opt.unwrap_or(0);
+    let (rows, total) = match (rows_res, total_opt) {
+        (Ok(rows), Some(total)) => (rows, total),
+        (rows_res, total_opt) => {
+            tracing::warn!(
+                rows_ok = rows_res.is_ok(),
+                total_ok = total_opt.is_some(),
+                "contract_transactions query failed (not caching)"
+            );
+            return e(
+                500,
+                "Internal Server Error",
+                "Failed to query contract transactions",
+                500,
+            );
+        }
+    };
     let resp = txs_json(&s, rows, page, per, total).await;
-    if queries_ok && !has_filter && page <= 5 && per <= 25 && resp.status() == axum::http::StatusCode::OK {
+    if !has_filter && page <= 5 && per <= 25 && resp.status() == axum::http::StatusCode::OK {
         let (parts, body) = resp.into_parts();
         if let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await {
             if bytes.len() <= 2 * 1024 * 1024 {
@@ -5321,7 +5355,23 @@ async fn daily_stat(
                         4,
                     )),
                     "burnt" => {
-                        let t: i128 = get_str(row, "treasury_amount").parse().unwrap_or(0);
+                        let raw_t = get_str(row, "treasury_amount");
+                        let t: i128 = raw_t
+                            .trim()
+                            .parse::<i128>()
+                            .or_else(|_| {
+                                use bigdecimal::{BigDecimal, RoundingMode};
+                                use std::str::FromStr;
+                                BigDecimal::from_str(raw_t.trim())
+                                    .map_err(|_| ())
+                                    .and_then(|bd| {
+                                        bd.with_scale_round(0, RoundingMode::Down)
+                                            .to_string()
+                                            .parse::<i128>()
+                                            .map_err(|_| ())
+                                    })
+                            })
+                            .unwrap_or(0);
                         let burn_quota: i128 = 840_000_000_000_000_000;
                         Value::String((t + burn_quota).to_string())
                     }
@@ -5616,7 +5666,7 @@ async fn distribution(
                                     rv
                                 }
                                 Ok(_) => {
-                                    serde_json::value::RawValue::from_string("[]".into()).unwrap()
+                                    serde_json::value::RawValue::from_string("{}".into()).unwrap()
                                 }
                                 Err(err) => {
                                     tracing::warn!(
@@ -5624,7 +5674,12 @@ async fn distribution(
                                         error = %err,
                                         "miner_address_distribution query failed (not caching)"
                                     );
-                                    serde_json::value::RawValue::from_string("[]".into()).unwrap()
+                                    return e(
+                                        500,
+                                        "Internal Server Error",
+                                        "Failed to query miner address distribution",
+                                        500,
+                                    );
                                 }
                             }
                         }
@@ -6399,14 +6454,14 @@ async fn udt_show_h(s: AppState, id: String, kind: &str, q: Q) -> Response {
         if is_closed {
             one_bound(
                 &s,
-                "SELECT u.* FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE oii.type_hash = ANY($1) AND oii.mint_status = 1 ORDER BY u.block_timestamp DESC LIMIT 1",
+                "SELECT u.* FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE u.published = true AND oii.type_hash = ANY($1) AND oii.mint_status = 1 ORDER BY u.block_timestamp DESC LIMIT 1",
                 &[bytes_list(hash_bytea_variants(&id))],
             )
             .await
         } else {
             one_bound(
                 &s,
-                "SELECT u.* FROM udts u LEFT JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE u.type_hash = $1 OR oii.type_hash = ANY($2) ORDER BY u.block_timestamp DESC LIMIT 1",
+                "SELECT u.* FROM udts u JOIN omiga_inscription_infos oii ON oii.udt_id = u.id WHERE u.published = true AND (u.type_hash = $1 OR oii.type_hash = ANY($2)) ORDER BY u.block_timestamp DESC LIMIT 1",
                 &[txt(&id), bytes_list(hash_bytea_variants(&id))],
             )
             .await
@@ -7112,9 +7167,11 @@ async fn udt_txs_show(
 
     if let Some(txh) = q.get("tx_hash").filter(|v| !v.is_empty()) {
         if !(txh.starts_with("0x") && txh.len() == 66 && txh[2..].bytes().all(|b| b.is_ascii_hexdigit())) {
-            return with_cache_control(
-                e(1005, "URI parameters is invalid", "URI parameters should be a transaction hash", 422),
-                CC,
+            return e(
+                1005,
+                "URI parameters is invalid",
+                "URI parameters should be a transaction hash",
+                422,
             );
         }
         conds.push(format!("t.tx_hash = ANY(${idx})"));
@@ -7124,7 +7181,7 @@ async fn udt_txs_show(
     if let Some(ah) = q.get("address_hash").filter(|v| !v.is_empty()) {
         let a = match find_address(&s, ah).await {
             Ok(a) => a,
-            Err(r) => return with_cache_control(r, CC),
+            Err(r) => return r,
         };
         let aid: i64 = get_str(&a, "id").parse().unwrap_or(-1);
         extra_join = " JOIN account_books ab ON ab.ckb_transaction_id = t.id".to_string();
