@@ -2372,3 +2372,141 @@ async fn pg_open_issues_53_34_17_regressions() {
 
     cleanup(pool).await;
 }
+
+/// Regression test for two-step referring_cells lookup (rare <= limit vs common > limit).
+#[tokio::test]
+#[ignore]
+async fn pg_referring_cells_two_step_cap_and_ordering() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL");
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect(&url)
+        .await
+        .expect("connect pg");
+
+    let cleanup = |pool: sqlx::PgPool| async move {
+        for q in [
+            "DELETE FROM cell_outputs WHERE id BETWEEN 950001 AND 950005",
+            "DELETE FROM lock_scripts WHERE id = 950001",
+            "DELETE FROM contracts WHERE id = 950001",
+        ] {
+            let _ = sqlx::query(q).execute(&pool).await;
+        }
+    };
+    cleanup(pool.clone()).await;
+
+    let code_hash_hex = format!("{:064x}", 950001u64);
+    let code_hash = format!("0x{code_hash_hex}");
+    let code_hash_bytes = hex::decode(&code_hash_hex).unwrap();
+
+    sqlx::query(
+        "INSERT INTO contracts (id, hash_type, name, is_lock_script, is_type_script, type_hash, created_at, updated_at) \
+         VALUES (950001, 'type', 'ZeroLockTest', true, false, $1, now(), now())",
+    )
+    .bind(&code_hash_bytes)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO lock_scripts (id, code_hash, hash_type, args, script_hash, created_at, updated_at) \
+         VALUES (950001, $1, 'type', '0x', $2, now(), now())",
+    )
+    .bind(&code_hash_bytes)
+    .bind(&code_hash)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    // Seed 5 live cells with distinct block_timestamp / cell_index
+    for (id, bts, cidx) in [
+        (950001i64, 1700000100000i64, 0i32),
+        (950002i64, 1700000200000i64, 1i32),
+        (950003i64, 1700000200000i64, 3i32),
+        (950004i64, 1700000300000i64, 0i32),
+        (950005i64, 1700000400000i64, 2i32),
+    ] {
+        sqlx::query(
+            "INSERT INTO cell_outputs (id, capacity, status, ckb_transaction_id, cell_index, block_timestamp, lock_script_id, address_id, created_at, updated_at) \
+             VALUES ($1, 10000000000, 0, $1, $2, $3, 950001, 1, now(), now())",
+        )
+        .bind(id)
+        .bind(cidx)
+        .bind(bts)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    // Case A: probe_cnt (5) <= limit (10) -> rare-script suppressed-sort branch
+    let mut state_rare = AppState::for_tests(Some(pool.clone()));
+    state_rare.cfg.query_default_limit = 10;
+    let app_rare = build_router(state_rare);
+    let r = app_rare
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/referring_cells?code_hash={code_hash}&hash_type=type&page=1&page_size=3"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let v = j(r).await;
+    assert_eq!(v["data"]["meta"]["total"], 5);
+    let ids: Vec<i64> = v["data"]["referring_cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids, vec![950005, 950004, 950003]);
+
+    // Case B: probe_cnt (5) > limit (3) -> capped at 3, page 2 returns 1 row, page 3 returns []
+    let mut state_cap = AppState::for_tests(Some(pool.clone()));
+    state_cap.cfg.query_default_limit = 3;
+    let app_cap = build_router(state_cap);
+    let r2 = app_cap
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/referring_cells?code_hash={code_hash}&hash_type=type&page=2&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+    let v2 = j(r2).await;
+    assert_eq!(v2["data"]["meta"]["total"], 3);
+    let ids2: Vec<i64> = v2["data"]["referring_cells"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(ids2, vec![950003]);
+
+    let r3 = app_cap
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri(format!(
+                    "/api/v2/scripts/referring_cells?code_hash={code_hash}&hash_type=type&page=3&page_size=2"
+                ))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+    let v3 = j(r3).await;
+    assert_eq!(v3["data"]["meta"]["total"], 3);
+    assert!(v3["data"]["referring_cells"].as_array().unwrap().is_empty());
+
+    cleanup(pool).await;
+}
